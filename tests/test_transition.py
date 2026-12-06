@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import json
 import threading
+from collections.abc import Callable
 from dataclasses import FrozenInstanceError
 from pathlib import Path
 
@@ -493,34 +494,41 @@ def test_terminal_sink_failure_keeps_terminal_state_and_skips_checkpoint() -> No
     assert checkpoints[-1] is HistoryEvent.STEP_SUCCEEDED
 
 
+def _self_containing_list() -> list[object]:
+    cyclic: list[object] = []
+    cyclic.append(cyclic)
+    return cyclic
+
+
+_SELECTED = "execution_transition.checkpoint_state['f']"
+
+
 @pytest.mark.parametrize(
-    ("case", "fragment"),
+    ("make_value", "expected_start"),
     [
-        pytest.param("lock", "got lock", id="lock"),
-        pytest.param("set", "got set", id="set"),
-        pytest.param("cycle", "acyclic JSON value", id="cycle"),
+        pytest.param(
+            threading.Lock, f"{_SELECTED} expected JSON value; got lock", id="lock"
+        ),
+        pytest.param(
+            lambda: {1, 2}, f"{_SELECTED} expected JSON value; got set", id="set"
+        ),
+        pytest.param(
+            _self_containing_list,
+            f"{_SELECTED}[0] expected acyclic JSON value",
+            id="cycle",
+        ),
     ],
 )
-def test_non_json_selected_state_raises_before_sink(case: str, fragment: str) -> None:
-    if case == "lock":
-        bad_value: object = threading.Lock()
-    elif case == "set":
-        bad_value = {1, 2}
-    else:
-        cyclic: list[object] = []
-        cyclic.append(cyclic)
-        bad_value = cyclic
-
+def test_non_json_selected_state_raises_before_sink(
+    make_value: Callable[[], object], expected_start: str
+) -> None:
     sink: list[ExecutionTransition] = []
     tx = _transaction(Step("step", 1))
-    tx.state["f"] = bad_value
+    tx.state["f"] = make_value()
     emitter = _TransitionEmitter(sink.append, transition_state_fields=("f",))
 
     with pytest.raises(JsonStateError) as excinfo:
         emitter.append(tx, HistoryEvent.TRANSACTION_STARTED)
 
-    assert str(excinfo.value).startswith(
-        "execution_transition.checkpoint_state['f']"
-    )
-    assert fragment in str(excinfo.value)
+    assert str(excinfo.value).startswith(expected_start)
     assert sink == []
