@@ -3,12 +3,15 @@
 from __future__ import annotations
 
 import json
+import threading
 from dataclasses import FrozenInstanceError
 from pathlib import Path
 
 import pytest
 
 from rpacore import ExecutionTransition
+from rpacore._json_state import JsonStateError
+from rpacore._kernel import _TransitionEmitter
 from rpacore.context import ProcessContext
 from rpacore.engine import Engine
 from rpacore.exceptions import (
@@ -488,3 +491,36 @@ def test_terminal_sink_failure_keeps_terminal_state_and_skips_checkpoint() -> No
     assert observed[-1] is HistoryEvent.TRANSACTION_COMPLETED
     assert HistoryEvent.TRANSACTION_COMPLETED not in checkpoints
     assert checkpoints[-1] is HistoryEvent.STEP_SUCCEEDED
+
+
+@pytest.mark.parametrize(
+    ("case", "fragment"),
+    [
+        pytest.param("lock", "got lock", id="lock"),
+        pytest.param("set", "got set", id="set"),
+        pytest.param("cycle", "acyclic JSON value", id="cycle"),
+    ],
+)
+def test_non_json_selected_state_raises_before_sink(case: str, fragment: str) -> None:
+    if case == "lock":
+        bad_value: object = threading.Lock()
+    elif case == "set":
+        bad_value = {1, 2}
+    else:
+        cyclic: list[object] = []
+        cyclic.append(cyclic)
+        bad_value = cyclic
+
+    sink: list[ExecutionTransition] = []
+    tx = _transaction(Step("step", 1))
+    tx.state["f"] = bad_value
+    emitter = _TransitionEmitter(sink.append, transition_state_fields=("f",))
+
+    with pytest.raises(JsonStateError) as excinfo:
+        emitter.append(tx, HistoryEvent.TRANSACTION_STARTED)
+
+    assert str(excinfo.value).startswith(
+        "execution_transition.checkpoint_state['f']"
+    )
+    assert fragment in str(excinfo.value)
+    assert sink == []

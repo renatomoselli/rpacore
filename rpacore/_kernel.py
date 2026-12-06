@@ -3,7 +3,6 @@
 from __future__ import annotations
 
 from collections.abc import Callable, Iterable
-from copy import deepcopy
 
 from rpacore.outcome import OutcomeCategory
 from rpacore.step import Step
@@ -73,7 +72,7 @@ class _TransitionEmitter:
         checkpoint_state: dict[str, object] = {}
         if include_checkpoint_state:
             checkpoint_state = {
-                field: deepcopy(transaction.state[field])
+                field: transaction.state[field]
                 for field in self._transition_state_fields
                 if field in transaction.state
             }
