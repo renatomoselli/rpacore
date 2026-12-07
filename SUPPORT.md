@@ -5,7 +5,7 @@ public APIs, packaging, generated project scaffolds, and public documentation.
 
 ## Supported Versions
 
-The `0.3.x` release line receives compatibility and security fixes as
+The `0.4.x` release line receives compatibility and security fixes as
 maintainer availability permits. Local forks are not supported release lines.
 
 ## Supported Platforms

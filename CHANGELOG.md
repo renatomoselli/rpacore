@@ -2,7 +2,7 @@
 
 All notable user-facing changes are recorded here.
 
-## Unreleased
+## v0.4.0 - 2026-12-07
 
 ### Added
 
@@ -205,6 +205,8 @@ All notable user-facing changes are recorded here.
   with no numeric range is removed; use `None` for an open end, noting it does
   not itself require finiteness. No migration, signature change or examples
   update is needed.
+
+See [Migrating from v0.3 to v0.4](docs/v0.4-migration.md).
 
 ## v0.3.0 - 2026-09-03
 

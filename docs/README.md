@@ -38,6 +38,8 @@ Start here:
   application code.
 - [Migrating from v0.2 to v0.3](v0.3-migration.md): breaking vocabulary,
   record-version, scaffold, and SQLite migration changes.
+- [Migrating from v0.3 to v0.4](v0.4-migration.md): queue schema and record
+  versions, queue retry timing, and scaffold and configuration changes.
 - [Runtime Dependency Decisions](runtime-dependencies.md): runtime, optional,
   and development dependency posture.
 - [Non-Goals](non-goals.md): deferred features and rejected runtime behavior.

@@ -171,7 +171,7 @@ if not module_path.with_name("py.typed").is_file():
 expected_public_exports = {tuple(_FROZEN_PUBLIC_EXPORTS)!r}
 if tuple(rpacore.__all__) != expected_public_exports:
     raise SystemExit(
-        "installed package public exports differ from the frozen v0.3 contract: "
+        "installed package public exports differ from the frozen public-export contract: "
         f"{{rpacore.__all__!r}}"
     )
 for retired_name in ("Skill", "SkillReport"):

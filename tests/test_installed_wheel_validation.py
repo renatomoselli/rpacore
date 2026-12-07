@@ -40,7 +40,7 @@ def test_smoke_code_exercises_public_configuration_and_query_apis(tmp_path: Path
     assert "expected_public_exports" in smoke_code
     assert "retired_name" in smoke_code
     assert "rpacore.skill" in smoke_code
-    assert "frozen v0.3 contract" in smoke_code
+    assert "frozen public-export contract" in smoke_code
     assert "ExecutionTransition" in smoke_code
     assert "transition_sink=transitions.append" in smoke_code
     assert 'transition_state_fields=("ran",)' in smoke_code
