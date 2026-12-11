@@ -497,7 +497,5 @@ class Engine:
                 "retry_number": exc.retry_number,
                 "exception_type": type(exc).__name__,
             },
-            exc_info=(type(cause), cause, cause.__traceback__)
-            if cause is not None
-            else None,
+            exc_info=cause,
         )
