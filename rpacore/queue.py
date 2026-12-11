@@ -38,8 +38,10 @@ from rpacore._sqlite import (
     ensure_supported_schema,
     validate_durable_sqlite_path,
 )
+from rpacore._sqlite_retry import _run_preparation_with_retries
 from rpacore._validation import type_error, value_error
 from rpacore.config_validation import optional_config
+from rpacore.logger import get_logger
 
 
 class QueueStatus(StrEnum):
@@ -445,20 +447,33 @@ class SqliteQueue:
         self.retry_backoff: float = retry_backoff
         self._clock: _Clock = _SYSTEM_CLOCK
 
-        conn = _connect(self.db_path)
-        try:
-            # These checks must precede the persistent journal policy. The
-            # checks inside _ensure_schema protect every later connection.
-            ensure_database_compatibility(conn)
-            ensure_supported_schema(
-                conn,
-                component=_QUEUE_SCHEMA_COMPONENT,
-                supported_version=_QUEUE_SCHEMA_VERSION,
-            )
-            configure_rollback_journal(conn)
-            _ensure_schema(conn)
-        finally:
-            conn.close()
+        def prepare_storage() -> None:
+            conn = _connect(self.db_path)
+            try:
+                # These checks must precede the persistent journal policy. The
+                # checks inside _ensure_schema protect every later connection.
+                ensure_database_compatibility(conn)
+                ensure_supported_schema(
+                    conn,
+                    component=_QUEUE_SCHEMA_COMPONENT,
+                    supported_version=_QUEUE_SCHEMA_VERSION,
+                )
+                configure_rollback_journal(conn)
+                _ensure_schema(conn)
+            finally:
+                conn.close()
+
+        _run_preparation_with_retries(
+            prepare_storage,
+            max_attempts=3,
+            delay_seconds=0.05,
+            clock=self._clock,
+            log_source=lambda: get_logger(),
+            event="queue_prepare_retry",
+            operation="prepare_queue_database",
+            worker_id="",
+            queue_item_id="",
+        )
 
     def get_item(self, item_id: str) -> QueueItem | None:
         """Return a queue item by ID, or None if not found."""

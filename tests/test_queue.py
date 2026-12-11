@@ -2,8 +2,10 @@
 
 from __future__ import annotations
 
+import logging
 import multiprocessing
 import threading
+from contextlib import contextmanager
 import time
 import sqlite3
 from datetime import datetime, timedelta, timezone
@@ -24,6 +26,7 @@ from rpacore.queue import (
     QueueStatus,
     SqliteQueue,
 )
+from rpacore._sqlite_retry import _PreparationStopped, _run_preparation_with_retries
 from rpacore.runner import run_queue_loop
 from rpacore.step import Step
 from rpacore.transaction import Transaction
@@ -56,6 +59,69 @@ class _ManualClock:
 
     def advance(self, seconds: int) -> None:
         self.now += timedelta(seconds=seconds)
+
+
+class _RecordHandler(logging.Handler):
+    def __init__(self) -> None:
+        super().__init__(level=logging.WARNING)
+        self.records: list[logging.LogRecord] = []
+
+    def emit(self, record: logging.LogRecord) -> None:
+        self.records.append(record)
+
+
+@contextmanager
+def _captured_prepare_warnings():
+    # get_logger() sets propagate=False on "rpacore", so attach directly.
+    handler = _RecordHandler()
+    logger = logging.getLogger("rpacore")
+    previous_level = logger.level
+    logger.addHandler(handler)
+    logger.setLevel(logging.WARNING)
+    try:
+        yield handler.records
+    finally:
+        logger.removeHandler(handler)
+        logger.setLevel(previous_level)
+
+
+def _count_connections(monkeypatch):
+    connections: list[sqlite3.Connection] = []
+    real_connect = queue_module._connect
+
+    def counting_connect(path):
+        conn = real_connect(path)
+        connections.append(conn)
+        return conn
+
+    monkeypatch.setattr(queue_module, "_connect", counting_connect)
+    return connections
+
+
+def _patch_startup_preparation(monkeypatch, errors):
+    """Fail preparation with each error in order, then delegate to the real schema check."""
+    clock = _ManualClock(datetime.now(timezone.utc))
+    monkeypatch.setattr(queue_module, "_SYSTEM_CLOCK", clock)
+    connections = _count_connections(monkeypatch)
+    real_ensure = queue_module._ensure_schema
+    pending = list(errors)
+
+    def flaky_ensure(conn):
+        if pending:
+            raise pending.pop(0)
+        return real_ensure(conn)
+
+    monkeypatch.setattr(queue_module, "_ensure_schema", flaky_ensure)
+    return clock, connections
+
+
+def _prepare_warnings(records):
+    return [r for r in records if getattr(r, "event", None) == "queue_prepare_retry"]
+
+
+def _assert_closed(conn: sqlite3.Connection) -> None:
+    with pytest.raises(sqlite3.ProgrammingError):
+        conn.execute("SELECT 1")
 
 
 def claim_from_spawned_process(db_path: str, worker_id: str, results) -> None:
@@ -147,6 +213,132 @@ def test_direct_next_item_does_not_retry_locked_claim(tmp_path, monkeypatch, cap
     assert not any(getattr(record, "event", None) == "queue_claim_retry" for record in caplog.records)
     assert queue.get_item(queued.id).status is QueueStatus.PENDING
     assert queue.list_attempts(queued.id) == []
+
+
+@pytest.mark.parametrize("failures", [1, 2], ids=["locked-once", "locked-twice"])
+def test_startup_prepare_retries_transient_lock(tmp_path, monkeypatch, failures):
+    errors = [sqlite3.OperationalError("database is locked") for _ in range(failures)]
+    clock, connections = _patch_startup_preparation(monkeypatch, errors)
+    with _captured_prepare_warnings() as records:
+        queue = make_queue(tmp_path)
+
+    assert len(connections) == failures + 1
+    for conn in connections:
+        _assert_closed(conn)
+    assert clock.sleeps == [0.05, 0.1][:failures]
+    warnings = _prepare_warnings(records)
+    assert len(warnings) == failures
+    for attempt, warning in enumerate(warnings, start=1):
+        assert warning.levelno == logging.WARNING
+        assert warning.name == "rpacore"
+        assert warning.operation == "prepare_queue_database"
+        assert warning.worker_id == ""
+        assert warning.queue_item_id == ""
+        assert warning.max_attempts == 3
+        assert warning.attempt == attempt
+        assert warning.retry_delay_seconds == [0.05, 0.1][attempt - 1]
+
+    item = make_item("startup-retry")
+    queue.add(item)
+    claimed = queue.next_item("startup-worker")
+    assert claimed is not None and claimed.id == item.id
+
+
+def test_startup_prepare_exhausted_lock_raises_original_error(tmp_path, monkeypatch):
+    errors = [sqlite3.OperationalError("database is locked") for _ in range(3)]
+    clock, connections = _patch_startup_preparation(monkeypatch, errors)
+    with _captured_prepare_warnings() as records, pytest.raises(sqlite3.OperationalError) as raised:
+        make_queue(tmp_path)
+
+    assert raised.value is errors[2]
+    assert len(connections) == 3
+    for conn in connections:
+        _assert_closed(conn)
+    assert clock.sleeps == [0.05, 0.1]
+    warnings = _prepare_warnings(records)
+    assert [warning.attempt for warning in warnings] == [1, 2]
+
+
+def test_startup_prepare_non_transient_error_is_not_retried(tmp_path, monkeypatch):
+    error = sqlite3.OperationalError("disk I/O error")
+    clock, connections = _patch_startup_preparation(monkeypatch, [error])
+    with _captured_prepare_warnings() as records, pytest.raises(sqlite3.OperationalError) as raised:
+        make_queue(tmp_path)
+
+    assert raised.value is error
+    assert len(connections) == 1
+    _assert_closed(connections[0])
+    assert _prepare_warnings(records) == []
+    assert clock.sleeps == []
+
+
+def test_startup_prepare_takes_no_write_lock_when_current(tmp_path, monkeypatch):
+    queue = make_queue(tmp_path)
+    clock = _ManualClock(datetime.now(timezone.utc))
+    monkeypatch.setattr(queue_module, "_SYSTEM_CLOCK", clock)
+    connections = _count_connections(monkeypatch)
+    lock = sqlite3.connect(queue.db_path)
+    try:
+        lock.execute("BEGIN IMMEDIATE")
+        with _captured_prepare_warnings() as records:
+            SqliteQueue({"db_path": queue.db_path})
+    finally:
+        lock.rollback()
+        lock.close()
+
+    assert len(connections) == 1
+    _assert_closed(connections[0])
+    assert _prepare_warnings(records) == []
+    assert clock.sleeps == []
+
+
+def test_startup_prepare_stop_between_attempts_raises():
+    attempts = 0
+
+    def prepare():
+        nonlocal attempts
+        attempts += 1
+        raise sqlite3.OperationalError("database is locked")
+
+    clock = _ManualClock(datetime.now(timezone.utc))
+    with _captured_prepare_warnings() as records, pytest.raises(_PreparationStopped):
+        _run_preparation_with_retries(
+            prepare,
+            max_attempts=3,
+            delay_seconds=0.05,
+            clock=clock,
+            log_source=lambda: logging.getLogger("rpacore"),
+            event="queue_prepare_retry",
+            operation="prepare_queue_database",
+            worker_id="",
+            queue_item_id="",
+            should_stop=lambda: True,
+        )
+
+    assert attempts == 1
+    assert clock.sleeps == [0.05]
+    assert len(_prepare_warnings(records)) == 1
+
+
+def test_startup_prepare_does_not_resolve_logger_without_retry(tmp_path):
+    logger = logging.getLogger("rpacore")
+    saved_handlers, saved_propagate, saved_level = (
+        list(logger.handlers),
+        logger.propagate,
+        logger.level,
+    )
+    try:
+        logger.handlers = []
+        logger.propagate = True
+        logger.setLevel(logging.NOTSET)
+        make_queue(tmp_path)
+        assert logger.handlers == []
+        assert logger.propagate is True
+    finally:
+        logger.handlers = saved_handlers
+        logger.propagate = saved_propagate
+        logger.setLevel(saved_level)
+
 
 class TestSqliteQueueConfig:
     def test_default_config(self, tmp_path):
