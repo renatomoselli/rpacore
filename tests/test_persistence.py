@@ -7,7 +7,7 @@ import subprocess
 import sys
 import warnings
 from contextlib import closing
-from datetime import date
+from datetime import date, tzinfo
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
@@ -3097,6 +3097,7 @@ class TestSinceFilterUtc:
         assert len(caught) == 1
         assert caught[0].category is FutureWarning
         assert str(caught[0].message) == self._NAIVE_MESSAGE
+        assert caught[0].filename == __file__
 
     @pytest.mark.parametrize("reader", ["list", "iter"])
     def test_date_since_warns_once_and_compares_as_utc_midnight(
@@ -3123,6 +3124,7 @@ class TestSinceFilterUtc:
         assert len(caught) == 1
         assert caught[0].category is FutureWarning
         assert str(caught[0].message) == self._DATE_MESSAGE
+        assert caught[0].filename == __file__
 
     @pytest.mark.parametrize("reader", ["list", "iter"])
     def test_non_datetime_since_raises_before_opening_database(
@@ -3407,6 +3409,7 @@ class TestSinceFilterUtc:
             assert str(caught[0].message) == (
                 self._NAIVE_MESSAGE if message == "naive" else self._DATE_MESSAGE
             )
+            assert caught[0].filename == __file__
             assert list(transactions) == []
             assert len(caught) == 1
 
@@ -3414,8 +3417,6 @@ class TestSinceFilterUtc:
     def test_since_tzinfo_with_none_offset_compares_as_utc(
         self, reader, db_path
     ) -> None:
-        from datetime import tzinfo
-
         class _NoOffsetTz(tzinfo):
             def utcoffset(self, dt):
                 return None
@@ -3447,3 +3448,4 @@ class TestSinceFilterUtc:
         assert len(caught) == 1
         assert caught[0].category is FutureWarning
         assert str(caught[0].message) == self._NAIVE_MESSAGE
+        assert caught[0].filename == __file__

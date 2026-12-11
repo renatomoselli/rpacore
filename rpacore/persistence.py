@@ -8,7 +8,7 @@ import sqlite3
 import warnings
 from collections.abc import Iterable, Iterator
 from dataclasses import dataclass
-from datetime import date, datetime, timezone
+from datetime import date, datetime, time, timezone
 
 from rpacore._json_state import validate_json_object
 from rpacore._sqlite import (
@@ -41,6 +41,10 @@ _TRANSACTION_SCHEMA_VERSION = TRANSACTION_SCHEMA_VERSION
 _QUERY_PAGE_FORMAT_VERSION = 1
 _QUERY_MAX_LIMIT = 1_000
 _MIGRATION_BATCH_SIZE = 500
+# UTC sort/filter key for list/iter. Saves and the v7 migration fill
+# created_at_utc from every aware created_at, so a non-empty created_at beside
+# an empty created_at_utc is a naive isoformat() value, compared as UTC. Rows
+# with no creation time get '' and fail any since, sorting last.
 _CREATED_AT_EFFECTIVE_KEY = (
     "CASE WHEN created_at_utc <> '' THEN created_at_utc "
     "WHEN created_at = '' THEN '' ELSE created_at || '+00:00' END"
@@ -607,29 +611,32 @@ def _query_timestamp(value: datetime | None, *, field: str) -> str | None:
     return value.astimezone(timezone.utc).isoformat()
 
 
-def _since_timestamp(value: datetime | date | None) -> str | None:
-    """Normalize a ``since`` boundary for list/iter, warning on ambiguous types."""
+def _since_timestamp(value: object) -> str | None:
+    """Normalize a list/iter ``since`` boundary to a UTC ISO string.
+
+    Naive datetimes and dates are still read as UTC but warn; they become an
+    error in 0.5. Call this directly from the public function: ``stacklevel=3``
+    attributes the warning to that function's caller.
+    """
     if value is None:
         return None
     if isinstance(value, datetime):
         if _is_aware_timestamp(value):
             return _query_timestamp(value, field="since")
-        warnings.warn(
-            "since without a timezone is read as UTC; pass a timezone-aware datetime. "
-            "This will raise an error in rpacore 0.5.",
-            FutureWarning,
-            stacklevel=3,
-        )
-        return value.replace(tzinfo=timezone.utc).isoformat()
-    if isinstance(value, date):
-        warnings.warn(
-            "since as a date is read as midnight UTC; pass a timezone-aware datetime. "
-            "This will raise an error in rpacore 0.5.",
-            FutureWarning,
-            stacklevel=3,
-        )
-        return datetime(value.year, value.month, value.day, tzinfo=timezone.utc).isoformat()
-    raise TypeError("since must be datetime or None")
+        boundary = value.replace(tzinfo=timezone.utc)
+        reading = "without a timezone is read as UTC"
+    elif isinstance(value, date):
+        boundary = datetime.combine(value, time(), tzinfo=timezone.utc)
+        reading = "as a date is read as midnight UTC"
+    else:
+        raise TypeError("since must be datetime or None")
+    warnings.warn(
+        f"since {reading}; pass a timezone-aware datetime. "
+        "This will raise an error in rpacore 0.5.",
+        FutureWarning,
+        stacklevel=3,
+    )
+    return boundary.isoformat()
 
 
 def _transaction_id_query(
@@ -1163,12 +1170,15 @@ def list_transactions(
     limit: int = 100,
     readonly: bool = False,
 ) -> list[Transaction]:
-    """Return transactions matching optional filters, newest first.
+    """Return transactions matching optional filters, newest first by UTC instant.
 
     Args:
         db_path: Path to the SQLite database.
         status:  Only return transactions with this status. Returns all if None.
-        since:   Only return transactions created at or after this datetime.
+        since:   Only return transactions created at or after this instant.
+                  Pass a timezone-aware datetime; a naive datetime or a date
+                  is read as UTC with a FutureWarning. Legacy rows stored
+                  without a timezone compare as UTC.
         metadata_filter:
                   Exact-match filter for top-level transaction metadata values.
         limit:   Maximum number of results. Defaults to 100.
@@ -1227,7 +1237,10 @@ def iter_transactions(
     metadata_filter: dict[str, object] | None = None,
     readonly: bool = False,
 ) -> Iterator[Transaction]:
-    """Yield a fixed matching transaction set, newest first.
+    """Yield a fixed matching transaction set, newest first by UTC instant.
+
+    Filters match :func:`list_transactions`, without its limit; argument
+    errors and the ``since`` warning surface on the first iteration.
 
     Matching identifiers are snapshotted and the inspection connection is
     closed before the first transaction is yielded. Inserts after iteration
