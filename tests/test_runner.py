@@ -4019,6 +4019,19 @@ def _startup_tx_queue(tmp_path, reference):
     return queue, str(tmp_path / "transactions.db")
 
 
+def _prepare_future_schema_transaction_db(transaction_db):
+    runner_module._prepare_transaction_database(transaction_db)
+    conn = sqlite3.connect(transaction_db)
+    try:
+        conn.execute(
+            "UPDATE rpacore_schema_versions SET version = 11 "
+            "WHERE component = 'transactions'"
+        )
+        conn.commit()
+    finally:
+        conn.close()
+
+
 def _startup_tx_warnings(caplog):
     return [
         record
@@ -4222,16 +4235,7 @@ def test_startup_transaction_prepare_non_transient_error_is_not_retried(
         disk_error = sqlite3.OperationalError("disk I/O error")
         tracked = _patch_startup_prepare(monkeypatch, [disk_error])
     else:
-        runner_module._prepare_transaction_database(transaction_db)
-        conn = sqlite3.connect(transaction_db)
-        try:
-            conn.execute(
-                "UPDATE rpacore_schema_versions SET version = 11 "
-                "WHERE component = 'transactions'"
-            )
-            conn.commit()
-        finally:
-            conn.close()
+        _prepare_future_schema_transaction_db(transaction_db)
         before = Path(transaction_db).read_bytes()
         # Empty pending list delegates to the real schema assurance; the
         # future-schema rejection happens in _prepare's compatibility read.
@@ -4281,16 +4285,7 @@ def test_startup_transaction_prepare_first_attempt_runs_when_already_stopped(
     tmp_path, monkeypatch, caplog
 ):
     queue, transaction_db = _startup_tx_queue(tmp_path, "startup-tx-prestopped")
-    runner_module._prepare_transaction_database(transaction_db)
-    conn = sqlite3.connect(transaction_db)
-    try:
-        conn.execute(
-            "UPDATE rpacore_schema_versions SET version = 11 "
-            "WHERE component = 'transactions'"
-        )
-        conn.commit()
-    finally:
-        conn.close()
+    _prepare_future_schema_transaction_db(transaction_db)
     tracked = _patch_startup_prepare(monkeypatch, [])
     stop = threading.Event()
     stop.set()
