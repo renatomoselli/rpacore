@@ -5,9 +5,10 @@ import binascii
 import hashlib
 import json
 import sqlite3
+import warnings
 from collections.abc import Iterable, Iterator
 from dataclasses import dataclass
-from datetime import datetime, timezone
+from datetime import date, datetime, timezone
 
 from rpacore._json_state import validate_json_object
 from rpacore._sqlite import (
@@ -40,6 +41,10 @@ _TRANSACTION_SCHEMA_VERSION = TRANSACTION_SCHEMA_VERSION
 _QUERY_PAGE_FORMAT_VERSION = 1
 _QUERY_MAX_LIMIT = 1_000
 _MIGRATION_BATCH_SIZE = 500
+_CREATED_AT_EFFECTIVE_KEY = (
+    "CASE WHEN created_at_utc <> '' THEN created_at_utc "
+    "WHEN created_at = '' THEN '' ELSE created_at || '+00:00' END"
+)
 
 
 @dataclass(frozen=True)
@@ -602,6 +607,61 @@ def _query_timestamp(value: datetime | None, *, field: str) -> str | None:
     return value.astimezone(timezone.utc).isoformat()
 
 
+def _since_timestamp(value: datetime | date | None) -> str | None:
+    """Normalize a ``since`` boundary for list/iter, warning on ambiguous types."""
+    if value is None:
+        return None
+    if isinstance(value, datetime):
+        if _is_aware_timestamp(value):
+            return _query_timestamp(value, field="since")
+        warnings.warn(
+            "since without a timezone is read as UTC; pass a timezone-aware datetime. "
+            "This will raise an error in rpacore 0.5.",
+            FutureWarning,
+            stacklevel=3,
+        )
+        return value.replace(tzinfo=timezone.utc).isoformat()
+    if isinstance(value, date):
+        warnings.warn(
+            "since as a date is read as midnight UTC; pass a timezone-aware datetime. "
+            "This will raise an error in rpacore 0.5.",
+            FutureWarning,
+            stacklevel=3,
+        )
+        return datetime(value.year, value.month, value.day, tzinfo=timezone.utc).isoformat()
+    raise TypeError("since must be datetime or None")
+
+
+def _transaction_id_query(
+    *,
+    status: Status | None,
+    normalized_since: str | None,
+    metadata_json: dict[str, str],
+    limit: int | None,
+) -> tuple[str, list[object]]:
+    query = "SELECT id FROM transactions WHERE 1=1"
+    params: list[object] = []
+    if status is not None:
+        query += " AND status = ?"
+        params.append(str(status))
+    if normalized_since is not None:
+        query += " AND " + _CREATED_AT_EFFECTIVE_KEY + " >= ?"
+        params.append(normalized_since)
+    for key, value_json in sorted(metadata_json.items()):
+        query += (
+            " AND EXISTS ("
+            "SELECT 1 FROM transaction_metadata tm "
+            "WHERE tm.transaction_id = transactions.id "
+            "AND tm.key = ? AND tm.value_json = ?)"
+        )
+        params.extend([key, value_json])
+    query += " ORDER BY " + _CREATED_AT_EFFECTIVE_KEY + " DESC, id ASC"
+    if limit is not None:
+        query += " LIMIT ?"
+        params.append(limit)
+    return query, params
+
+
 def _serialized_transaction(
     transaction: Transaction,
 ) -> tuple[str, dict[str, str], list[tuple[str, int, str, str, str, str, str]]]:
@@ -1116,6 +1176,7 @@ def list_transactions(
     A selected transaction removed by concurrent cleanup before its deferred
     load is omitted. Every other load failure propagates.
     """
+    normalized_since = _since_timestamp(since)
     metadata_json = (
         _metadata_to_storage(metadata_filter, path="metadata_filter")
         if metadata_filter is not None
@@ -1133,24 +1194,12 @@ def list_transactions(
             )
         else:
             _ensure_schema(conn)
-        query = "SELECT id FROM transactions WHERE 1=1"
-        params: list[object] = []
-        if status is not None:
-            query += " AND status = ?"
-            params.append(str(status))
-        if since is not None:
-            query += " AND created_at >= ?"
-            params.append(since.isoformat())
-        for key, value_json in sorted(metadata_json.items()):
-            query += (
-                " AND EXISTS ("
-                "SELECT 1 FROM transaction_metadata tm "
-                "WHERE tm.transaction_id = transactions.id "
-                "AND tm.key = ? AND tm.value_json = ?)"
-            )
-            params.extend([key, value_json])
-        query += " ORDER BY created_at DESC, id ASC LIMIT ?"
-        params.append(limit)
+        query, params = _transaction_id_query(
+            status=status,
+            normalized_since=normalized_since,
+            metadata_json=metadata_json,
+            limit=limit,
+        )
         rows = conn.execute(query, params).fetchall()
         transaction_ids = [row["id"] for row in rows]
     finally:
@@ -1186,6 +1235,7 @@ def iter_transactions(
     when that transaction is loaded. A transaction deleted before its deferred
     load is omitted. Every other load failure propagates.
     """
+    normalized_since = _since_timestamp(since)
     metadata_json = (
         _metadata_to_storage(metadata_filter, path="metadata_filter")
         if metadata_filter is not None
@@ -1203,23 +1253,12 @@ def iter_transactions(
             )
         else:
             _ensure_schema(conn)
-        query = "SELECT id FROM transactions WHERE 1=1"
-        params: list[object] = []
-        if status is not None:
-            query += " AND status = ?"
-            params.append(str(status))
-        if since is not None:
-            query += " AND created_at >= ?"
-            params.append(since.isoformat())
-        for key, value_json in sorted(metadata_json.items()):
-            query += (
-                " AND EXISTS ("
-                "SELECT 1 FROM transaction_metadata tm "
-                "WHERE tm.transaction_id = transactions.id "
-                "AND tm.key = ? AND tm.value_json = ?)"
-            )
-            params.extend([key, value_json])
-        query += " ORDER BY created_at DESC, id ASC"
+        query, params = _transaction_id_query(
+            status=status,
+            normalized_since=normalized_since,
+            metadata_json=metadata_json,
+            limit=None,
+        )
         transaction_ids = [row["id"] for row in conn.execute(query, params)]
     finally:
         conn.close()

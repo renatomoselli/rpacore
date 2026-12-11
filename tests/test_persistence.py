@@ -1,8 +1,13 @@
 """Tests for rpacore.persistence."""
 
 import json
+import os
 import sqlite3
+import subprocess
+import sys
+import warnings
 from contextlib import closing
+from datetime import date
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
@@ -2963,3 +2968,482 @@ def test_invalid_fenced_revision_preserves_databases(tmp_path, shared, revision,
         )
     assert {path: path.read_bytes() for path in paths} == before
     assert queue.get_item(claim.id) == binding
+
+
+class TestSinceFilterUtc:
+    _NAIVE_MESSAGE = (
+        "since without a timezone is read as UTC; pass a timezone-aware datetime. "
+        "This will raise an error in rpacore 0.5."
+    )
+    _DATE_MESSAGE = (
+        "since as a date is read as midnight UTC; pass a timezone-aware datetime. "
+        "This will raise an error in rpacore 0.5."
+    )
+    _WEST = timezone(timedelta(hours=-3))
+    _EAST = timezone(timedelta(hours=9))
+
+    @staticmethod
+    def _fetch(reader, db_path, **kwargs):
+        if reader == "list":
+            return list_transactions(db_path, **kwargs)
+        if reader == "iter":
+            return list(iter_transactions(db_path, **kwargs))
+        raise AssertionError(f"unknown reader {reader!r}")
+
+    @staticmethod
+    def _ids(reader, db_path, **kwargs):
+        return [transaction.id for transaction in TestSinceFilterUtc._fetch(reader, db_path, **kwargs)]
+
+    @staticmethod
+    def _save(db_path, transaction_id, created_at, **kwargs):
+        transaction = make_transaction(
+            id=transaction_id, created_at=created_at, **kwargs
+        )
+        save_transaction(transaction, db_path)
+        return transaction.id
+
+    @staticmethod
+    def _update_times(db_path, transaction_id, created_at, created_at_utc):
+        conn = sqlite3.connect(db_path)
+        try:
+            conn.execute(
+                "UPDATE transactions SET created_at = ?, created_at_utc = ? WHERE id = ?",
+                (created_at, created_at_utc, transaction_id),
+            )
+            conn.commit()
+        finally:
+            conn.close()
+
+    @staticmethod
+    def _seed_order_rows(db_path):
+        # Saved in scrambled order; returned order must be by UTC instant.
+        TestSinceFilterUtc._save(
+            db_path, "no-time-row", datetime(2026, 1, 1, tzinfo=timezone.utc)
+        )
+        TestSinceFilterUtc._update_times(db_path, "no-time-row", "", "")
+        TestSinceFilterUtc._save(
+            db_path, "new-row", datetime(2026, 1, 1, 12, 10, tzinfo=timezone.utc)
+        )
+        TestSinceFilterUtc._save(
+            db_path, "naive-row", datetime(2026, 1, 1, tzinfo=timezone.utc)
+        )
+        TestSinceFilterUtc._update_times(db_path, "naive-row", "2026-01-01T12:20:00", "")
+        TestSinceFilterUtc._save(
+            db_path, "offset-row", datetime(2026, 1, 1, tzinfo=timezone.utc)
+        )
+        TestSinceFilterUtc._update_times(
+            db_path,
+            "offset-row",
+            "2026-01-01T09:30:00-03:00",
+            "2026-01-01T12:30:00+00:00",
+        )
+        return ["offset-row", "naive-row", "new-row", "no-time-row"]
+
+    @pytest.mark.parametrize("reader", ["list", "iter"])
+    def test_aware_since_selects_by_utc_instant(self, reader, db_path) -> None:
+        record_id = self._save(
+            db_path,
+            "aware-record",
+            datetime(2026, 1, 1, 12, 0, tzinfo=timezone.utc),
+        )
+        cases = [
+            (datetime(2026, 1, 1, 10, 0, tzinfo=self._WEST), []),
+            (datetime(2026, 1, 1, 13, 0, tzinfo=timezone.utc), []),
+            (datetime(2026, 1, 1, 9, 0, tzinfo=self._WEST), [record_id]),
+            (datetime(2026, 1, 1, 9, 0, 0, 1, tzinfo=self._WEST), []),
+            (datetime(2026, 1, 1, 20, 0, tzinfo=self._EAST), [record_id]),
+        ]
+        for since, expected in cases:
+            assert self._ids(reader, db_path, since=since) == expected
+
+    @pytest.mark.parametrize("reader", ["list", "iter"])
+    def test_aware_since_uses_utc_key_of_legacy_offset_row(self, reader, db_path) -> None:
+        legacy_id = self._save(
+            db_path, "legacy-row", datetime(2026, 1, 1, tzinfo=timezone.utc)
+        )
+        self._update_times(
+            db_path,
+            legacy_id,
+            "2026-01-01T09:00:00-03:00",
+            "2026-01-01T12:00:00+00:00",
+        )
+
+        assert self._ids(
+            reader,
+            db_path,
+            since=datetime(2026, 1, 1, 11, 30, tzinfo=timezone.utc),
+        ) == [legacy_id]
+
+    @pytest.mark.parametrize("reader", ["list", "iter"])
+    def test_naive_since_warns_once_and_compares_as_utc(self, reader, db_path) -> None:
+        self._save(
+            db_path, "before-row", datetime(2026, 1, 1, 11, 59, 59, tzinfo=timezone.utc)
+        )
+        at_id = self._save(
+            db_path, "at-row", datetime(2026, 1, 1, 12, 0, tzinfo=timezone.utc)
+        )
+        expected = self._ids(
+            reader,
+            db_path,
+            since=datetime(2026, 1, 1, 12, 0, tzinfo=timezone.utc),
+        )
+        assert expected == [at_id]
+
+        with warnings.catch_warnings(record=True) as caught:
+            warnings.simplefilter("always")
+            ids = self._ids(reader, db_path, since=datetime(2026, 1, 1, 12, 0))
+
+        assert ids == expected
+        assert len(caught) == 1
+        assert caught[0].category is FutureWarning
+        assert str(caught[0].message) == self._NAIVE_MESSAGE
+
+    @pytest.mark.parametrize("reader", ["list", "iter"])
+    def test_date_since_warns_once_and_compares_as_utc_midnight(
+        self, reader, db_path
+    ) -> None:
+        self._save(
+            db_path,
+            "before-row",
+            datetime(2025, 12, 31, 23, 59, 59, 999999, tzinfo=timezone.utc),
+        )
+        at_id = self._save(
+            db_path, "at-row", datetime(2026, 1, 1, 0, 0, tzinfo=timezone.utc)
+        )
+        expected = self._ids(
+            reader, db_path, since=datetime(2026, 1, 1, tzinfo=timezone.utc)
+        )
+        assert expected == [at_id]
+
+        with warnings.catch_warnings(record=True) as caught:
+            warnings.simplefilter("always")
+            ids = self._ids(reader, db_path, since=date(2026, 1, 1))
+
+        assert ids == expected
+        assert len(caught) == 1
+        assert caught[0].category is FutureWarning
+        assert str(caught[0].message) == self._DATE_MESSAGE
+
+    @pytest.mark.parametrize("reader", ["list", "iter"])
+    def test_non_datetime_since_raises_before_opening_database(
+        self, reader, tmp_path
+    ) -> None:
+        for index, bad_since in enumerate(("2026-01-01", 0)):
+            fresh_path = tmp_path / f"fresh-{index}.db"
+            if reader == "list":
+                with pytest.raises(TypeError) as exc_info:
+                    list_transactions(str(fresh_path), since=bad_since)
+            else:
+                transactions = iter_transactions(str(fresh_path), since=bad_since)
+                with pytest.raises(TypeError) as exc_info:
+                    next(transactions)
+            assert str(exc_info.value) == "since must be datetime or None"
+            assert not fresh_path.exists()
+
+    @pytest.mark.parametrize("reader", ["list", "iter"])
+    def test_naive_since_warning_visible_to_imported_caller(
+        self, reader, tmp_path
+    ) -> None:
+        if reader == "list":
+            call = "list_transactions(db_path, since=datetime(2026, 1, 1, 12, 0))"
+        else:
+            call = "list(iter_transactions(db_path, since=datetime(2026, 1, 1, 12, 0)))"
+        source = (
+            "from datetime import datetime, timezone\n"
+            "from pathlib import Path\n"
+            "from rpacore.persistence import iter_transactions, list_transactions, save_transaction\n"
+            "from rpacore.transaction import Transaction\n"
+            "\n"
+            'db_path = str(Path(__file__).resolve().with_name("caller.db"))\n'
+            "save_transaction(Transaction(reference='caller', "
+            "definition_identity='tests.persistence/v1', "
+            "created_at=datetime(2026, 1, 1, 12, 0, tzinfo=timezone.utc)), db_path)\n"
+            f"{call}\n"
+        )
+        (tmp_path / "since_caller.py").write_text(source, encoding="utf-8")
+
+        env = {
+            key: value
+            for key, value in os.environ.items()
+            if key not in {"PYTHONWARNINGS", "PYTHONDEVMODE"}
+        }
+        repo_root = str(Path(__file__).resolve().parents[1])
+        existing = env.get("PYTHONPATH")
+        env["PYTHONPATH"] = repo_root if not existing else repo_root + os.pathsep + existing
+
+        result = subprocess.run(
+            [sys.executable, "-c", "import since_caller"],
+            cwd=tmp_path,
+            env=env,
+            capture_output=True,
+            text=True,
+            timeout=60,
+        )
+
+        assert result.returncode == 0, result.stderr
+        assert "FutureWarning" in result.stderr
+        assert "since_caller.py" in result.stderr
+
+    @pytest.mark.parametrize("reader", ["list", "iter"])
+    def test_legacy_naive_row_compares_as_utc(self, reader, db_path) -> None:
+        legacy_id = self._save(
+            db_path, "legacy-naive", datetime(2026, 1, 1, tzinfo=timezone.utc)
+        )
+        self._update_times(db_path, legacy_id, "2026-01-01T12:00:00", "")
+        cases = [
+            (datetime(2026, 1, 1, 12, 0, tzinfo=timezone.utc), [legacy_id]),
+            (datetime(2026, 1, 1, 9, 30, tzinfo=timezone.utc), [legacy_id]),
+            (datetime(2026, 1, 1, 12, 0, 0, 1, tzinfo=timezone.utc), []),
+            (datetime(2026, 1, 1, 11, 0, tzinfo=self._WEST), []),
+        ]
+        for since, expected in cases:
+            assert self._ids(reader, db_path, since=since) == expected
+
+    @pytest.mark.parametrize("reader", ["list", "iter"])
+    def test_row_without_creation_time_never_matches_since(self, reader, db_path) -> None:
+        unknown_id = self._save(
+            db_path, "unknown-row", datetime(2026, 1, 1, tzinfo=timezone.utc)
+        )
+        self._update_times(db_path, unknown_id, "", "")
+        for since in (
+            datetime(2020, 1, 1, tzinfo=timezone.utc),
+            datetime(2026, 1, 1, 12, 0, tzinfo=timezone.utc),
+            datetime(2026, 1, 1, 9, 0, tzinfo=self._WEST),
+        ):
+            assert self._ids(reader, db_path, since=since) == []
+
+    @pytest.mark.parametrize("reader", ["list", "iter"])
+    def test_results_ordered_by_utc_instant(self, reader, db_path) -> None:
+        expected = self._seed_order_rows(db_path)
+
+        assert self._ids(reader, db_path) == expected
+
+    @pytest.mark.parametrize("reader", ["list", "iter"])
+    def test_equal_instants_ordered_by_ascending_id(self, reader, db_path) -> None:
+        for transaction_id in ("tie-c", "tie-a", "tie-b"):
+            self._save(
+                db_path, transaction_id, datetime(2026, 1, 1, tzinfo=timezone.utc)
+            )
+        self._update_times(
+            db_path, "tie-a", "2026-01-01T12:05:00+00:00", "2026-01-01T12:05:00+00:00"
+        )
+        self._update_times(
+            db_path, "tie-b", "2026-01-01T09:05:00-03:00", "2026-01-01T12:05:00+00:00"
+        )
+        self._update_times(db_path, "tie-c", "2026-01-01T12:05:00", "")
+
+        assert self._ids(reader, db_path) == ["tie-a", "tie-b", "tie-c"]
+
+    def test_list_limit_keeps_newest_by_utc_instant(self, db_path) -> None:
+        self._seed_order_rows(db_path)
+
+        assert [t.id for t in list_transactions(db_path, limit=1)] == ["offset-row"]
+
+    @pytest.mark.parametrize("reader", ["list", "iter"])
+    def test_aware_or_absent_since_emits_no_warning(self, reader, db_path) -> None:
+        record_id = self._save(
+            db_path,
+            "aware-record",
+            datetime(2026, 1, 1, 12, 0, tzinfo=timezone.utc),
+        )
+
+        with warnings.catch_warnings():
+            warnings.simplefilter("error")
+            assert self._ids(reader, db_path, since=None) == [record_id]
+            assert self._ids(
+                reader,
+                db_path,
+                since=datetime(2026, 1, 1, 12, 0, tzinfo=timezone.utc),
+            ) == [record_id]
+
+    @pytest.mark.parametrize("reader", ["list", "iter"])
+    def test_combined_filters_on_legacy_rows_readonly(self, reader, db_path) -> None:
+        cohort = {"cohort": "s1"}
+        successful = Status.SUCCESSFUL
+        self._save(
+            db_path,
+            "new-match",
+            datetime(2026, 1, 1, 13, 0, tzinfo=timezone.utc),
+            status=successful,
+            metadata=cohort,
+        )
+        self._save(
+            db_path,
+            "legacy-offset-match",
+            datetime(2026, 1, 1, tzinfo=timezone.utc),
+            status=successful,
+            metadata=cohort,
+        )
+        self._update_times(
+            db_path,
+            "legacy-offset-match",
+            "2026-01-01T09:30:00-03:00",
+            "2026-01-01T12:30:00+00:00",
+        )
+        self._save(
+            db_path,
+            "legacy-offset-wrong-meta",
+            datetime(2026, 1, 1, tzinfo=timezone.utc),
+            status=successful,
+            metadata={"cohort": "other"},
+        )
+        self._update_times(
+            db_path,
+            "legacy-offset-wrong-meta",
+            "2026-01-01T10:00:00-03:00",
+            "2026-01-01T13:00:00+00:00",
+        )
+        self._save(
+            db_path,
+            "legacy-naive-before",
+            datetime(2026, 1, 1, tzinfo=timezone.utc),
+            status=successful,
+            metadata=cohort,
+        )
+        self._update_times(db_path, "legacy-naive-before", "2026-01-01T11:00:00", "")
+        self._save(
+            db_path,
+            "no-time-match",
+            datetime(2026, 1, 1, tzinfo=timezone.utc),
+            status=successful,
+            metadata=cohort,
+        )
+        self._update_times(db_path, "no-time-match", "", "")
+        self._save(
+            db_path,
+            "wrong-status",
+            datetime(2026, 1, 1, 14, 0, tzinfo=timezone.utc),
+            status=Status.FAILED,
+            metadata=cohort,
+        )
+
+        assert self._ids(
+            reader,
+            db_path,
+            readonly=True,
+            status=successful,
+            metadata_filter=cohort,
+            since=datetime(2026, 1, 1, 12, 0, tzinfo=timezone.utc),
+        ) == ["new-match", "legacy-offset-match"]
+
+    def test_list_limit_cuts_through_tie_with_all_filters(self, db_path) -> None:
+        cohort = {"cohort": "s1"}
+        successful = Status.SUCCESSFUL
+        for transaction_id in ("tie-c", "tie-a", "tie-b"):
+            self._save(
+                db_path,
+                transaction_id,
+                datetime(2026, 1, 1, tzinfo=timezone.utc),
+                status=successful,
+                metadata=cohort,
+            )
+        self._update_times(
+            db_path, "tie-a", "2026-01-01T12:05:00+00:00", "2026-01-01T12:05:00+00:00"
+        )
+        self._update_times(
+            db_path, "tie-b", "2026-01-01T09:05:00-03:00", "2026-01-01T12:05:00+00:00"
+        )
+        self._update_times(db_path, "tie-c", "2026-01-01T12:05:00", "")
+        self._save(
+            db_path,
+            "newest",
+            datetime(2026, 1, 1, 12, 10, tzinfo=timezone.utc),
+            status=successful,
+            metadata=cohort,
+        )
+        self._save(
+            db_path,
+            "wrong-status",
+            datetime(2026, 1, 1, 12, 20, tzinfo=timezone.utc),
+            status=Status.FAILED,
+            metadata=cohort,
+        )
+        self._save(
+            db_path,
+            "wrong-meta",
+            datetime(2026, 1, 1, 12, 20, tzinfo=timezone.utc),
+            status=successful,
+            metadata={"cohort": "other"},
+        )
+        self._save(
+            db_path,
+            "before-cutoff",
+            datetime(2026, 1, 1, 12, 0, tzinfo=timezone.utc),
+            status=successful,
+            metadata=cohort,
+        )
+
+        assert [
+            transaction.id
+            for transaction in list_transactions(
+                db_path,
+                status=successful,
+                metadata_filter=cohort,
+                since=datetime(2026, 1, 1, 12, 1, tzinfo=timezone.utc),
+                limit=3,
+            )
+        ] == ["newest", "tie-a", "tie-b"]
+
+    @pytest.mark.parametrize(
+        "since,message",
+        [
+            (datetime(2026, 1, 1, 12, 0), "naive"),
+            (date(2026, 1, 1), "date"),
+        ],
+    )
+    def test_iter_since_warning_fires_on_first_advance(self, db_path, since, message) -> None:
+        self._save(
+            db_path, "at-row", datetime(2026, 1, 1, 12, 0, tzinfo=timezone.utc)
+        )
+
+        with warnings.catch_warnings(record=True) as caught:
+            warnings.simplefilter("always")
+            transactions = iter_transactions(db_path, since=since)
+            assert caught == []
+            first = next(transactions)
+            assert first.id == "at-row"
+            assert len(caught) == 1
+            assert caught[0].category is FutureWarning
+            assert str(caught[0].message) == (
+                self._NAIVE_MESSAGE if message == "naive" else self._DATE_MESSAGE
+            )
+            assert list(transactions) == []
+            assert len(caught) == 1
+
+    @pytest.mark.parametrize("reader", ["list", "iter"])
+    def test_since_tzinfo_with_none_offset_compares_as_utc(
+        self, reader, db_path
+    ) -> None:
+        from datetime import tzinfo
+
+        class _NoOffsetTz(tzinfo):
+            def utcoffset(self, dt):
+                return None
+
+            def dst(self, dt):
+                return None
+
+            def tzname(self, dt):
+                return None
+
+        self._save(
+            db_path,
+            "before-row",
+            datetime(2026, 1, 1, 11, 59, 59, tzinfo=timezone.utc),
+        )
+        at_id = self._save(
+            db_path, "at-row", datetime(2026, 1, 1, 12, 0, tzinfo=timezone.utc)
+        )
+
+        with warnings.catch_warnings(record=True) as caught:
+            warnings.simplefilter("always")
+            ids = self._ids(
+                reader,
+                db_path,
+                since=datetime(2026, 1, 1, 12, 0, tzinfo=_NoOffsetTz()),
+            )
+
+        assert ids == [at_id]
+        assert len(caught) == 1
+        assert caught[0].category is FutureWarning
+        assert str(caught[0].message) == self._NAIVE_MESSAGE
