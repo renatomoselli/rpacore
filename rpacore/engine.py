@@ -325,13 +325,14 @@ class Engine:
                     retry_number=transaction.retry_count,
                     code="rpacore.system.unexpected",
                 )
+                wrapped.__cause__ = exc
                 step.status = Status.FAILED
                 step.exceptions.append(wrapped)
                 transitions.append(transaction, HistoryEvent.STEP_FAILED, step=step)
                 if self.screenshot_dir:
                     wrapped.screenshot_path = capture_screenshot(self.screenshot_dir)
                     self._register_screenshot_artifact(ctx, step, wrapped.screenshot_path)
-                self._log_step_failed(transaction, step, wrapped, level="error")
+                self._log_step_failed(transaction, step, wrapped, level="error", cause=exc)
                 self._checkpoint(transaction, checkpoint)
                 break
             else:
@@ -482,6 +483,7 @@ class Engine:
         exc: BusinessException | SystemException,
         *,
         level: Literal["warning", "error"],
+        cause: Exception | None = None,
     ) -> None:
         getattr(self.logger, level)(
             f"Step failed: {exc}",
@@ -495,4 +497,7 @@ class Engine:
                 "retry_number": exc.retry_number,
                 "exception_type": type(exc).__name__,
             },
+            exc_info=(type(cause), cause, cause.__traceback__)
+            if cause is not None
+            else None,
         )

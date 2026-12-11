@@ -1,8 +1,13 @@
 """Tests for rpacore.engine."""
 
+import io
+import json
+import logging
+import sqlite3
 import subprocess
 import sys
 import textwrap
+from contextlib import closing
 from datetime import datetime, timedelta, timezone
 
 import pytest
@@ -10,6 +15,8 @@ import pytest
 from rpacore.context import ProcessContext
 from rpacore.engine import Engine
 from rpacore.exceptions import BusinessException, ExecutionValidationError, SystemException
+from rpacore.execution import execute_transaction
+from rpacore.logger import configure_logger
 from rpacore.outcome import OutcomeCategory, RetryDisposition
 from rpacore.persistence import load_transaction
 from rpacore.step import Step
@@ -533,6 +540,216 @@ class TestEngineUnhandledException:
         tx = Transaction(reference="T1", steps=[BadStep("a", 1)])
         Engine().run(_ctx(tx))
         assert tx.status is Status.FAILED
+
+
+class TestEngineFailureDiagnostics:
+    @staticmethod
+    def _failed(stream):
+        records = [
+            record
+            for record in (json.loads(line) for line in stream.getvalue().splitlines())
+            if record["event"] == "rpacore.step.failed"
+        ]
+        assert len(records) == 1
+        return records[0]
+
+    @pytest.mark.parametrize(
+        ("kind", "type_name", "message"),
+        [
+            pytest.param("key-error", "KeyError", "'missing_key'", id="key-error"),
+            pytest.param("user-class", "PortalTimeout", "timed out", id="user-class"),
+        ],
+    )
+    def test_unexpected_failure_json_log_carries_original_exception(
+        self, kind, type_name, message
+    ) -> None:
+        class PortalTimeout(RuntimeError):
+            pass
+
+        class BadStep(Step):
+            def execute(self, ctx: ProcessContext) -> None:
+                if kind == "key-error":
+                    {}["missing_key"]
+                raise PortalTimeout("timed out")
+
+        stream = io.StringIO()
+        logger = configure_logger(name="rpacore.test.diag.json", fmt="json", stream=stream)
+        tx = Transaction(reference="T1", steps=[BadStep("a", 1)])
+        Engine(logger=logger).run(_ctx(tx))
+
+        failed = self._failed(stream)
+        assert failed["severity"] == "error"
+        assert failed["exception"]["type"] == type_name
+        assert failed["exception"]["message"] == message
+        assert "Traceback (most recent call last)" in failed["exception"]["stacktrace"]
+        assert "execute" in failed["exception"]["stacktrace"]
+
+    def test_unexpected_failure_stacktrace_names_helper_frame(self) -> None:
+        def fetch_portal_data() -> None:
+            {}["missing_key"]
+
+        class BadStep(Step):
+            def execute(self, ctx: ProcessContext) -> None:
+                fetch_portal_data()
+
+        stream = io.StringIO()
+        logger = configure_logger(name="rpacore.test.diag.helper", fmt="json", stream=stream)
+        tx = Transaction(reference="T1", steps=[BadStep("a", 1)])
+        Engine(logger=logger).run(_ctx(tx))
+
+        stacktrace = self._failed(stream)["exception"]["stacktrace"]
+        assert "Traceback (most recent call last)" in stacktrace
+        assert "in execute" in stacktrace
+        assert "in fetch_portal_data" in stacktrace
+        assert stacktrace.index("in execute") < stacktrace.index("in fetch_portal_data")
+
+    @pytest.mark.parametrize(
+        "kind", ["key-error", "empty-message"], ids=["key-error", "empty-message"]
+    )
+    def test_unexpected_failure_text_log_carries_type_and_traceback(self, kind) -> None:
+        class BadStep(Step):
+            def execute(self, ctx: ProcessContext) -> None:
+                if kind == "key-error":
+                    {}["missing_key"]
+                raise RuntimeError()
+
+        stream = io.StringIO()
+        logger = configure_logger(name="rpacore.test.diag.text", fmt="text", stream=stream)
+        tx = Transaction(reference="T1", steps=[BadStep("a", 1)])
+        Engine(logger=logger).run(_ctx(tx))
+
+        text = stream.getvalue()
+        assert "Traceback (most recent call last)" in text
+        if kind == "key-error":
+            assert "KeyError" in text
+        else:
+            assert "Step failed: " in text
+            assert "RuntimeError" in text
+
+    def test_unexpected_wrapper_chains_original_cause(self) -> None:
+        class BadStep(Step):
+            def execute(self, ctx: ProcessContext) -> None:
+                err = KeyError("missing_key")
+                self.raised = err
+                raise err
+
+        tx = Transaction(reference="T1", steps=[BadStep("a", 1)])
+        Engine().run(_ctx(tx))
+
+        step = tx.steps[0]
+        wrapper = step.exceptions[-1]
+        assert wrapper.__cause__ is step.raised
+        assert wrapper.__suppress_context__ is True
+
+    def test_unexpected_failure_persisted_and_logged_fields_unchanged(self, tmp_path) -> None:
+        class BadStep(Step):
+            def execute(self, ctx: ProcessContext) -> None:
+                {}["missing_key"]
+
+        stream = io.StringIO()
+        logger = configure_logger(name="rpacore.test.diag.persisted", fmt="json", stream=stream)
+        db_path = tmp_path / "rpacore.db"
+        tx = Transaction(
+            reference="T1",
+            steps=[BadStep("a", 1)],
+            definition_identity="tests.diag/v1",
+        )
+        execute_transaction(tx, engine=Engine(logger=logger), transaction_db_path=db_path)
+
+        with closing(sqlite3.connect(db_path)) as conn:
+            row = conn.execute(
+                "SELECT exception_type, message FROM exceptions"
+            ).fetchone()
+        assert row == ("system", "'missing_key'")
+        wrapper = tx.steps[0].exceptions[-1]
+        assert str(wrapper) == "'missing_key'"
+        assert wrapper.code == "rpacore.system.unexpected"
+        assert wrapper.action == "a"
+        assert wrapper.retry_number == 0
+        failed = self._failed(stream)
+        assert failed["message"] == "Step failed: 'missing_key'"
+        assert failed["attributes"]["exception_type"] == "SystemException"
+
+    def test_unexpected_failure_plain_stdlib_log_carries_traceback(self) -> None:
+        class BadStep(Step):
+            def execute(self, ctx: ProcessContext) -> None:
+                {}["missing_key"]
+
+        stream = io.StringIO()
+        logger = logging.getLogger("rpacore.test.diag.stdlib")
+        logger.handlers = [logging.StreamHandler(stream)]
+        logger.setLevel(logging.ERROR)
+        logger.propagate = False
+        tx = Transaction(reference="T1", steps=[BadStep("a", 1)])
+        Engine(logger=logger).run(_ctx(tx))
+
+        text = stream.getvalue()
+        assert "Step failed: 'missing_key'" in text
+        assert "KeyError" in text
+        assert "Traceback (most recent call last)" in text
+
+    def test_unexpected_wrapper_preserves_originals_own_cause(self) -> None:
+        class BadStep(Step):
+            def execute(self, ctx: ProcessContext) -> None:
+                self.inner = ValueError("inner")
+                self.outer = RuntimeError("outer")
+                raise self.outer from self.inner
+
+        stream = io.StringIO()
+        logger = configure_logger(name="rpacore.test.diag.chained", fmt="json", stream=stream)
+        tx = Transaction(reference="T1", steps=[BadStep("a", 1)])
+        Engine(logger=logger).run(_ctx(tx))
+
+        step = tx.steps[0]
+        wrapper = step.exceptions[-1]
+        assert wrapper.__cause__ is step.outer
+        assert step.outer.__cause__ is step.inner
+        stacktrace = self._failed(stream)["exception"]["stacktrace"]
+        assert "RuntimeError" in stacktrace
+        assert "ValueError" in stacktrace
+
+    @pytest.mark.parametrize(
+        ("kind", "severity", "type_name"),
+        [
+            pytest.param("business", "warning", "BusinessException", id="business"),
+            pytest.param("system", "error", "SystemException", id="system"),
+            pytest.param("system-from-cause", "error", "SystemException", id="system-from-cause"),
+        ],
+    )
+    def test_user_raised_failure_logs_without_traceback(
+        self, kind, severity, type_name
+    ) -> None:
+        class BadStep(Step):
+            def execute(self, ctx: ProcessContext) -> None:
+                if kind == "business":
+                    raise BusinessException("bad data", action=self.name)
+                if kind == "system":
+                    raise SystemException("crash", action=self.name)
+                cause = KeyError("k")
+                self.cause = cause
+                raise SystemException("x") from cause
+
+        json_stream = io.StringIO()
+        json_logger = configure_logger(
+            name="rpacore.test.diag.user-json", fmt="json", stream=json_stream
+        )
+        tx = Transaction(reference="T1", steps=[BadStep("a", 1)])
+        Engine(logger=json_logger).run(_ctx(tx))
+
+        failed = self._failed(json_stream)
+        assert failed["severity"] == severity
+        assert failed["attributes"]["exception_type"] == type_name
+        assert "exception" not in failed
+
+        text_stream = io.StringIO()
+        text_logger = configure_logger(
+            name="rpacore.test.diag.user-text", fmt="text", stream=text_stream
+        )
+        Engine(logger=text_logger).run(_ctx(Transaction(reference="T1", steps=[BadStep("a", 1)])))
+        assert "Traceback" not in text_stream.getvalue()
+
+        if kind == "system-from-cause":
+            assert tx.steps[0].exceptions[-1].__cause__ is tx.steps[0].cause
 
 
 class TestEngineStateTransitions:
