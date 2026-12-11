@@ -583,7 +583,8 @@ All-record export has no transaction-list cap and walks additional pages as need
 Single-ID export instead fails if that record is missing; it never exports
 other transactions. See the [CLI reference](cli.md#transaction-commands).
 `list_transactions()` remains the compatible full-record API with its existing
-bounded snapshot behavior.
+bounded snapshot behavior; it filters and orders by normalized UTC creation
+time.
 
 These function parameters are still named `db_path` because they directly name
 the database file being used by the function. In configuration, the transaction

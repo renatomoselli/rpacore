@@ -19,6 +19,13 @@ All notable user-facing changes are recorded here.
   traceback, and chained as the recorded wrapper's `__cause__`. Persisted
   messages, reports and the log format v3 are unchanged; no schema change and
   no examples-repository update is needed.
+- `list_transactions` and `iter_transactions` now select and order by UTC
+  instant, as `query_transactions` does: an aware `since` is converted to UTC,
+  legacy rows without a timezone compare as UTC, and ordering is by the same
+  UTC instant. A naive `datetime` or `date` `since` is read as UTC (midnight
+  for a `date`) with a `FutureWarning` and becomes an error in 0.5; any other
+  type raises `TypeError`. No schema change and no
+  examples-repository update is needed.
 
 ## v0.4.0 - 2026-12-07
 
