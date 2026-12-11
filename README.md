@@ -365,7 +365,7 @@ paths declared in `rpacore.toml`, which resolve from the manifest's directory.
 |---|---|---|
 | `BusinessException` | Expected rule violation, such as invalid input data. | Step fails; remaining steps continue unless explicitly halted. |
 | `SystemException` | Technical failure, such as network or file errors. | Step fails, execution stops, retryable. |
-| Any other exception | Unhandled Python exception. | Wrapped as `SystemException`. |
+| Any other exception | Unhandled Python exception. | Wrapped as `SystemException` with the original as its `__cause__`; its traceback is logged. |
 
 Use `halts_remaining_steps=True` for a business failure that should halt downstream work:
 

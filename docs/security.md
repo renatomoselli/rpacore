@@ -72,7 +72,10 @@ ordinary string values are emitted verbatim; RPA Core cannot reliably infer
 which free-form content is secret. Do not place credentials or sensitive
 payload values in exception messages, local variables rendered by custom
 tracebacks, event names, or log strings. Apply access controls and retention
-policy to both text and JSON logs.
+policy to both text and JSON logs. Tracebacks of unexpected step exceptions,
+including rendered source lines, are emitted verbatim into text and JSON
+logs, so credentials and sensitive values belong neither in exception
+messages nor in literal source lines of steps.
 
 An execution-transition sink receives lifecycle identifiers, status and outcome
 facts, plus only the transaction-state keys named by

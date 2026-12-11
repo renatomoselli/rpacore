@@ -583,6 +583,9 @@ class TestEngineFailureDiagnostics:
         assert failed["exception"]["message"] == message
         assert "Traceback (most recent call last)" in failed["exception"]["stacktrace"]
         assert "execute" in failed["exception"]["stacktrace"]
+        if kind == "key-error":
+            # the rendered source line reaches the log alongside the exception line
+            assert failed["exception"]["stacktrace"].count("missing_key") >= 2
 
     def test_unexpected_failure_stacktrace_names_helper_frame(self) -> None:
         def fetch_portal_data() -> None:

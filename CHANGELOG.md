@@ -15,6 +15,10 @@ All notable user-facing changes are recorded here.
   validation errors still fail terminally. Missing, corrupt or mismatched
   bindings still fail terminally. No schema change or examples-repository
   update is needed.
+- Unexpected step exceptions are now logged with their original class and
+  traceback, and chained as the recorded wrapper's `__cause__`. Persisted
+  messages, reports and the log format v3 are unchanged; no schema change and
+  no examples-repository update is needed.
 
 ## v0.4.0 - 2026-12-07
 

@@ -274,12 +274,15 @@ JSON log format v3 uses a protected envelope with `log_format_version`, UTC
 `timestamp`, `severity`, `logger`,
 namespaced `event`, `message`, and nested `attributes`. Exception details use
 `exception.type`, `exception.message`, and `exception.stacktrace`; explicit
-stack information is `stacktrace`. V3 intentionally keeps attributes separate
-from the envelope and omits automatic config, credential, resource, state,
-metadata, path, and URL fields. Framework event names are prefixed with `rpacore.` and use dot
-separators; for example, `queue_run_completed` is
-`rpacore.queue.run_completed` in v3. Old JSON log format selection is no longer
-available.
+stack information is `stacktrace`. The `exception` member is present when the
+record carries an exception. On `step_failed` for an unexpected exception,
+`exception.type` names the original class while `attributes.exception_type`
+stays the recorded `SystemException`. V3 intentionally keeps attributes
+separate from the envelope and omits automatic config, credential, resource,
+state, metadata, path, and URL fields. Framework event names are prefixed
+with `rpacore.` and use dot separators; for example, `queue_run_completed`
+is `rpacore.queue.run_completed` in v3. Old JSON log format selection is no
+longer available.
 
 Runner claim retries use `queue_claim_retry` (`rpacore.queue.claim.retry` in
 JSON v3). A propagating run failure uses `queue_run_aborted`
