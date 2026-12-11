@@ -149,7 +149,9 @@ all durable data before writing a transaction row. Only a valid, unstarted
 pending transaction is persisted and bound before step execution begins.
 Deterministic validation failure terminally fails the queue item without
 creating or binding a durable transaction row. The preflight database and
-current schema may already exist.
+current schema may already exist. Schema assurance for transaction storage
+takes a write lock only when a migration is needed; when the schema is
+current it is confirmed by reading it without taking that lock.
 
 Every claim has a fresh opaque `claim_token`; `claimed_by` remains a diagnostic
 worker label and is not a credential. Binding, renewal, completion, and failure
@@ -330,6 +332,11 @@ Ordinary `on_finish` exceptions are logged as `on_finish_error`, increment
 `QueueRunSummary.lifecycle_errors`, and are swallowed so cleanup callbacks do
 not change the run outcome. Fatal process signals from `on_finish` propagate.
 
+A `SqliteQueue` construction failure happens before `run_queue_loop()` starts,
+so it propagates to the caller constructing the queue with no
+`queue_run_aborted` event and no `on_finish` call; those runner outcomes
+apply only once a run has begun.
+
 For this lifecycle policy, fatal process signals are `MemoryError`,
 `KeyboardInterrupt`, and `SystemExit`. They always propagate and cannot be
 suppressed by `resource_scope`. Cleanup still runs. If cleanup raises while a
@@ -341,6 +348,7 @@ Runner failure dispositions:
 | Boundary | Ordinary outcome | Fatal signal outcome |
 | --- | --- | --- |
 | resource setup | propagates before queue claim | propagates |
+| transaction storage preparation | transient lock/busy retried up to three total calls (0.05s and 0.10s waits); stop checked between attempts ends the run normally through `queue_run_completed`; exhaustion and other errors propagate through `queue_run_aborted` | propagates |
 | queue claim | built-in SQLite lock/busy retries up to three total calls; exhaustion, other errors and custom-provider errors propagate without item failure counts | propagates |
 | transaction build | item fails with queue retry unless validation is terminal | propagates |
 | payload/state validation | terminal queue failure without retry | propagates |
@@ -922,8 +930,17 @@ contain `locked` or `busy`. This bounded retry policy uses 3 attempts with
 the operation, worker id, attempt, maximum attempts, and delay. An item id is
 included after a claim; claim retries have no item yet and use an empty item id.
 The policy applies to built-in SQLite claims made by the runner, transaction
-checkpoints, atomic initial persistence/binding, queue lease renewal, and final
-queue `complete()`/`fail()` transitions. Direct claim calls and overridden or
+checkpoints, atomic initial persistence/binding, queue lease renewal, final
+queue `complete()`/`fail()` transitions, and storage preparation at startup:
+`SqliteQueue` construction (`queue_prepare_retry`, JSON log v3
+`rpacore.queue.prepare.retry`, with an empty worker id) and the runner's
+transaction database preparation (`transaction_prepare_retry`, JSON log v3
+`rpacore.transaction.prepare.retry`, with the runner's worker id). Each
+preparation attempt uses a fresh connection and the 1-second busy timeout,
+and the runner checks stop between transaction preparation attempts. This
+attempt budget is not a hard elapsed-time limit, so a lock held past about
+3 seconds can still stop startup, and an exhausted retry raises the original
+error unchanged. Direct claim calls and overridden or
 custom-provider claim methods remain single-attempt, as described in the
 [Runner Failure Policy](#runner-failure-policy). Other SQLite operational errors
 remain loud and are not retried merely because they came from SQLite.

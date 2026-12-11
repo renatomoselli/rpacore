@@ -342,6 +342,9 @@ Retryable failures, expired leases and retrying administrative overrides persist
 rounded up to whole microseconds, with a minimum of one for positive delays. Zero selects immediate
 redelivery. Terminal transitions clear the deadline. Settings apply to newly
 scheduled retries; reopening with different settings retains stored deadlines.
+Queue construction retries transient lock/busy errors during storage
+preparation within the bounded policy; other direct `SqliteQueue` methods
+remain single-attempt.
 
 `next_item()` claims the oldest currently eligible pending item, allowing later
 ready work to bypass delayed items. `run_queue_loop()` still drains once and can

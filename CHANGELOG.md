@@ -26,6 +26,13 @@ All notable user-facing changes are recorded here.
   for a `date`) with a `FutureWarning` and becomes an error in 0.5; any other
   type raises `TypeError`. No schema change and no
   examples-repository update is needed.
+- `SqliteQueue` construction and `run_queue_loop` transaction database
+  preparation now retry a transient SQLite lock/busy error within the bounded
+  policy (3 attempts, 0.05s then 0.10s waits, each attempt still subject to
+  the 1-second busy timeout): transaction schema checks take a write lock
+  only to migrate, and when all attempts are exhausted the original error is
+  raised unchanged. A lock held past that bounded budget can still stop
+  startup. No schema change and no examples-repository update is needed.
 
 ## v0.4.0 - 2026-12-07
 
