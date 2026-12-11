@@ -839,3 +839,257 @@ def test_killed_queue_migration_leaves_pre_upgrade_file_and_migrates_on_reopen(
             "SELECT version FROM rpacore_schema_versions WHERE component = 'queue'"
         ).fetchone()[0] == 5
         assert connection.execute("PRAGMA journal_mode").fetchone()[0] == "delete"
+
+
+_STARTUP_SHARED_WORKER = """
+import json, logging, sqlite3, sys, threading, time
+from pathlib import Path
+from rpacore import (Engine, EnvCredentialProvider, SqliteQueue, Step, Transaction,
+                     run_queue_loop)
+
+root, shared = Path(sys.argv[1]), sys.argv[2]
+def wait_for(name):
+    deadline = time.monotonic() + 20
+    while not (root / name).exists():
+        if time.monotonic() > deadline:
+            raise TimeoutError('parent did not release startup probe')
+        time.sleep(.02)
+
+events, summaries = [], []
+class Capture(logging.Handler):
+    def emit(self, record):
+        events.append({'event': getattr(record, 'event', ''), 'level': record.levelname})
+class Effect(Step):
+    def execute(self, ctx):
+        pass
+
+log = logging.getLogger('rpacore'); log.setLevel(logging.INFO)
+log.addHandler(Capture()); log.propagate = False
+wait_for('start')
+stop = threading.Event(); stop.set()
+error = None
+try:
+    queue = SqliteQueue({'db_path': shared})
+    run_queue_loop(queue, Engine(), lambda item: Transaction(item.reference,
+                   steps=[Effect('effect', 1)]), {}, EnvCredentialProvider(),
+                   worker_id='startup-shared', logger=log,
+                   transaction_db_path=shared, stop_event=stop,
+                   on_finish=summaries.append)
+except sqlite3.OperationalError as exc:
+    error = exc.sqlite_errorname
+(root / 'result.json').write_text(json.dumps({
+    'error': error, 'events': events,
+    'summaries': [vars(summary) for summary in summaries],
+}), encoding='utf-8')
+sys.exit(0 if error is None else 7)
+"""
+
+
+def test_worker_startup_ignores_peer_write_on_shared_file(tmp_path):
+    shared_path = tmp_path / "shared.db"
+    queue = SqliteQueue({"db_path": str(shared_path)})
+    item = QueueItem(reference="shared-startup", payload={})
+    queue.add(item)
+    _prepare_transaction_database(str(shared_path))
+    env = os.environ.copy()
+    env.pop("PYTHONPATH", None)
+    process = subprocess.Popen(
+        [sys.executable, "-c", _STARTUP_SHARED_WORKER, str(tmp_path), str(shared_path)],
+        env=env,
+    )
+    try:
+        with closing(sqlite3.connect(shared_path)) as lock:
+            lock.execute("BEGIN IMMEDIATE")
+            (tmp_path / "start").touch()
+            assert process.wait(timeout=20) == 0
+    finally:
+        if process.poll() is None:
+            process.kill()
+        process.wait(timeout=10)
+    result = json.loads((tmp_path / "result.json").read_text(encoding="utf-8"))
+    assert result["error"] is None
+    assert result["summaries"] and all(
+        value == 0 for value in result["summaries"][0].values()
+    )
+    assert not any(
+        event["event"] in {"queue_prepare_retry", "transaction_prepare_retry"}
+        for event in result["events"]
+    )
+    stored = queue.get_item(item.id)
+    assert stored.status is QueueStatus.PENDING
+    assert stored.retry_count == 0 and stored.transaction_id == ""
+    assert queue.list_attempts(item.id) == []
+
+
+_STARTUP_CONCURRENT_WORKER = """
+import json, logging, sqlite3, sys, threading, time
+from pathlib import Path
+from rpacore import (Engine, EnvCredentialProvider, SqliteQueue, Step, Transaction,
+                     run_queue_loop)
+
+root = Path(sys.argv[1])
+queue_path, transaction_path, result_path = sys.argv[2:]
+def wait_for(name):
+    deadline = time.monotonic() + 20
+    while not (root / name).exists():
+        if time.monotonic() > deadline:
+            raise TimeoutError('parent did not release startup probe')
+        time.sleep(.02)
+
+events, summaries = [], []
+class Capture(logging.Handler):
+    def emit(self, record):
+        events.append({'event': getattr(record, 'event', ''), 'level': record.levelname})
+class Effect(Step):
+    def execute(self, ctx):
+        pass
+
+log = logging.getLogger('rpacore'); log.setLevel(logging.INFO)
+log.addHandler(Capture()); log.propagate = False
+stop = threading.Event(); stop.set()
+wait_for('start')
+error = None
+try:
+    queue = SqliteQueue({'db_path': queue_path})
+    run_queue_loop(queue, Engine(), lambda item: Transaction(item.reference,
+                   steps=[Effect('effect', 1)]), {}, EnvCredentialProvider(),
+                   worker_id='startup-concurrent', logger=log,
+                   transaction_db_path=transaction_path, stop_event=stop,
+                   on_finish=summaries.append)
+except sqlite3.OperationalError as exc:
+    error = exc.sqlite_errorname
+except RuntimeError as exc:
+    error = type(exc).__name__
+Path(result_path).write_text(json.dumps({
+    'error': error, 'events': events,
+    'summaries': [vars(summary) for summary in summaries],
+}), encoding='utf-8')
+sys.exit(0 if error is None else 7)
+"""
+
+
+def test_concurrent_startup_prepares_new_transaction_database_once(tmp_path):
+    transaction_path = tmp_path / "transactions.db"
+    with _reaped_worker(
+        _STARTUP_CONCURRENT_WORKER, tmp_path, tmp_path / "queue-a.db",
+        transaction_path, tmp_path / "result-a.json",
+    ) as first:
+        with _reaped_worker(
+            _STARTUP_CONCURRENT_WORKER, tmp_path, tmp_path / "queue-b.db",
+            transaction_path, tmp_path / "result-b.json",
+        ) as second:
+            (tmp_path / "start").touch()
+            assert first.wait(timeout=20) == 0
+            assert second.wait(timeout=20) == 0
+    for name in ("result-a.json", "result-b.json"):
+        result = json.loads((tmp_path / name).read_text(encoding="utf-8"))
+        assert result["error"] is None
+    with closing(sqlite3.connect(transaction_path)) as connection:
+        rows = connection.execute(
+            "SELECT version FROM rpacore_schema_versions "
+            "WHERE component = 'transactions'"
+        ).fetchall()
+    assert rows == [(10,)]
+
+
+_STARTUP_TRANSACTION_WORKER = """
+import json, logging, sqlite3, sys, time
+from pathlib import Path
+from rpacore import (Engine, EnvCredentialProvider, SqliteQueue, Step, Transaction,
+                     run_queue_loop)
+
+root, recover = Path(sys.argv[1]), sys.argv[2] == 'True'
+def wait_for(name):
+    deadline = time.monotonic() + 20
+    while not (root / name).exists():
+        if time.monotonic() > deadline:
+            raise TimeoutError('parent did not release startup probe')
+        time.sleep(.02)
+
+events, summaries = [], []
+class Capture(logging.Handler):
+    def emit(self, record):
+        events.append({'event': getattr(record, 'event', ''), 'level': record.levelname})
+        if getattr(record, 'event', '') == 'transaction_prepare_retry':
+            (root / 'retry').touch()
+            if recover:
+                wait_for('release')
+class Effect(Step):
+    def execute(self, ctx):
+        with (root / 'effect').open('a') as output:
+            output.write('effect\\n')
+
+log = logging.getLogger('startup-tx-probe'); log.setLevel(logging.INFO)
+log.addHandler(Capture()); log.propagate = False
+queue = SqliteQueue({'db_path': str(root / 'queue.db')})
+(root / 'queue-built').touch()
+wait_for('start')
+error = None
+try:
+    run_queue_loop(queue, Engine(), lambda item: Transaction(item.reference,
+                   definition_identity='sqlite-runtime/v1',
+                   steps=[Effect('effect', 1)]), {}, EnvCredentialProvider(),
+                   worker_id='startup-tx-probe', logger=log,
+                   transaction_db_path=str(root / 'transactions.db'),
+                   on_finish=summaries.append)
+except sqlite3.OperationalError as exc:
+    error = exc.sqlite_errorname
+(root / 'result.json').write_text(json.dumps({
+    'error': error, 'events': events,
+    'summaries': [vars(summary) for summary in summaries],
+}), encoding='utf-8')
+sys.exit(0 if error is None else 7)
+"""
+
+
+@pytest.mark.parametrize("recover", [True, False], ids=["released-lock", "exhausted-lock"])
+def test_worker_startup_waits_for_transaction_lock(tmp_path, recover):
+    queue_path = tmp_path / "queue.db"
+    transaction_path = tmp_path / "transactions.db"
+    queue = SqliteQueue({"db_path": str(queue_path)})
+    _prepare_transaction_database(str(transaction_path))
+    item = QueueItem(reference="startup-tx-lock", payload={})
+    queue.add(item)
+    env = os.environ.copy()
+    env.pop("PYTHONPATH", None)
+    process = subprocess.Popen(
+        [sys.executable, "-c", _STARTUP_TRANSACTION_WORKER, str(tmp_path), str(recover)],
+        env=env,
+    )
+    try:
+        _wait_ready(process, tmp_path / "queue-built")
+        with closing(sqlite3.connect(transaction_path)) as lock:
+            lock.execute("BEGIN EXCLUSIVE")
+            (tmp_path / "start").touch()
+            _wait_ready(process, tmp_path / "retry")
+            if recover:
+                lock.rollback()
+                (tmp_path / "release").touch()
+            assert process.wait(timeout=30) == (0 if recover else 7)
+    finally:
+        if process.poll() is None:
+            process.kill()
+        process.wait(timeout=10)
+    result = json.loads((tmp_path / "result.json").read_text(encoding="utf-8"))
+    assert result["error"] == (None if recover else "SQLITE_BUSY")
+    retries = [
+        event for event in result["events"]
+        if event["event"] == "transaction_prepare_retry"
+    ]
+    assert len(retries) == (1 if recover else 2)
+    assert all(event["level"] == "WARNING" for event in retries)
+    stored = queue.get_item(item.id)
+    if recover:
+        summary, = result["summaries"]
+        assert summary["processed"] == summary["completed"] == 1
+        assert stored.status is QueueStatus.SUCCESSFUL
+        assert len(queue.list_attempts(item.id)) == 1
+        assert (tmp_path / "effect").read_text() == "effect\n"
+    else:
+        summary, = result["summaries"]
+        assert all(value == 0 for value in summary.values())
+        assert stored.status is QueueStatus.PENDING
+        assert stored.retry_count == 0 and stored.transaction_id == ""
+        assert stored.claim_token == stored.claimed_by == ""
+        assert queue.list_attempts(item.id) == []
+        assert not (tmp_path / "effect").exists()

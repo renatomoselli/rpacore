@@ -473,6 +473,19 @@ def _migrate_transactions_to_v10(conn: sqlite3.Connection) -> None:
 
 def _ensure_schema(conn: sqlite3.Connection) -> None:
     """Run explicit transaction schema migrations through one write transaction."""
+    # Read compatibility and version without a transaction first: a current
+    # schema needs no write lock, mirroring queue ``_ensure_schema``.
+    ensure_database_compatibility(conn)
+    if (
+        ensure_supported_schema(
+            conn,
+            component=_TRANSACTION_SCHEMA_COMPONENT,
+            supported_version=_TRANSACTION_SCHEMA_VERSION,
+            label="transaction",
+        )
+        == _TRANSACTION_SCHEMA_VERSION
+    ):
+        return
     # sqlite3's connection context manager does not begin a transaction for
     # DDL. Start one explicitly so a failed migration cannot leave its columns
     # or indexes ahead of the component schema marker.

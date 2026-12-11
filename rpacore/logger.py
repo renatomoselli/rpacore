@@ -51,6 +51,7 @@ _LOG_CONTEXT: ContextVar[dict[str, str | int]] = ContextVar(
 _EVENT_NAMES = {
     "queue_claim_retry": "rpacore.queue.claim.retry",
     "queue_prepare_retry": "rpacore.queue.prepare.retry",
+    "transaction_prepare_retry": "rpacore.transaction.prepare.retry",
     "queue_run_aborted": "rpacore.queue.run.aborted",
     "queue_run_completed": "rpacore.queue.run_completed",
 }

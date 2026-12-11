@@ -15,7 +15,12 @@ from rpacore._clock import _Clock, _SYSTEM_CLOCK
 from rpacore._definition import validate_definition_identity
 from rpacore._json_state import JsonStateError, validate_json_object
 from rpacore._queue_checkpoint import _save_queue_transaction_fenced
-from rpacore._sqlite_retry import _sleep_before_sqlite_retry, is_transient_sqlite_lock
+from rpacore._sqlite_retry import (
+    _PreparationStopped,
+    _run_preparation_with_retries,
+    _sleep_before_sqlite_retry,
+    is_transient_sqlite_lock,
+)
 from rpacore._validation import type_error
 from rpacore.context import ProcessContext
 from rpacore.credentials import CredentialProvider
@@ -48,6 +53,8 @@ _LEASE_RENEW_ATTEMPTS = 3
 _LEASE_RETRY_DELAY_SECONDS = 0.05
 _CLAIM_ATTEMPTS = 3
 _CLAIM_RETRY_DELAY_SECONDS = 0.05
+_TRANSACTION_PREPARE_ATTEMPTS = 3
+_TRANSACTION_PREPARE_RETRY_DELAY_SECONDS = 0.05
 _DEFAULT_LEASE_RENEWAL_INTERVAL_SECONDS = 10.0
 
 # Cleanup precedence:
@@ -212,7 +219,21 @@ def run_queue_loop(
     try:
         if transaction_db_path is not None:
             queue = _require_sqlite_queue(queue)
-            _prepare_transaction_database(transaction_db_path)
+            try:
+                _run_preparation_with_retries(
+                    lambda: _prepare_transaction_database(transaction_db_path),
+                    max_attempts=_TRANSACTION_PREPARE_ATTEMPTS,
+                    delay_seconds=_TRANSACTION_PREPARE_RETRY_DELAY_SECONDS,
+                    clock=_clock_for_queue(queue),
+                    log_source=lambda: log,
+                    event="transaction_prepare_retry",
+                    operation="prepare_transaction_database",
+                    worker_id=worker_id,
+                    queue_item_id="",
+                    should_stop=lambda: stop_event is not None and stop_event.is_set(),
+                )
+            except _PreparationStopped:
+                return summary
         shared_resources: dict[str, object] = {}
         if resource_scope is None:
             return _run_items(

@@ -5,6 +5,7 @@ import os
 import sqlite3
 import subprocess
 import sys
+import time
 import warnings
 from contextlib import closing
 from datetime import date, tzinfo
@@ -3449,3 +3450,113 @@ class TestSinceFilterUtc:
         assert caught[0].category is FutureWarning
         assert str(caught[0].message) == self._NAIVE_MESSAGE
         assert caught[0].filename == __file__
+
+
+@pytest.mark.parametrize(
+    "mode", ["prepare", "load", "list", "iter", "query-writable"]
+)
+def test_startup_schema_check_takes_no_write_lock_when_current(db_path, mode):
+    transaction = make_transaction()
+    save_transaction(transaction, db_path)
+    peer = sqlite3.connect(db_path)
+    try:
+        peer.execute("BEGIN IMMEDIATE")
+        started = time.monotonic()
+        if mode == "prepare":
+            _prepare_transaction_database(db_path)
+            result_id = None
+        elif mode == "load":
+            result_id = load_transaction(transaction.id, db_path).id
+        elif mode == "list":
+            result_id = list_transactions(db_path)[0].id
+        elif mode == "iter":
+            result_id = list(iter_transactions(db_path))[0].id
+        else:
+            result_id = query_transactions(db_path, readonly=False).transactions[0].id
+        elapsed = time.monotonic() - started
+    finally:
+        peer.rollback()
+        peer.close()
+    assert elapsed < 0.5
+    if mode != "prepare":
+        assert result_id == transaction.id
+
+
+def test_startup_fenced_checkpoint_takes_one_write_lock(tmp_path, monkeypatch):
+    from rpacore.queue import QueueItem, SqliteQueue
+
+    queue_db = str(tmp_path / "queue.db")
+    transaction_db = str(tmp_path / "transactions.db")
+    queue = SqliteQueue({"db_path": queue_db})
+    queue.add(QueueItem(reference="fenced-lock-count", payload={}))
+    claim = queue.next_item("worker")
+    _prepare_transaction_database(transaction_db)
+    transaction = make_transaction(steps=[Step("step", 1)])
+    traced: list[str] = []
+    real_connect = persistence_module._connect
+
+    def traced_connect(path, *, readonly=False):
+        conn = real_connect(path, readonly=readonly)
+        conn.set_trace_callback(traced.append)
+        return conn
+
+    monkeypatch.setattr(persistence_module, "_connect", traced_connect)
+    revision = _save_queue_transaction_fenced(
+        transaction, db_path=transaction_db, queue_db_path=queue_db,
+        queue_item_id=claim.id, claimed_by=claim.claimed_by,
+        claim_token=claim.claim_token, expected_revision=0, initial=True,
+    )
+    assert revision == 1
+    assert [sql for sql in traced if sql.strip() == "BEGIN IMMEDIATE"] == [
+        "BEGIN IMMEDIATE"
+    ]
+
+
+def test_startup_migration_waits_for_write_lock(tmp_path):
+    path = str(tmp_path / "new.db")
+    peer = sqlite3.connect(path)
+    try:
+        peer.execute("BEGIN IMMEDIATE")
+        with pytest.raises(sqlite3.OperationalError, match="locked"):
+            _prepare_transaction_database(path)
+    finally:
+        peer.rollback()
+        peer.close()
+    with closing(sqlite3.connect(path)) as conn:
+        assert persistence_module._component_schema_version(conn, "transactions") == 0
+
+
+def test_startup_migration_rechecks_version_under_lock(tmp_path, monkeypatch):
+    def boom(conn):
+        raise AssertionError("migration must not run once version re-reads current")
+
+    for version in range(1, 11):
+        monkeypatch.setattr(
+            persistence_module, f"_migrate_transactions_to_v{version}", boom
+        )
+    reads = []
+
+    def current_version(conn, component):
+        reads.append(component)
+        return 10
+
+    monkeypatch.setattr(
+        persistence_module, "_component_schema_version", current_version
+    )
+    with closing(sqlite3.connect(str(tmp_path / "new.db"))) as conn:
+        persistence_module._ensure_schema(conn)
+    assert reads == ["transactions"]
+
+
+def test_readonly_paths_never_run_schema_assurance(db_path, monkeypatch):
+    transaction = make_transaction()
+    save_transaction(transaction, db_path)
+
+    def boom(conn):
+        raise AssertionError("_ensure_schema must not run on readonly paths")
+
+    monkeypatch.setattr(persistence_module, "_ensure_schema", boom)
+    assert load_transaction(transaction.id, db_path, readonly=True).id == transaction.id
+    assert [t.id for t in list_transactions(db_path, readonly=True)] == [transaction.id]
+    assert [t.id for t in iter_transactions(db_path, readonly=True)] == [transaction.id]
+    assert [t.id for t in query_transactions(db_path).transactions] == [transaction.id]
