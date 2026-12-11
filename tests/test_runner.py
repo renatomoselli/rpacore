@@ -11,7 +11,7 @@ import time
 from contextlib import contextmanager
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
-from typing import Any, Iterator
+from typing import Any, Callable, Iterator
 
 import pytest
 
@@ -315,6 +315,104 @@ def _run(
         on_finish=on_finish,
     )
     return summary, queue
+
+
+_BOUND_RESUME_LOGGER = logging.getLogger("test.runner.bound.resume")
+
+
+def _persist_bound_item(
+    db_path: str, reference: str, steps: list[Step]
+) -> tuple[Transaction, QueueItem]:
+    """Persist an in-progress transaction and return a queue item bound to it."""
+    persisted = Transaction(reference=reference, status=Status.IN_PROGRESS, steps=steps)
+    save_transaction(persisted, db_path)
+    item = _item(reference)
+    item.transaction_id = persisted.id
+    return persisted, item
+
+
+def _bound_resume_setup(
+    tmp_path: Path, reference: str, steps: list[Step]
+) -> tuple[str, Transaction, QueueItem, _RecordingSqliteQueue]:
+    """Return a transaction database, its bound item, and a queue holding the item."""
+    db_path = str(tmp_path / "transactions.db")
+    persisted, item = _persist_bound_item(db_path, reference, steps)
+    queue = _RecordingSqliteQueue([item], str(tmp_path / "queue.db"), max_retries=3)
+    return db_path, persisted, item, queue
+
+
+def _resume_build(
+    *step_names: str, executed: list[str] | None = None
+) -> Callable[[QueueItem], Transaction]:
+    """Return a build_transaction whose steps record their names when executed."""
+
+    class RecordingStep(Step):
+        def execute(self, ctx: ProcessContext) -> None:
+            if executed is not None:
+                executed.append(self.name)
+
+    def build(queue_item: QueueItem) -> Transaction:
+        return Transaction(
+            reference=queue_item.reference,
+            steps=[RecordingStep(name, index) for index, name in enumerate(step_names, 1)],
+        )
+
+    return build
+
+
+def _patch_resume_load(
+    monkeypatch: pytest.MonkeyPatch,
+    error_for_call: Callable[[int], Exception | None],
+) -> list[object]:
+    """Wrap the runner's transaction loader; raise ``error_for_call(n)`` on call n when not None."""
+    real_load = runner_module._load_transaction_with_revision
+    calls: list[object] = []
+
+    def load(*args: Any, **kwargs: Any) -> tuple[_Transaction, int]:
+        calls.append(args)
+        error = error_for_call(len(calls))
+        if error is not None:
+            raise error
+        return real_load(*args, **kwargs)
+
+    monkeypatch.setattr(runner_module, "_load_transaction_with_revision", load)
+    return calls
+
+
+def _run_bound_once(
+    queue: SqliteQueue,
+    build_transaction: Callable[[QueueItem], Transaction],
+    db_path: str,
+) -> tuple[QueueRunSummary, list[tuple[_Transaction | None, Exception | None]]]:
+    """Process one item with transaction persistence; return the after_item outcomes."""
+    outcomes: list[tuple[_Transaction | None, Exception | None]] = []
+    stop_event = threading.Event()
+
+    def after_item(_item: QueueItem, tx: _Transaction | None, err: Exception | None) -> None:
+        outcomes.append((tx, err))
+        stop_event.set()
+
+    summary = run_queue_loop(
+        queue=queue,
+        engine=Engine(),
+        build_transaction=build_transaction,
+        config={},
+        credentials=_CREDS,
+        worker_id="test-worker",
+        transaction_db_path=db_path,
+        logger=_BOUND_RESUME_LOGGER,
+        after_item=after_item,
+        stop_event=stop_event,
+    )
+    return summary, outcomes
+
+
+def _resume_retry_records(caplog: pytest.LogCaptureFixture) -> list[logging.LogRecord]:
+    return [
+        record
+        for record in caplog.records
+        if record.__dict__.get("event") == "transaction_resume_retry"
+    ]
 
 
 @contextmanager
@@ -2434,60 +2532,23 @@ class TestRunnerManagedTransactionPersistence:
     def test_bound_resume_lock_retried_in_process_completes_item(
         self, monkeypatch, tmp_path, caplog, locked_attempts
     ) -> None:
-        db_path = str(tmp_path / "transactions.db")
         persisted_step = Step("step", 1)
         persisted_step.status = Status.IN_PROGRESS
-        persisted = Transaction(
-            reference="bound-resume",
-            status=Status.IN_PROGRESS,
-            steps=[persisted_step],
+        db_path, persisted, item, queue = _bound_resume_setup(
+            tmp_path, "bound-resume", [persisted_step]
         )
-        save_transaction(persisted, db_path)
-        item = _item("bound-resume")
-        item.transaction_id = persisted.id
-        queue = _RecordingSqliteQueue(
-            [item], str(tmp_path / "queue.db"), max_retries=3
+        locked = sqlite3.OperationalError("database is locked")
+        load_calls = _patch_resume_load(
+            monkeypatch, lambda call: locked if call <= locked_attempts else None
         )
         executed: list[str] = []
 
-        class CountingStep(Step):
-            def execute(self, ctx: ProcessContext) -> None:
-                executed.append(self.name)
-
-        real_load = runner_module._load_transaction_with_revision
-        locked = sqlite3.OperationalError("database is locked")
-        load_calls: list[object] = []
-
-        def flaky_load(*args, **kwargs):
-            load_calls.append(args)
-            if len(load_calls) <= locked_attempts:
-                raise locked
-            return real_load(*args, **kwargs)
-
-        monkeypatch.setattr(runner_module, "_load_transaction_with_revision", flaky_load)
-        completed: list[tuple[Transaction | None, Exception | None]] = []
-        logger = logging.getLogger("test.runner.bound.resume")
-        with caplog.at_level(logging.WARNING, logger=logger.name):
-            summary = run_queue_loop(
-                queue=queue,
-                engine=Engine(),
-                build_transaction=lambda queue_item: Transaction(
-                    reference=queue_item.reference,
-                    steps=[CountingStep("step", 1)],
-                ),
-                config={},
-                credentials=_CREDS,
-                worker_id="test-worker",
-                transaction_db_path=db_path,
-                logger=logger,
-                after_item=lambda _item, tx, err: completed.append((tx, err)),
+        with caplog.at_level(logging.WARNING, logger=_BOUND_RESUME_LOGGER.name):
+            summary, outcomes = _run_bound_once(
+                queue, _resume_build("step", executed=executed), db_path
             )
 
-        warnings = [
-            record
-            for record in caplog.records
-            if record.__dict__.get("event") == "transaction_resume_retry"
-        ]
+        warnings = _resume_retry_records(caplog)
         assert summary.completed == 1
         assert summary.failed == 0
         assert queue.fail_retries == []
@@ -2501,91 +2562,45 @@ class TestRunnerManagedTransactionPersistence:
         )
         assert queue._clock.sleeps == [0.05, 0.1][:locked_attempts]
         assert executed == ["step"]
-        assert completed[0][1] is None
-        assert completed[0][0] is not None
-        assert completed[0][0].id == persisted.id
+        resumed, error = outcomes[0]
+        assert error is None
+        assert resumed is not None
+        assert resumed.id == persisted.id
         assert queue.get_item(item.id).transaction_id == persisted.id
 
     def test_bound_resume_exhausted_lock_schedules_queue_retry_and_resumes(
         self, monkeypatch, tmp_path, caplog
     ) -> None:
-        db_path = str(tmp_path / "transactions.db")
         succeeded = Step("a", 1)
         succeeded.status = Status.SUCCESSFUL
-        persisted = Transaction(
-            reference="bound-exhausted",
-            status=Status.IN_PROGRESS,
-            steps=[succeeded, Step("b", 2)],
+        db_path, persisted, item, queue = _bound_resume_setup(
+            tmp_path, "bound-exhausted", [succeeded, Step("b", 2)]
         )
-        save_transaction(persisted, db_path)
         before = serialize_transaction(load_transaction(persisted.id, db_path))
-        item = _item("bound-exhausted")
-        item.transaction_id = persisted.id
-        queue = _RecordingSqliteQueue(
-            [item], str(tmp_path / "queue.db"), max_retries=3
-        )
-        executed: list[str] = []
-
-        class CountingStep(Step):
-            def execute(self, ctx: ProcessContext) -> None:
-                executed.append(self.name)
-
-        def build(queue_item: QueueItem) -> Transaction:
-            return Transaction(
-                reference=queue_item.reference,
-                steps=[CountingStep("a", 1), CountingStep("b", 2)],
-            )
-
-        real_load = runner_module._load_transaction_with_revision
         locked_errors: list[sqlite3.OperationalError] = []
-        load_calls: list[object] = []
         lock_enabled = True
 
-        def loading(*args, **kwargs):
-            load_calls.append(args)
-            if lock_enabled:
-                locked_error = sqlite3.OperationalError("database is locked")
-                locked_errors.append(locked_error)
-                raise locked_error
-            return real_load(*args, **kwargs)
+        def locked_while_enabled(_call: int) -> Exception | None:
+            if not lock_enabled:
+                return None
+            locked_errors.append(sqlite3.OperationalError("database is locked"))
+            return locked_errors[-1]
 
-        monkeypatch.setattr(runner_module, "_load_transaction_with_revision", loading)
-        errors: list[Exception | None] = []
-        completed: list[Transaction | None] = []
-        stop_event = threading.Event()
+        load_calls = _patch_resume_load(monkeypatch, locked_while_enabled)
+        executed: list[str] = []
+        build = _resume_build("a", "b", executed=executed)
 
-        def after_item(_item, tx, err) -> None:
-            completed.append(tx)
-            errors.append(err)
-            stop_event.set()
+        with caplog.at_level(logging.WARNING, logger=_BOUND_RESUME_LOGGER.name):
+            summary, outcomes = _run_bound_once(queue, build, db_path)
 
-        logger = logging.getLogger("test.runner.bound.resume")
-        with caplog.at_level(logging.WARNING, logger=logger.name):
-            summary = run_queue_loop(
-                queue=queue,
-                engine=Engine(),
-                build_transaction=build,
-                config={},
-                credentials=_CREDS,
-                worker_id="test-worker",
-                transaction_db_path=db_path,
-                logger=logger,
-                after_item=after_item,
-                stop_event=stop_event,
-            )
-
-        retry_records = [
-            record
-            for record in caplog.records
-            if record.__dict__.get("event") == "transaction_resume_retry"
-        ]
         assert summary.failed == 1
         assert queue.failed == ["bound-exhausted"]
         assert queue.fail_retries == [True]
         assert len(load_calls) == 3
-        assert len(retry_records) == 2
-        assert errors[0] is locked_errors[2]
-        assert not isinstance(errors[0], runner_module._DurableTransactionBindingError)
+        assert len(_resume_retry_records(caplog)) == 2
+        error = outcomes[0][1]
+        assert error is locked_errors[2]
+        assert not isinstance(error, runner_module._DurableTransactionBindingError)
         assert executed == []
         stored = queue.get_item(item.id)
         assert stored is not None
@@ -2593,26 +2608,16 @@ class TestRunnerManagedTransactionPersistence:
         assert serialize_transaction(load_transaction(persisted.id, db_path)) == before
 
         lock_enabled = False
-        stop_event.clear()
-        summary = run_queue_loop(
-            queue=queue,
-            engine=Engine(),
-            build_transaction=build,
-            config={},
-            credentials=_CREDS,
-            worker_id="test-worker",
-            transaction_db_path=db_path,
-            after_item=after_item,
-            stop_event=stop_event,
-        )
+        summary, outcomes = _run_bound_once(queue, build, db_path)
 
         assert summary.completed == 1
         assert queue.completed == ["bound-exhausted"]
         assert queue.fail_retries == [True]
         assert len(load_calls) == 4
         assert executed == ["b"]
-        assert completed[1] is not None
-        assert completed[1].id == persisted.id
+        resumed = outcomes[0][0]
+        assert resumed is not None
+        assert resumed.id == persisted.id
         assert queue.get_item(item.id).transaction_id == persisted.id
 
     def test_bound_resume_exhausted_lock_records_retry_scheduled_attempt(
@@ -2621,58 +2626,22 @@ class TestRunnerManagedTransactionPersistence:
         db_path = str(tmp_path / "transactions.db")
         succeeded = Step("a", 1)
         succeeded.status = Status.SUCCESSFUL
-        persisted = Transaction(
-            reference="bound-attempt",
-            status=Status.IN_PROGRESS,
-            steps=[succeeded, Step("b", 2)],
+        persisted, item = _persist_bound_item(
+            db_path, "bound-attempt", [succeeded, Step("b", 2)]
         )
-        save_transaction(persisted, db_path)
-        item = _item("bound-attempt")
-        item.transaction_id = persisted.id
         queue = SqliteQueue({
             "db_path": str(tmp_path / "queue.db"), "max_retries": 3, "retry_delay": 0,
         })
         queue.add(item)
-        executed: list[str] = []
-
-        class CountingStep(Step):
-            def execute(self, ctx: ProcessContext) -> None:
-                executed.append(self.name)
-
-        def build(queue_item: QueueItem) -> Transaction:
-            return Transaction(
-                reference=queue_item.reference,
-                steps=[CountingStep("a", 1), CountingStep("b", 2)],
-            )
-
-        real_load = runner_module._load_transaction_with_revision
         locked = sqlite3.OperationalError("database is locked")
-        load_calls: list[object] = []
         lock_enabled = True
-
-        def loading(*args, **kwargs):
-            load_calls.append(args)
-            if lock_enabled:
-                raise locked
-            return real_load(*args, **kwargs)
-
-        monkeypatch.setattr(runner_module, "_load_transaction_with_revision", loading)
-        stop_event = threading.Event()
-
-        def stop_after_first(_item, _tx, _err) -> None:
-            stop_event.set()
-
-        summary = run_queue_loop(
-            queue=queue,
-            engine=Engine(),
-            build_transaction=build,
-            config={},
-            credentials=_CREDS,
-            worker_id="test-worker",
-            transaction_db_path=db_path,
-            after_item=stop_after_first,
-            stop_event=stop_event,
+        load_calls = _patch_resume_load(
+            monkeypatch, lambda _call: locked if lock_enabled else None
         )
+        executed: list[str] = []
+        build = _resume_build("a", "b", executed=executed)
+
+        summary, _ = _run_bound_once(queue, build, db_path)
 
         assert summary.failed == 1
         assert summary.retry_scheduled == 1
@@ -2687,17 +2656,7 @@ class TestRunnerManagedTransactionPersistence:
         assert stored.transaction_id == persisted.id
 
         lock_enabled = False
-        stop_event.clear()
-        summary = run_queue_loop(
-            queue=queue,
-            engine=Engine(),
-            build_transaction=build,
-            config={},
-            credentials=_CREDS,
-            worker_id="test-worker",
-            transaction_db_path=db_path,
-            stop_event=stop_event,
-        )
+        summary, _ = _run_bound_once(queue, build, db_path)
 
         assert summary.completed == 1
         assert executed == ["b"]
@@ -2709,90 +2668,42 @@ class TestRunnerManagedTransactionPersistence:
         assert QueueAttemptOutcome.FAILED not in [a.outcome for a in attempts]
 
     def test_bound_resume_build_value_error_schedules_retry(self, tmp_path) -> None:
-        db_path = str(tmp_path / "transactions.db")
-        persisted = Transaction(
-            reference="bound-build-value",
-            status=Status.IN_PROGRESS,
-            steps=[Step("step", 1)],
-        )
-        save_transaction(persisted, db_path)
-        item = _item("bound-build-value")
-        item.transaction_id = persisted.id
-        queue = _RecordingSqliteQueue(
-            [item], str(tmp_path / "queue.db"), max_retries=3
+        db_path, _, _, queue = _bound_resume_setup(
+            tmp_path, "bound-build-value", [Step("step", 1)]
         )
         build_error = ValueError("build boom")
-        errors: list[tuple[Transaction | None, Exception | None]] = []
-        stop_event = threading.Event()
 
         def build(queue_item: QueueItem) -> Transaction:
             raise build_error
 
-        def after_item(_item, tx, err) -> None:
-            errors.append((tx, err))
-            stop_event.set()
-
-        summary = run_queue_loop(
-            queue=queue,
-            engine=Engine(),
-            build_transaction=build,
-            config={},
-            credentials=_CREDS,
-            worker_id="test-worker",
-            transaction_db_path=db_path,
-            after_item=after_item,
-            stop_event=stop_event,
-        )
+        summary, outcomes = _run_bound_once(queue, build, db_path)
 
         assert summary.failed == 1
         assert queue.fail_retries == [True]
-        assert errors[0][0] is None
-        assert errors[0][1] is build_error
+        assert outcomes[0][0] is None
+        assert outcomes[0][1] is build_error
 
     def test_bound_resume_build_validation_error_fails_terminally(self, tmp_path) -> None:
-        db_path = str(tmp_path / "transactions.db")
-        persisted = Transaction(
-            reference="bound-build-validation",
-            status=Status.IN_PROGRESS,
-            steps=[Step("step", 1)],
-        )
-        save_transaction(persisted, db_path)
-        item = _item("bound-build-validation")
-        item.transaction_id = persisted.id
-        queue = _RecordingSqliteQueue(
-            [item], str(tmp_path / "queue.db"), max_retries=3
+        db_path, _, _, queue = _bound_resume_setup(
+            tmp_path, "bound-build-validation", [Step("step", 1)]
         )
         build_error = ExecutionValidationError("invalid build")
-        errors: list[Exception | None] = []
 
         def build(queue_item: QueueItem) -> Transaction:
             raise build_error
 
-        summary = run_queue_loop(
-            queue=queue,
-            engine=Engine(),
-            build_transaction=build,
-            config={},
-            credentials=_CREDS,
-            worker_id="test-worker",
-            transaction_db_path=db_path,
-            after_item=lambda _item, _tx, err: errors.append(err),
-        )
+        summary, outcomes = _run_bound_once(queue, build, db_path)
 
         assert summary.failed == 1
         assert queue.fail_retries == [False]
-        assert errors[0] is build_error
+        assert outcomes[0][1] is build_error
 
     def test_bound_resume_corrupt_state_json_fails_terminally(
         self, monkeypatch, tmp_path
     ) -> None:
-        db_path = str(tmp_path / "transactions.db")
-        persisted = Transaction(
-            reference="bound-corrupt",
-            status=Status.IN_PROGRESS,
-            steps=[Step("step", 1)],
+        db_path, persisted, item, queue = _bound_resume_setup(
+            tmp_path, "bound-corrupt", [Step("step", 1)]
         )
-        save_transaction(persisted, db_path)
         conn = sqlite3.connect(db_path)
         try:
             conn.execute(
@@ -2802,197 +2713,75 @@ class TestRunnerManagedTransactionPersistence:
             conn.commit()
         finally:
             conn.close()
-        item = _item("bound-corrupt")
-        item.transaction_id = persisted.id
-        queue = _RecordingSqliteQueue(
-            [item], str(tmp_path / "queue.db"), max_retries=3
-        )
-        real_load = runner_module._load_transaction_with_revision
-        load_calls: list[object] = []
+        load_calls = _patch_resume_load(monkeypatch, lambda _call: None)
 
-        def counting_load(*args, **kwargs):
-            load_calls.append(args)
-            return real_load(*args, **kwargs)
-
-        monkeypatch.setattr(
-            runner_module, "_load_transaction_with_revision", counting_load
-        )
-        errors: list[Exception | None] = []
-
-        summary = run_queue_loop(
-            queue=queue,
-            engine=Engine(),
-            build_transaction=lambda queue_item: Transaction(
-                reference=queue_item.reference,
-                steps=[Step("step", 1)],
-            ),
-            config={},
-            credentials=_CREDS,
-            worker_id="test-worker",
-            transaction_db_path=db_path,
-            after_item=lambda _item, _tx, err: errors.append(err),
-        )
+        summary, outcomes = _run_bound_once(queue, _resume_build("step"), db_path)
 
         assert summary.failed == 1
         assert queue.fail_retries == [False]
         assert len(load_calls) == 1
         assert queue.get_item(item.id).transaction_id == persisted.id
-        assert errors[0] is not None
-        assert persisted.id in str(errors[0])
+        error = outcomes[0][1]
+        assert error is not None
+        assert persisted.id in str(error)
 
     def test_bound_resume_step_mismatch_fails_terminally(self, tmp_path) -> None:
-        db_path = str(tmp_path / "transactions.db")
-        persisted = Transaction(
-            reference="bound-step-mismatch",
-            status=Status.IN_PROGRESS,
-            steps=[Step("a", 1), Step("b", 2)],
+        db_path, persisted, _, queue = _bound_resume_setup(
+            tmp_path, "bound-step-mismatch", [Step("a", 1), Step("b", 2)]
         )
-        save_transaction(persisted, db_path)
         before = serialize_transaction(load_transaction(persisted.id, db_path))
-        item = _item("bound-step-mismatch")
-        item.transaction_id = persisted.id
-        queue = _RecordingSqliteQueue(
-            [item], str(tmp_path / "queue.db"), max_retries=3
-        )
-        errors: list[Exception | None] = []
 
-        summary = run_queue_loop(
-            queue=queue,
-            engine=Engine(),
-            build_transaction=lambda queue_item: Transaction(
-                reference=queue_item.reference,
-                steps=[Step("a", 1), Step("c", 2)],
-            ),
-            config={},
-            credentials=_CREDS,
-            worker_id="test-worker",
-            transaction_db_path=db_path,
-            after_item=lambda _item, _tx, err: errors.append(err),
-        )
+        summary, outcomes = _run_bound_once(queue, _resume_build("a", "c"), db_path)
 
         assert summary.failed == 1
         assert queue.fail_retries == [False]
-        assert errors[0] is not None
-        assert persisted.id in str(errors[0])
+        error = outcomes[0][1]
+        assert error is not None
+        assert persisted.id in str(error)
         assert serialize_transaction(load_transaction(persisted.id, db_path)) == before
 
     def test_bound_resume_non_transient_sqlite_error_schedules_retry_without_load_retry(
         self, monkeypatch, tmp_path, caplog
     ) -> None:
-        db_path = str(tmp_path / "transactions.db")
-        persisted = Transaction(
-            reference="bound-disk-error",
-            status=Status.IN_PROGRESS,
-            steps=[Step("step", 1)],
+        self._assert_load_error_schedules_retry_without_load_retry(
+            monkeypatch,
+            tmp_path,
+            caplog,
+            sqlite3.OperationalError("disk I/O error"),
         )
-        save_transaction(persisted, db_path)
-        item = _item("bound-disk-error")
-        item.transaction_id = persisted.id
-        queue = _RecordingSqliteQueue(
-            [item], str(tmp_path / "queue.db"), max_retries=3
-        )
-        disk_error = sqlite3.OperationalError("disk I/O error")
-        load_calls: list[object] = []
-
-        def failing_load(*args, **kwargs):
-            load_calls.append(args)
-            raise disk_error
-
-        monkeypatch.setattr(runner_module, "_load_transaction_with_revision", failing_load)
-        errors: list[Exception | None] = []
-        stop_event = threading.Event()
-
-        def after_item(_item, _tx, err) -> None:
-            errors.append(err)
-            stop_event.set()
-
-        logger = logging.getLogger("test.runner.bound.resume")
-        with caplog.at_level(logging.WARNING, logger=logger.name):
-            summary = run_queue_loop(
-                queue=queue,
-                engine=Engine(),
-                build_transaction=lambda queue_item: Transaction(
-                    reference=queue_item.reference,
-                    steps=[Step("step", 1)],
-                ),
-                config={},
-                credentials=_CREDS,
-                worker_id="test-worker",
-                transaction_db_path=db_path,
-                logger=logger,
-                after_item=after_item,
-                stop_event=stop_event,
-            )
-
-        assert summary.failed == 1
-        assert queue.fail_retries == [True]
-        assert len(load_calls) == 1
-        assert errors[0] is disk_error
-        assert not isinstance(errors[0], runner_module._DurableTransactionBindingError)
-        assert not [
-            record
-            for record in caplog.records
-            if record.__dict__.get("event") == "transaction_resume_retry"
-        ]
 
     def test_bound_resume_database_error_schedules_retry_without_load_retry(
         self, monkeypatch, tmp_path, caplog
     ) -> None:
-        db_path = str(tmp_path / "transactions.db")
-        persisted = Transaction(
-            reference="bound-database-error",
-            status=Status.IN_PROGRESS,
-            steps=[Step("step", 1)],
+        self._assert_load_error_schedules_retry_without_load_retry(
+            monkeypatch,
+            tmp_path,
+            caplog,
+            sqlite3.DatabaseError("file is not a database"),
         )
-        save_transaction(persisted, db_path)
-        item = _item("bound-database-error")
-        item.transaction_id = persisted.id
-        queue = _RecordingSqliteQueue(
-            [item], str(tmp_path / "queue.db"), max_retries=3
+
+    @staticmethod
+    def _assert_load_error_schedules_retry_without_load_retry(
+        monkeypatch: pytest.MonkeyPatch,
+        tmp_path: Path,
+        caplog: pytest.LogCaptureFixture,
+        load_error: sqlite3.Error,
+    ) -> None:
+        db_path, persisted, item, queue = _bound_resume_setup(
+            tmp_path, "bound-load-error", [Step("step", 1)]
         )
-        database_error = sqlite3.DatabaseError("file is not a database")
-        load_calls: list[object] = []
+        load_calls = _patch_resume_load(monkeypatch, lambda _call: load_error)
 
-        def failing_load(*args, **kwargs):
-            load_calls.append(args)
-            raise database_error
-
-        monkeypatch.setattr(runner_module, "_load_transaction_with_revision", failing_load)
-        errors: list[Exception | None] = []
-        stop_event = threading.Event()
-
-        def after_item(_item, _tx, err) -> None:
-            errors.append(err)
-            stop_event.set()
-
-        logger = logging.getLogger("test.runner.bound.resume")
-        with caplog.at_level(logging.WARNING, logger=logger.name):
-            summary = run_queue_loop(
-                queue=queue,
-                engine=Engine(),
-                build_transaction=lambda queue_item: Transaction(
-                    reference=queue_item.reference,
-                    steps=[Step("step", 1)],
-                ),
-                config={},
-                credentials=_CREDS,
-                worker_id="test-worker",
-                transaction_db_path=db_path,
-                logger=logger,
-                after_item=after_item,
-                stop_event=stop_event,
-            )
+        with caplog.at_level(logging.WARNING, logger=_BOUND_RESUME_LOGGER.name):
+            summary, outcomes = _run_bound_once(queue, _resume_build("step"), db_path)
 
         assert summary.failed == 1
         assert queue.fail_retries == [True]
         assert len(load_calls) == 1
-        assert errors[0] is database_error
-        assert not isinstance(errors[0], runner_module._DurableTransactionBindingError)
-        assert not [
-            record
-            for record in caplog.records
-            if record.__dict__.get("event") == "transaction_resume_retry"
-        ]
+        error = outcomes[0][1]
+        assert error is load_error
+        assert not isinstance(error, runner_module._DurableTransactionBindingError)
+        assert _resume_retry_records(caplog) == []
         stored = queue.get_item(item.id)
         assert stored is not None
         assert stored.transaction_id == persisted.id

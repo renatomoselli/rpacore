@@ -961,20 +961,22 @@ def _clock_for_queue(queue: QueueProvider) -> _Clock:
 
 
 def _load_bound_transaction_with_retries(
-    queue: QueueProvider,
-    item: QueueItem,
-    transaction_db_path: str,
+    transaction_id: str,
     *,
-    worker_id: str,
+    db_path: str,
     log: logging.Logger,
+    queue_item_id: str,
+    worker_id: str,
+    clock: _Clock,
 ) -> tuple[Transaction, int]:
-    """Load a bound transaction, retrying short-lived SQLite locks."""
+    """Load a bound transaction, retrying short-lived SQLite locks.
+
+    Any other error, and a lock that outlasts the last attempt, propagates
+    unwrapped so the caller can classify it.
+    """
     for attempt in range(_PERSISTENCE_SAVE_ATTEMPTS):
         try:
-            return _load_transaction_with_revision(
-                item.transaction_id,
-                transaction_db_path,
-            )
+            return _load_transaction_with_revision(transaction_id, db_path)
         except sqlite3.OperationalError as exc:
             if (
                 not is_transient_sqlite_lock(exc)
@@ -983,12 +985,12 @@ def _load_bound_transaction_with_retries(
                 raise
             _sleep_before_sqlite_retry(
                 attempt,
-                clock=_clock_for_queue(queue),
+                clock=clock,
                 delay_seconds=_PERSISTENCE_RETRY_DELAY_SECONDS,
                 log=log,
                 event="transaction_resume_retry",
                 operation="load_transaction",
-                queue_item_id=item.id,
+                queue_item_id=queue_item_id,
                 worker_id=worker_id,
                 error=exc,
                 max_attempts=_PERSISTENCE_SAVE_ATTEMPTS,
@@ -1015,14 +1017,19 @@ def _transaction_for_queue_item(
         return transaction, 0
 
     if item.transaction_id:
+        # User build errors and SQLite errors stay outside the binding guard:
+        # they are classified as on first delivery (a SQLite error schedules a
+        # queue retry). Only faults in the bound record or its definition are
+        # wrapped as terminal binding errors.
         candidate = build_transaction(item)
         try:
             transaction, recovered_revision = _load_bound_transaction_with_retries(
-                queue,
-                item,
-                transaction_db_path,
-                worker_id=worker_id,
+                item.transaction_id,
+                db_path=transaction_db_path,
                 log=log,
+                queue_item_id=item.id,
+                worker_id=worker_id,
+                clock=_clock_for_queue(queue),
             )
             transaction = _prepare_resumed_transaction(
                 transaction,
