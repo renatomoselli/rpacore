@@ -960,6 +960,42 @@ def _clock_for_queue(queue: QueueProvider) -> _Clock:
     return clock if isinstance(clock, _Clock) else _SYSTEM_CLOCK
 
 
+def _load_bound_transaction_with_retries(
+    queue: QueueProvider,
+    item: QueueItem,
+    transaction_db_path: str,
+    *,
+    worker_id: str,
+    log: logging.Logger,
+) -> tuple[Transaction, int]:
+    """Load a bound transaction, retrying short-lived SQLite locks."""
+    for attempt in range(_PERSISTENCE_SAVE_ATTEMPTS):
+        try:
+            return _load_transaction_with_revision(
+                item.transaction_id,
+                transaction_db_path,
+            )
+        except sqlite3.OperationalError as exc:
+            if (
+                not is_transient_sqlite_lock(exc)
+                or attempt == _PERSISTENCE_SAVE_ATTEMPTS - 1
+            ):
+                raise
+            _sleep_before_sqlite_retry(
+                attempt,
+                clock=_clock_for_queue(queue),
+                delay_seconds=_PERSISTENCE_RETRY_DELAY_SECONDS,
+                log=log,
+                event="transaction_resume_retry",
+                operation="load_transaction",
+                queue_item_id=item.id,
+                worker_id=worker_id,
+                error=exc,
+                max_attempts=_PERSISTENCE_SAVE_ATTEMPTS,
+            )
+    raise RuntimeError("Bound transaction load exhausted without a result")
+
+
 def _transaction_for_queue_item(
     queue: QueueProvider,
     item: QueueItem,
@@ -979,11 +1015,14 @@ def _transaction_for_queue_item(
         return transaction, 0
 
     if item.transaction_id:
+        candidate = build_transaction(item)
         try:
-            candidate = build_transaction(item)
-            transaction, recovered_revision = _load_transaction_with_revision(
-                item.transaction_id,
+            transaction, recovered_revision = _load_bound_transaction_with_retries(
+                queue,
+                item,
                 transaction_db_path,
+                worker_id=worker_id,
+                log=log,
             )
             transaction = _prepare_resumed_transaction(
                 transaction,
@@ -994,7 +1033,6 @@ def _transaction_for_queue_item(
             return transaction, recovered_revision
         except (
             KeyError,
-            sqlite3.Error,
             SystemException,
             ValueError,
             JsonStateError,
