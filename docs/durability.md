@@ -183,11 +183,17 @@ operator inspection.
 
 On a later queue retry, a bound item resumes the same persisted transaction with
 fresh executable step instances from `build_transaction(item)`. Persisted state
-is authoritative on retry; queue payload is not applied a second time. If the
-bound transaction is missing or cannot be matched to the supplied steps, the
-runner fails the item loudly instead of creating a replacement transaction. When
-transaction persistence is not configured, queue retries rebuild work from the
-beginning because no durable transaction binding exists.
+is authoritative on retry; queue payload is not applied a second time. When
+resuming a bound transaction, a transient SQLite lock/busy error on the load
+retries within the bounded persistence policy (3 attempts); if those retries
+are exhausted, or any other SQLite error occurs on the load, the runner
+schedules a queue retry with the item's binding and the persisted transaction
+unchanged, and the next delivery resumes that same transaction. If the bound
+transaction is missing, corrupt, mismatched, or cannot be matched to the
+supplied steps, resume fails the item terminally instead of creating a
+replacement transaction. When transaction persistence is not configured,
+queue retries rebuild work from the beginning because no durable transaction
+binding exists.
 
 If a bound transaction is missing, corrupt, or fails execution validation,
 resume fails terminally without creating a replacement. The existing binding

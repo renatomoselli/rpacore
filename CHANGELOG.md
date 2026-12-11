@@ -2,6 +2,20 @@
 
 All notable user-facing changes are recorded here.
 
+## Unreleased
+
+### Fixed
+
+- Resuming a bound queue transaction no longer fails terminally on a transient
+  SQLite lock/busy error or another SQLite error: lock/busy retries within the
+  bounded persistence policy, then the item schedules a queue retry with its
+  binding and persisted transaction unchanged, and the next delivery resumes
+  the same transaction. An ordinary `build_transaction` error (a plain
+  `ValueError`) now schedules a queue retry as on first delivery, while
+  validation errors still fail terminally. Missing, corrupt or mismatched
+  bindings still fail terminally. No schema change or examples-repository
+  update is needed.
+
 ## v0.4.0 - 2026-12-07
 
 ### Added
