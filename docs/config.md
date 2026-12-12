@@ -146,7 +146,8 @@ Transaction and queue database paths must name non-empty filesystem paths.
 Blank paths and `:memory:` with or without surrounding whitespace are rejected
 because RPA Core opens multiple SQLite connections for checkpoints, inspection,
 queue transitions, and heartbeats; SQLite in-memory databases would give those
-connections unrelated state.
+connections unrelated state. Both databases belong on a fixed local disk of
+one machine; see [Storage Location](durability.md#storage-location).
 
 Notification settings are optional:
 

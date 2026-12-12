@@ -47,7 +47,8 @@ SQLite file path; `:memory:` with or without surrounding whitespace is rejected.
 For generated and CLI-managed projects, this manifest-relative path is the
 transaction-storage authority for generated execution, default transaction
 commands, and default doctor inspection. Direct library code may explicitly
-use another path.
+use another path. The transaction database belongs on a fixed local disk
+of one machine; see [Storage Location](durability.md#storage-location).
 
 ## Discovery
 
