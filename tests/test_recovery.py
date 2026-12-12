@@ -8,7 +8,10 @@ from rpacore.outcome import OutcomeCategory, RetryDisposition
 from rpacore.report import generate_report
 from rpacore.exceptions import BusinessException, DefinitionIdentityError, SystemException
 from rpacore.persistence import load_transaction, save_transaction as _save_transaction
-from rpacore.recovery import resume_transaction as _resume_transaction
+from rpacore.recovery import (
+    _prepare_resumed_transaction,
+    resume_transaction as _resume_transaction,
+)
 from rpacore.serialization import serialize_transaction
 from rpacore.step import Step
 from rpacore.status import Status
@@ -724,171 +727,17 @@ def test_resume_copies_exception_objects(db_path) -> None:
 
 
 class TestResumeInterruptedHistory:
-    @pytest.mark.parametrize("retry_count", [pytest.param(2, id="INTR-01")])
-    def test_resume_appends_step_interrupted_then_transaction_resumed(
-        self, db_path, retry_count
-    ) -> None:
-        first = Step("first", 1)
-        first.status = Status.SUCCESSFUL
-        second = Step("second", 2)
-        second.status = Status.IN_PROGRESS
-        tx = Transaction(
-            reference="REF-001",
-            status=Status.IN_PROGRESS,
-            retry_count=retry_count,
-            steps=[first, second],
-        )
-        tx.append_history(HistoryEvent.TRANSACTION_STARTED)
-        tx.append_history(HistoryEvent.STEP_STARTED, step=second)
-        save_transaction(tx, db_path)
+    """Resume records each step persisted ``IN_PROGRESS`` as interrupted."""
 
-        resumed = resume_transaction(
-            tx.id, [Step("first", 1), Step("second", 2)], db_path=db_path
-        )
-
-        interrupted = [
-            entry
-            for entry in resumed.history
-            if entry.event is HistoryEvent.STEP_INTERRUPTED
-        ]
-        assert [(entry.step_name, entry.step_execution_order) for entry in interrupted] == [
-            ("second", 2)
-        ]
-        assert resumed.history[-2].event is HistoryEvent.STEP_INTERRUPTED
-        assert resumed.history[-1].event is HistoryEvent.TRANSACTION_RESUMED
-
-    @pytest.mark.parametrize("retry_count", [pytest.param(3, id="INTR-02")])
-    def test_step_interrupted_records_persisted_status_and_retry_count(
-        self, db_path, retry_count
-    ) -> None:
-        running = Step("main", 1)
-        running.status = Status.IN_PROGRESS
-        tx = Transaction(
-            reference="REF-001",
-            status=Status.IN_PROGRESS,
-            retry_count=retry_count,
-            steps=[running],
-        )
-        save_transaction(tx, db_path)
-
-        resumed = resume_transaction(
-            tx.id, [Step("main", 1)], db_path=db_path
-        )
-
-        assert resumed.status is Status.PENDING
-        assert resumed.retry_count == 0
-        entry = resumed.history[-2]
-        assert entry.event is HistoryEvent.STEP_INTERRUPTED
-        assert entry.status is Status.IN_PROGRESS
-        assert entry.retry_number == retry_count
-
-    @pytest.mark.parametrize(
-        "expected",
-        [pytest.param([("second", 2), ("third", 3)], id="INTR-03")],
-    )
-    def test_resume_appends_interrupted_per_step_in_execution_order(
-        self, db_path, expected
-    ) -> None:
-        second = Step("second", 2)
-        second.status = Status.IN_PROGRESS
-        first = Step("first", 1)
-        first.status = Status.SUCCESSFUL
-        third = Step("third", 3)
-        third.status = Status.IN_PROGRESS
-        tx = Transaction(
-            reference="REF-001",
-            status=Status.IN_PROGRESS,
-            steps=[third, first, second],
-        )
-        save_transaction(tx, db_path)
-
-        resumed = resume_transaction(
-            tx.id,
-            [Step("first", 1), Step("second", 2), Step("third", 3)],
-            db_path=db_path,
-        )
-
-        interrupted = [
-            entry
-            for entry in resumed.history
-            if entry.event is HistoryEvent.STEP_INTERRUPTED
-        ]
-        assert [(entry.step_name, entry.step_execution_order) for entry in interrupted] == expected
-        assert [entry.event for entry in resumed.history[-3:]] == [
-            HistoryEvent.STEP_INTERRUPTED,
-            HistoryEvent.STEP_INTERRUPTED,
-            HistoryEvent.TRANSACTION_RESUMED,
-        ]
-
-    @pytest.mark.parametrize("interrupted_step", [pytest.param("second", id="INTR-04")])
-    def test_resumed_interrupted_step_runs_again_after_step_interrupted(
-        self, db_path, interrupted_step
-    ) -> None:
-        counts: dict[str, int] = {}
-        first = Step("first", 1)
-        first.status = Status.SUCCESSFUL
-        second = Step(interrupted_step, 2)
-        second.status = Status.IN_PROGRESS
-        tx = Transaction(
-            reference="REF-001",
-            status=Status.IN_PROGRESS,
-            steps=[first, second],
-        )
-        save_transaction(tx, db_path)
-
-        resumed = resume_transaction(
-            tx.id,
-            [
-                _TrackingStep("first", 1, counts),
-                _TrackingStep(interrupted_step, 2, counts),
-            ],
-            db_path=db_path,
-        )
-        Engine().run(ProcessContext(transaction=resumed))
-
-        assert counts == {interrupted_step: 1}
-        interrupted_index = next(
-            index
-            for index, entry in enumerate(resumed.history)
-            if entry.event is HistoryEvent.STEP_INTERRUPTED
-            and entry.step_name == interrupted_step
-        )
-        started_index = next(
-            index
-            for index, entry in enumerate(resumed.history)
-            if entry.event is HistoryEvent.STEP_STARTED
-            and entry.step_name == interrupted_step
-        )
-        assert started_index > interrupted_index
-
-    @pytest.mark.parametrize(
-        ("tx_status", "step_statuses"),
-        [
-            pytest.param(
-                Status.IN_PROGRESS,
-                (Status.SUCCESSFUL, Status.PENDING),
-                id="INTR-05-between-steps",
-            ),
-            pytest.param(
-                Status.FAILED,
-                (Status.FAILED, Status.PENDING),
-                id="INTR-05-failed",
-            ),
-            pytest.param(
-                Status.SUCCESSFUL,
-                (Status.SUCCESSFUL,),
-                id="INTR-05-successful",
-            ),
-            pytest.param(
-                Status.SUCCESSFUL,
-                (Status.IN_PROGRESS,),
-                id="INTR-05-successful-in-progress-step",
-            ),
-        ],
-    )
-    def test_resume_without_in_progress_step_appends_no_step_interrupted(
-        self, db_path, tx_status, step_statuses
-    ) -> None:
+    @staticmethod
+    def _save(
+        db_path: str,
+        *step_statuses: Status,
+        status: Status = Status.IN_PROGRESS,
+        retry_count: int = 0,
+        events: tuple[HistoryEvent, ...] = (),
+    ) -> Transaction:
+        """Persist a transaction with steps ``step1``, ``step2``, ... in these statuses."""
         steps = []
         for order, step_status in enumerate(step_statuses, start=1):
             step = Step(f"step{order}", order)
@@ -896,133 +745,238 @@ class TestResumeInterruptedHistory:
             if step_status is Status.FAILED:
                 step.exceptions.append(SystemException("timeout", action=step.name))
             steps.append(step)
-        tx = Transaction(
-            reference="REF-001", status=tx_status, steps=steps
+        transaction = Transaction(
+            reference="REF-001", status=status, retry_count=retry_count, steps=steps
         )
+        for event in events:
+            transaction.append_history(event)
+        save_transaction(transaction, db_path)
+        return transaction
+
+    @staticmethod
+    def _resume(
+        transaction: Transaction, db_path: str, counts: dict[str, int] | None = None
+    ) -> Transaction:
+        """Resume with fresh steps that count their executions."""
+        counts = {} if counts is None else counts
+        steps: list[Step] = [
+            _TrackingStep(step.name, step.execution_order, counts)
+            for step in transaction.steps
+        ]
+        return resume_transaction(transaction.id, steps, db_path=db_path)
+
+    @staticmethod
+    def _events(transaction: Transaction) -> list[tuple[HistoryEvent, str, int | None]]:
+        return [
+            (entry.event, entry.step_name, entry.step_execution_order)
+            for entry in transaction.history
+        ]
+
+    @pytest.mark.parametrize(
+        ("step_statuses", "interrupted"),
+        [
+            pytest.param(
+                (Status.SUCCESSFUL, Status.IN_PROGRESS, Status.PENDING),
+                [("step2", 2)],
+                id="INTR-01",
+            ),
+            pytest.param(
+                (Status.FAILED, Status.SKIPPED, Status.IN_PROGRESS),
+                [("step3", 3)],
+                id="INTR-01-beside-failed-and-skipped",
+            ),
+        ],
+    )
+    def test_resume_appends_step_interrupted_then_transaction_resumed(
+        self, db_path, step_statuses, interrupted
+    ) -> None:
+        tx = self._save(
+            db_path, *step_statuses, events=(HistoryEvent.TRANSACTION_STARTED,)
+        )
+
+        resumed = self._resume(tx, db_path)
+
+        assert self._events(resumed) == [
+            (HistoryEvent.TRANSACTION_STARTED, "", None),
+            *((HistoryEvent.STEP_INTERRUPTED, *step) for step in interrupted),
+            (HistoryEvent.TRANSACTION_RESUMED, "", None),
+        ]
+
+    @pytest.mark.parametrize(
+        ("status", "retry_count"),
+        [
+            pytest.param(Status.IN_PROGRESS, 3, id="INTR-02"),
+            pytest.param(Status.FAILED, 1, id="INTR-02-failed-transaction"),
+        ],
+    )
+    def test_step_interrupted_records_persisted_status_and_retry_count(
+        self, db_path, status, retry_count
+    ) -> None:
+        tx = self._save(
+            db_path, Status.IN_PROGRESS, status=status, retry_count=retry_count
+        )
+
+        resumed = self._resume(tx, db_path)
+
+        assert (resumed.status, resumed.retry_count) == (Status.PENDING, 0)
+        assert [
+            (entry.event, entry.status, entry.retry_number) for entry in resumed.history
+        ] == [
+            (HistoryEvent.STEP_INTERRUPTED, status, retry_count),
+            (HistoryEvent.TRANSACTION_RESUMED, Status.PENDING, 0),
+        ]
+
+    @pytest.mark.parametrize("stored_order", [pytest.param((3, 1, 2), id="INTR-03")])
+    def test_resume_appends_interrupted_per_step_in_execution_order(
+        self, db_path, stored_order
+    ) -> None:
+        steps = [Step(f"step{order}", order) for order in stored_order]
+        for step in steps:
+            step.status = (
+                Status.SUCCESSFUL if step.execution_order == 1 else Status.IN_PROGRESS
+            )
+        tx = Transaction(reference="REF-001", status=Status.IN_PROGRESS, steps=steps)
         save_transaction(tx, db_path)
 
-        resumed = resume_transaction(
-            tx.id,
-            [Step(step.name, step.execution_order) for step in steps],
-            db_path=db_path,
-        )
+        resumed = self._resume(tx, db_path)
 
-        assert HistoryEvent.STEP_INTERRUPTED not in [
-            entry.event for entry in resumed.history
+        assert self._events(resumed) == [
+            (HistoryEvent.STEP_INTERRUPTED, "step2", 2),
+            (HistoryEvent.STEP_INTERRUPTED, "step3", 3),
+            (HistoryEvent.TRANSACTION_RESUMED, "", None),
         ]
-        if tx_status is Status.SUCCESSFUL:
+
+    @pytest.mark.parametrize("executed", [pytest.param({"step2": 1}, id="INTR-04")])
+    def test_resumed_interrupted_step_runs_again_after_step_interrupted(
+        self, db_path, executed
+    ) -> None:
+        counts: dict[str, int] = {}
+        tx = self._save(db_path, Status.SUCCESSFUL, Status.IN_PROGRESS)
+
+        resumed = self._resume(tx, db_path, counts)
+        Engine().run(ProcessContext(transaction=resumed))
+
+        assert counts == executed
+        assert self._events(resumed) == [
+            (HistoryEvent.STEP_INTERRUPTED, "step2", 2),
+            (HistoryEvent.TRANSACTION_RESUMED, "", None),
+            (HistoryEvent.TRANSACTION_STARTED, "", None),
+            (HistoryEvent.STEP_STARTED, "step2", 2),
+            (HistoryEvent.STEP_SUCCEEDED, "step2", 2),
+            (HistoryEvent.TRANSACTION_COMPLETED, "", None),
+        ]
+
+    @pytest.mark.parametrize(
+        ("status", "step_statuses", "expected"),
+        [
+            pytest.param(
+                Status.IN_PROGRESS,
+                (Status.SUCCESSFUL, Status.SKIPPED, Status.PENDING),
+                [HistoryEvent.TRANSACTION_RESUMED],
+                id="INTR-05-between-steps",
+            ),
+            pytest.param(
+                Status.FAILED,
+                (Status.FAILED, Status.PENDING),
+                [HistoryEvent.TRANSACTION_RESUMED],
+                id="INTR-05-failed",
+            ),
+            pytest.param(
+                Status.SUCCESSFUL,
+                (Status.SUCCESSFUL,),
+                [],
+                id="INTR-05-successful",
+            ),
+            # Hand-edited state: a successful transaction stays an exact no-op.
+            pytest.param(
+                Status.SUCCESSFUL,
+                (Status.IN_PROGRESS,),
+                [],
+                id="INTR-05-successful-in-progress-step",
+            ),
+        ],
+    )
+    def test_resume_with_nothing_interrupted_appends_no_step_interrupted(
+        self, db_path, status, step_statuses, expected
+    ) -> None:
+        tx = self._save(db_path, *step_statuses, status=status)
+
+        resumed = self._resume(tx, db_path)
+
+        assert [entry.event for entry in resumed.history] == expected
+        if status is Status.SUCCESSFUL:
             assert resumed.status is Status.SUCCESSFUL
             assert [step.status for step in resumed.steps] == list(step_statuses)
-            assert resumed.history == []
-        else:
-            assert resumed.history[-1].event is HistoryEvent.TRANSACTION_RESUMED
 
     @pytest.mark.parametrize("retry_count", [pytest.param(1, id="INTR-06")])
     def test_second_resume_of_saved_first_resume_appends_nothing(
         self, db_path, retry_count
     ) -> None:
-        running = Step("main", 1)
-        running.status = Status.IN_PROGRESS
-        tx = Transaction(
-            reference="REF-001",
-            status=Status.IN_PROGRESS,
-            retry_count=retry_count,
-            steps=[running],
-        )
-        save_transaction(tx, db_path)
+        tx = self._save(db_path, Status.IN_PROGRESS, retry_count=retry_count)
 
-        first = resume_transaction(
-            tx.id, [_TrackingStep("main", 1, {})], db_path=db_path
-        )
+        first = self._resume(tx, db_path)
         save_transaction(first, db_path)
-        second = resume_transaction(
-            tx.id, [_TrackingStep("main", 1, {})], db_path=db_path
-        )
+        second = self._resume(tx, db_path)
 
-        assert [entry.event for entry in second.history].count(
-            HistoryEvent.STEP_INTERRUPTED
-        ) == 1
-        assert [entry.event for entry in second.history].count(
-            HistoryEvent.TRANSACTION_RESUMED
-        ) == 1
-        assert len(second.history) == len(first.history)
+        assert self._events(second) == [
+            (HistoryEvent.STEP_INTERRUPTED, "step1", 1),
+            (HistoryEvent.TRANSACTION_RESUMED, "", None),
+        ]
 
     @pytest.mark.parametrize(
         ("step_specs", "resume_kwargs", "exc_type"),
         [
             pytest.param(
-                [("main", 1)],
+                [("step1", 1)],
                 {"definition_identity": "tests.recovery/v2"},
                 DefinitionIdentityError,
                 id="INTR-07-identity-mismatch",
             ),
             pytest.param([], {}, KeyError, id="INTR-07-missing-step"),
             pytest.param(
-                [("main", 1), ("extra", 2)], {}, KeyError, id="INTR-07-extra-step"
+                [("step1", 1), ("extra", 2)], {}, KeyError, id="INTR-07-extra-step"
             ),
         ],
     )
-    def test_resume_that_raises_leaves_persisted_history_unchanged(
+    def test_resume_that_raises_leaves_history_unchanged(
         self, db_path, step_specs, resume_kwargs, exc_type
     ) -> None:
-        running = Step("main", 1)
-        running.status = Status.IN_PROGRESS
-        tx = Transaction(
-            reference="REF-001",
-            status=Status.IN_PROGRESS,
-            steps=[running],
+        tx = self._save(
+            db_path, Status.IN_PROGRESS, events=(HistoryEvent.TRANSACTION_STARTED,)
         )
-        tx.append_history(HistoryEvent.TRANSACTION_STARTED)
-        tx.append_history(HistoryEvent.STEP_STARTED, step=running)
-        save_transaction(tx, db_path)
-        before = serialize_transaction(load_transaction(tx.id, db_path))
+        loaded = load_transaction(tx.id, db_path)
+        before = serialize_transaction(loaded)
+        steps = [Step(name, order) for name, order in step_specs]
+        kwargs = {"definition_identity": _DEFINITION_IDENTITY, **resume_kwargs}
 
         with pytest.raises(exc_type):
-            resume_transaction(
-                tx.id,
-                [Step(name, order) for name, order in step_specs],
-                db_path=db_path,
-                **resume_kwargs,
-            )
+            resume_transaction(tx.id, steps, db_path=db_path, **kwargs)
+        # The shared preparation never saves, so also check the object it was
+        # given: queue-bound resume must not hold a half-recorded resume either.
+        with pytest.raises(exc_type):
+            _prepare_resumed_transaction(loaded, steps, **kwargs)
 
-        loaded = load_transaction(tx.id, db_path)
+        assert serialize_transaction(load_transaction(tx.id, db_path)) == before
         assert serialize_transaction(loaded) == before
-        assert HistoryEvent.STEP_INTERRUPTED not in [
-            entry.event for entry in loaded.history
-        ]
 
     @pytest.mark.parametrize(
-        "expected_tail",
+        "persisted_events",
         [
             pytest.param(
-                [HistoryEvent.STEP_INTERRUPTED, HistoryEvent.TRANSACTION_RESUMED],
+                (HistoryEvent.TRANSACTION_STARTED, HistoryEvent.TRANSACTION_RESUMED),
                 id="INTR-11",
             )
         ],
     )
     def test_resume_after_transaction_resumed_with_step_still_in_progress(
-        self, db_path, expected_tail
+        self, db_path, persisted_events
     ) -> None:
-        running = Step("main", 1)
-        running.status = Status.IN_PROGRESS
-        tx = Transaction(
-            reference="REF-001",
-            status=Status.IN_PROGRESS,
-            steps=[running],
-        )
-        tx.append_history(HistoryEvent.TRANSACTION_STARTED)
-        tx.append_history(HistoryEvent.STEP_STARTED, step=running)
-        tx.append_history(HistoryEvent.TRANSACTION_RESUMED)
-        save_transaction(tx, db_path)
+        tx = self._save(db_path, Status.IN_PROGRESS, events=persisted_events)
 
-        resumed = resume_transaction(
-            tx.id, [Step("main", 1)], db_path=db_path
-        )
+        resumed = self._resume(tx, db_path)
 
-        assert [entry.event for entry in resumed.history[-2:]] == expected_tail
-        assert [entry.event for entry in resumed.history].count(
-            HistoryEvent.TRANSACTION_RESUMED
-        ) == 2
-        assert [entry.event for entry in resumed.history].count(
-            HistoryEvent.STEP_INTERRUPTED
-        ) == 1
+        assert [entry.event for entry in resumed.history] == [
+            *persisted_events,
+            HistoryEvent.STEP_INTERRUPTED,
+            HistoryEvent.TRANSACTION_RESUMED,
+        ]

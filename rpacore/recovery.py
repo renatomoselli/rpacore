@@ -29,6 +29,10 @@ def resume_transaction(
     ``SUCCESSFUL`` steps are left intact so calling this on an already-successful
     transaction is effectively a no-op, though callers should still check
     transaction status first to avoid unnecessary work.
+
+    Each step persisted ``IN_PROGRESS`` is recorded in history as
+    ``step_interrupted`` and runs again. Whether its external work finished is
+    unknown, so that work must be idempotent.
     """
     transaction = load_transaction(tx_id, db_path, readonly=False)
     return _prepare_resumed_transaction(
@@ -68,18 +72,16 @@ def _prepare_resumed_transaction(
             f"{expected_identity!r}"
         )
     transaction.validate_for_execution()
-    interrupted = _is_interrupted(transaction)
+    interrupted_steps = [
+        step
+        for step in transaction.ordered_steps()
+        if step.status is Status.IN_PROGRESS
+    ]
+    interrupted = transaction.status is Status.IN_PROGRESS or bool(interrupted_steps)
     already_resumed = (
         bool(transaction.history)
         and transaction.history[-1].event is HistoryEvent.TRANSACTION_RESUMED
     )
-    interrupted_step_keys = [
-        (step.name, step.execution_order)
-        for step in transaction.ordered_steps()
-        if step.status is Status.IN_PROGRESS
-    ]
-    persisted_status = transaction.status
-    persisted_retry_count = transaction.retry_count
     preserve_recovery_state = interrupted or already_resumed
     halt_propagated_skips = _halt_propagated_skipped_step_keys(transaction)
     preserved_skips = {
@@ -131,32 +133,21 @@ def _prepare_resumed_transaction(
         )
         raise KeyError(f"Recovery steps did not match persisted transaction: {extra}")
 
+    # Recorded before the reset below, so each entry keeps the persisted status
+    # and retry count.
+    for step in interrupted_steps:
+        transaction.append_history(HistoryEvent.STEP_INTERRUPTED, step=step)
+
     transaction.steps = restored
     transaction.status = Status.PENDING
     transaction.retry_count = 0
     transaction.started_at = None
     transaction.finished_at = None
-    restored_by_key = {
-        (step.name, step.execution_order): step for step in restored
-    }
-    for name, execution_order in interrupted_step_keys:
-        transaction.append_history(
-            HistoryEvent.STEP_INTERRUPTED,
-            status=persisted_status,
-            retry_number=persisted_retry_count,
-            step=restored_by_key[(name, execution_order)],
-        )
-    if not already_resumed or interrupted_step_keys:
+    # ``transaction_resumed`` stays the last entry: the engine and the repeated
+    # resume guard above both read ``history[-1]``.
+    if interrupted_steps or not already_resumed:
         transaction.append_history(HistoryEvent.TRANSACTION_RESUMED)
     return transaction
-
-
-def _is_interrupted(transaction: Transaction) -> bool:
-    """Return True when persisted state shows in-progress work."""
-    return (
-        transaction.status is Status.IN_PROGRESS
-        or any(step.status is Status.IN_PROGRESS for step in transaction.steps)
-    )
 
 
 def _resumed_step_status(

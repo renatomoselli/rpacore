@@ -546,15 +546,17 @@ from status and execution order alone. Passing `retry_business_failures=True`
 explicitly resets both the stopping failure and its causal downstream skips to
 `PENDING`.
 
-Repeated resume calls do not append duplicate `transaction_resumed` history
-entries when the latest persisted history entry already records the resume.
+A step persisted `IN_PROGRESS` was running when its process stopped. Resume, in
+both `resume_transaction()` and queue redelivery through `run_queue_loop()`,
+appends one `step_interrupted` history entry for each such step before the
+`transaction_resumed` entry, and the step then runs again. Each
+`step_interrupted` entry keeps the transaction status and retry number from
+before the resume. The outcome of the interrupted step is unknown: its external
+work may or may not have finished. Under at-least-once delivery that work can
+happen twice, so a step's external effects must be idempotent.
 
-When resume finds a step persisted `IN_PROGRESS`, it appends one
-`step_interrupted` history entry per such step before the
-`transaction_resumed` entry, and the step runs again. Whether that step
-completed its external work before the interruption is unknown, and because
-delivery is at-least-once the step may repeat its effects, so its external
-effects must be idempotent.
+Saving a resumed transaction and resuming it again before it runs appends no
+further `step_interrupted` or `transaction_resumed` entries.
 
 For a runnable application with a completed step, a publication failure, and a
 separate same-ID resume process, follow the
