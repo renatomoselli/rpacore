@@ -2,7 +2,7 @@
 
 All notable user-facing changes are recorded here.
 
-## Unreleased
+## v0.4.1 - 2026-12-12
 
 ### Changed
 

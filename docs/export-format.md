@@ -37,7 +37,7 @@ JSON export writes one envelope:
 ```json
 {
   "export_format_version": 2,
-  "framework_version": "0.4.0",
+  "framework_version": "0.4.1",
   "exported_at": "2026-01-01T00:00:00+00:00",
   "transactions": []
 }
