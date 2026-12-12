@@ -140,6 +140,8 @@ _DEFAULT_MAX_RETRIES = 3
 _SCHEMA_TABLE = SCHEMA_VERSION_TABLE
 _QUEUE_SCHEMA_COMPONENT = "queue"
 _QUEUE_SCHEMA_VERSION = QUEUE_SCHEMA_VERSION
+_PREPARE_ATTEMPTS = 3
+_PREPARE_RETRY_DELAY_SECONDS = 0.05
 
 
 def _connect(db_path: str) -> sqlite3.Connection:
@@ -307,6 +309,24 @@ def _ensure_schema(conn: sqlite3.Connection) -> None:
             )
 
 
+def _prepare_queue_database(db_path: str) -> None:
+    """Create or migrate queue storage once, on a fresh connection."""
+    conn = _connect(db_path)
+    try:
+        # These checks must precede the persistent journal policy. The
+        # checks inside _ensure_schema protect every later connection.
+        ensure_database_compatibility(conn)
+        ensure_supported_schema(
+            conn,
+            component=_QUEUE_SCHEMA_COMPONENT,
+            supported_version=_QUEUE_SCHEMA_VERSION,
+        )
+        configure_rollback_journal(conn)
+        _ensure_schema(conn)
+    finally:
+        conn.close()
+
+
 def _limit_offset_clause(*, limit: int | None, offset: int) -> tuple[str, list[int]]:
     if isinstance(limit, bool) or (limit is not None and not isinstance(limit, int)):
         raise type_error("queue.list_items.limit", "int | None", limit)
@@ -447,28 +467,16 @@ class SqliteQueue:
         self.retry_backoff: float = retry_backoff
         self._clock: _Clock = _SYSTEM_CLOCK
 
-        def prepare_storage() -> None:
-            conn = _connect(self.db_path)
-            try:
-                # These checks must precede the persistent journal policy. The
-                # checks inside _ensure_schema protect every later connection.
-                ensure_database_compatibility(conn)
-                ensure_supported_schema(
-                    conn,
-                    component=_QUEUE_SCHEMA_COMPONENT,
-                    supported_version=_QUEUE_SCHEMA_VERSION,
-                )
-                configure_rollback_journal(conn)
-                _ensure_schema(conn)
-            finally:
-                conn.close()
-
+        # The constructor is the only queue entry point that retries: it
+        # prepares storage before any runner can protect it. The logger is
+        # resolved only if a retry happens, so a construction that never
+        # waits leaves the application's logging configuration untouched.
         _run_preparation_with_retries(
-            prepare_storage,
-            max_attempts=3,
-            delay_seconds=0.05,
+            lambda: _prepare_queue_database(db_path),
+            max_attempts=_PREPARE_ATTEMPTS,
+            delay_seconds=_PREPARE_RETRY_DELAY_SECONDS,
             clock=self._clock,
-            log_source=lambda: get_logger(),
+            log_source=get_logger,
             event="queue_prepare_retry",
             operation="prepare_queue_database",
             worker_id="",

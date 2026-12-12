@@ -472,9 +472,14 @@ def _migrate_transactions_to_v10(conn: sqlite3.Connection) -> None:
 
 
 def _ensure_schema(conn: sqlite3.Connection) -> None:
-    """Run explicit transaction schema migrations through one write transaction."""
+    """Confirm a current transaction schema, or migrate it in one write transaction.
+
+    Callers invoke this outside a transaction, so a migration never joins one.
+    """
     # Read compatibility and version without a transaction first: a current
-    # schema needs no write lock, mirroring queue ``_ensure_schema``.
+    # schema needs no write lock, mirroring queue ``_ensure_schema``. A behind
+    # schema is re-read under ``BEGIN IMMEDIATE`` below, because a concurrent
+    # preparation may have migrated it in between.
     ensure_database_compatibility(conn)
     if (
         ensure_supported_schema(

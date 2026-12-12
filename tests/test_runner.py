@@ -4014,12 +4014,15 @@ class TestLifecycleHooks:
         assert queue.completed == ["a"]
 
 
+_STARTUP_LOGGER = "test.startup.transaction_prepare"
+
+
 def _startup_tx_queue(tmp_path, reference):
     queue = _RecordingSqliteQueue([_item(reference)], str(tmp_path / "queue.db"))
     return queue, str(tmp_path / "transactions.db")
 
 
-def _prepare_future_schema_transaction_db(transaction_db):
+def _set_future_transaction_schema(transaction_db):
     runner_module._prepare_transaction_database(transaction_db)
     conn = sqlite3.connect(transaction_db)
     try:
@@ -4032,58 +4035,67 @@ def _prepare_future_schema_transaction_db(transaction_db):
         conn.close()
 
 
-def _startup_tx_warnings(caplog):
+class _StartupPrepareTrace:
+    """Fail transaction schema assurance with queued errors, counting attempts."""
+
+    def __init__(self, monkeypatch, errors):
+        self.connections: list[sqlite3.Connection] = []
+        # Connections opened so far, recorded as each preparation attempt ends.
+        self.connections_after_attempt: list[int] = []
+        pending = list(errors)
+        real_ensure = persistence_module._ensure_schema
+        real_connect = persistence_module._connect
+        real_prepare = runner_module._prepare_transaction_database
+
+        def flaky_ensure(conn):
+            if pending:
+                raise pending.pop(0)
+            return real_ensure(conn)
+
+        def counting_connect(path, *, readonly=False):
+            conn = real_connect(path, readonly=readonly)
+            self.connections.append(conn)
+            return conn
+
+        def counted_prepare(path):
+            try:
+                return real_prepare(path)
+            finally:
+                self.connections_after_attempt.append(len(self.connections))
+
+        monkeypatch.setattr(persistence_module, "_ensure_schema", flaky_ensure)
+        monkeypatch.setattr(persistence_module, "_connect", counting_connect)
+        monkeypatch.setattr(runner_module, "_prepare_transaction_database", counted_prepare)
+
+    @property
+    def attempts(self) -> int:
+        return len(self.connections_after_attempt)
+
+
+def _run_startup(queue, transaction_db, caplog, summaries, *, stop_event=None):
+    logger = logging.getLogger(_STARTUP_LOGGER)
+    with caplog.at_level(logging.INFO, logger=logger.name):
+        return run_queue_loop(
+            queue, Engine(),
+            lambda item: Transaction(
+                reference=item.reference, steps=[_SuccessStep("step", 1)]
+            ),
+            {}, _CREDS, worker_id="test-worker", logger=logger,
+            transaction_db_path=transaction_db, stop_event=stop_event,
+            on_finish=summaries.append,
+        )
+
+
+def _records(caplog, event):
+    return [r for r in caplog.records if getattr(r, "event", None) == event]
+
+
+def _run_outcomes(caplog):
     return [
-        record
-        for record in caplog.records
-        if getattr(record, "event", None) == "transaction_prepare_retry"
+        (r.event, r.levelno)
+        for r in caplog.records
+        if getattr(r, "event", "").startswith("queue_run_")
     ]
-
-
-def _startup_tx_terminal(caplog):
-    return [
-        record
-        for record in caplog.records
-        if getattr(record, "event", "").startswith("queue_run_")
-    ]
-
-
-def _patch_startup_prepare(monkeypatch, errors):
-    """Fail persistence schema assurance with errors, counting prep connections."""
-    pending = list(errors)
-    real_ensure = persistence_module._ensure_schema
-
-    def flaky_ensure(conn):
-        if pending:
-            raise pending.pop(0)
-        return real_ensure(conn)
-
-    monkeypatch.setattr(persistence_module, "_ensure_schema", flaky_ensure)
-    connections = []
-    real_connect = persistence_module._connect
-
-    def counting_connect(path, *, readonly=False):
-        conn = real_connect(path, readonly=readonly)
-        connections.append(conn)
-        return conn
-
-    monkeypatch.setattr(persistence_module, "_connect", counting_connect)
-    snapshots = []
-    prep_calls = 0
-    real_prepare = runner_module._prepare_transaction_database
-
-    def counted_prepare(path):
-        nonlocal prep_calls
-        prep_calls += 1
-        try:
-            return real_prepare(path)
-        finally:
-            snapshots.append(len(connections))
-
-    monkeypatch.setattr(
-        runner_module, "_prepare_transaction_database", counted_prepare
-    )
-    return {"connections": connections, "snapshots": snapshots, "calls": lambda: prep_calls}
 
 
 def _assert_connection_closed(conn):
@@ -4091,48 +4103,44 @@ def _assert_connection_closed(conn):
         conn.execute("SELECT 1")
 
 
+def _assert_never_claimed(queue, reference):
+    stored = queue.get_item(reference)
+    assert stored.status is QueueStatus.PENDING
+    assert stored.retry_count == 0
+    assert stored.transaction_id == ""
+    assert queue.list_attempts(reference) == []
+
+
 @pytest.mark.parametrize("failures", [1, 2], ids=["locked-once", "locked-twice"])
 def test_startup_transaction_prepare_retries_transient_lock(
     tmp_path, monkeypatch, caplog, failures
 ):
     queue, transaction_db = _startup_tx_queue(tmp_path, "startup-tx-retry")
-    errors = [
-        sqlite3.OperationalError("database is locked") for _ in range(failures)
-    ]
-    tracked = _patch_startup_prepare(monkeypatch, errors)
-    logger = logging.getLogger("test.startup.transaction_prepare")
+    errors = [sqlite3.OperationalError("database is locked") for _ in range(failures)]
+    trace = _StartupPrepareTrace(monkeypatch, errors)
     summaries = []
-    with caplog.at_level(logging.INFO, logger=logger.name):
-        summary = run_queue_loop(
-            queue, Engine(),
-            lambda item: Transaction(
-                reference=item.reference, steps=[_SuccessStep("step", 1)]
-            ),
-            {}, _CREDS, worker_id="test-worker", logger=logger,
-            transaction_db_path=transaction_db, on_finish=summaries.append,
-        )
+    summary = _run_startup(queue, transaction_db, caplog, summaries)
 
     assert summary.processed == summary.completed == 1
     assert summary.failed == 0
     assert summaries == [summary]
-    assert tracked["calls"]() == failures + 1
-    assert tracked["snapshots"] == list(range(1, failures + 2))
-    for conn in tracked["connections"][: failures + 1]:
+    # One new connection per attempt, each closed before the next attempt.
+    assert trace.connections_after_attempt == list(range(1, failures + 2))
+    for conn in trace.connections[: failures + 1]:
         _assert_connection_closed(conn)
     assert queue._clock.sleeps == [0.05, 0.1][:failures]
-    warnings = _startup_tx_warnings(caplog)
+    warnings = _records(caplog, "transaction_prepare_retry")
     assert len(warnings) == failures
     for attempt, warning in enumerate(warnings, start=1):
         assert warning.levelno == logging.WARNING
-        assert warning.name == logger.name
+        assert warning.name == _STARTUP_LOGGER
         assert warning.operation == "prepare_transaction_database"
         assert warning.worker_id == "test-worker"
         assert warning.queue_item_id == ""
         assert warning.max_attempts == 3
         assert warning.attempt == attempt
         assert warning.retry_delay_seconds == [0.05, 0.1][attempt - 1]
-    stored = queue.get_item("startup-tx-retry")
-    assert stored.status is QueueStatus.SUCCESSFUL
+    assert queue.get_item("startup-tx-retry").status is QueueStatus.SUCCESSFUL
     assert len(queue.list_attempts("startup-tx-retry")) == 1
 
 
@@ -4140,42 +4148,22 @@ def test_startup_transaction_prepare_exhausted_lock_aborts_run(
     tmp_path, monkeypatch, caplog
 ):
     queue, transaction_db = _startup_tx_queue(tmp_path, "startup-tx-exhausted")
-    errors = [
-        sqlite3.OperationalError("database is locked") for _ in range(3)
-    ]
-    tracked = _patch_startup_prepare(monkeypatch, errors)
-    logger = logging.getLogger("test.startup.transaction_prepare")
+    errors = [sqlite3.OperationalError("database is locked") for _ in range(3)]
+    trace = _StartupPrepareTrace(monkeypatch, errors)
     summaries = []
-    with caplog.at_level(logging.INFO, logger=logger.name), pytest.raises(
-        sqlite3.OperationalError
-    ) as raised:
-        run_queue_loop(
-            queue, Engine(),
-            lambda item: Transaction(
-                reference=item.reference, steps=[_SuccessStep("step", 1)]
-            ),
-            {}, _CREDS, worker_id="test-worker", logger=logger,
-            transaction_db_path=transaction_db, on_finish=summaries.append,
-        )
+    with pytest.raises(sqlite3.OperationalError) as raised:
+        _run_startup(queue, transaction_db, caplog, summaries)
 
     assert raised.value is errors[2]
-    assert tracked["calls"]() == 3
-    assert tracked["snapshots"] == [1, 2, 3]
-    for conn in tracked["connections"]:
+    assert trace.connections_after_attempt == [1, 2, 3]
+    for conn in trace.connections:
         _assert_connection_closed(conn)
-    warnings = _startup_tx_warnings(caplog)
+    warnings = _records(caplog, "transaction_prepare_retry")
     assert [warning.attempt for warning in warnings] == [1, 2]
     assert queue._clock.sleeps == [0.05, 0.1]
-    terminal = _startup_tx_terminal(caplog)
-    assert len(terminal) == 1
-    assert terminal[0].event == "queue_run_aborted"
-    assert terminal[0].levelno == logging.ERROR
+    assert _run_outcomes(caplog) == [("queue_run_aborted", logging.ERROR)]
     assert summaries == [QueueRunSummary()]
-    stored = queue.get_item("startup-tx-exhausted")
-    assert stored.status is QueueStatus.PENDING
-    assert stored.retry_count == 0
-    assert stored.transaction_id == ""
-    assert queue.list_attempts("startup-tx-exhausted") == []
+    _assert_never_claimed(queue, "startup-tx-exhausted")
 
 
 def test_startup_transaction_prepare_stop_between_attempts_ends_run(
@@ -4190,123 +4178,72 @@ def test_startup_transaction_prepare_stop_between_attempts_ends_run(
             stop.set()
 
     queue._clock = StopClock()
-    tracked = _patch_startup_prepare(
+    trace = _StartupPrepareTrace(
         monkeypatch, [sqlite3.OperationalError("database is locked")]
     )
-    logger = logging.getLogger("test.startup.transaction_prepare")
     summaries = []
-    with caplog.at_level(logging.INFO, logger=logger.name):
-        summary = run_queue_loop(
-            queue, Engine(),
-            lambda item: Transaction(
-                reference=item.reference, steps=[_SuccessStep("step", 1)]
-            ),
-            {}, _CREDS, worker_id="test-worker", logger=logger,
-            transaction_db_path=transaction_db, stop_event=stop,
-            on_finish=summaries.append,
-        )
+    summary = _run_startup(queue, transaction_db, caplog, summaries, stop_event=stop)
 
     assert summary == QueueRunSummary()
-    assert tracked["calls"]() == 1
+    assert trace.attempts == 1
     assert queue._clock.sleeps == [0.05]
-    assert len(_startup_tx_warnings(caplog)) == 1
-    terminal = _startup_tx_terminal(caplog)
-    assert len(terminal) == 1
-    assert terminal[0].event == "queue_run_completed"
-    assert terminal[0].levelno == logging.INFO
+    assert len(_records(caplog, "transaction_prepare_retry")) == 1
+    assert _run_outcomes(caplog) == [("queue_run_completed", logging.INFO)]
     assert summaries == [QueueRunSummary()]
-    stored = queue.get_item("startup-tx-stop")
-    assert stored.status is QueueStatus.PENDING
-    assert stored.retry_count == 0
-    assert stored.transaction_id == ""
-    assert queue.list_attempts("startup-tx-stop") == []
+    _assert_never_claimed(queue, "startup-tx-stop")
+
+
+_DISK_IO_ERROR = sqlite3.OperationalError("disk I/O error")
 
 
 @pytest.mark.parametrize(
-    "mode", ["disk-io", "future-schema"], ids=["disk-io", "future-schema"]
+    ("future_schema", "errors", "expected"),
+    [
+        (False, [_DISK_IO_ERROR], sqlite3.OperationalError),
+        # No injected error: the real compatibility read rejects version 11.
+        (True, [], RuntimeError),
+    ],
+    ids=["disk-io", "future-schema"],
 )
 def test_startup_transaction_prepare_non_transient_error_is_not_retried(
-    tmp_path, monkeypatch, caplog, mode
+    tmp_path, monkeypatch, caplog, future_schema, errors, expected
 ):
-    queue, transaction_db = _startup_tx_queue(tmp_path, f"startup-tx-{mode}")
+    reference = "startup-tx-non-transient"
+    queue, transaction_db = _startup_tx_queue(tmp_path, reference)
     before = None
-    disk_error = None
-    if mode == "disk-io":
-        disk_error = sqlite3.OperationalError("disk I/O error")
-        tracked = _patch_startup_prepare(monkeypatch, [disk_error])
-    else:
-        _prepare_future_schema_transaction_db(transaction_db)
+    if future_schema:
+        _set_future_transaction_schema(transaction_db)
         before = Path(transaction_db).read_bytes()
-        # Empty pending list delegates to the real schema assurance; the
-        # future-schema rejection happens in _prepare's compatibility read.
-        tracked = _patch_startup_prepare(monkeypatch, [])
-    logger = logging.getLogger("test.startup.transaction_prepare")
+    trace = _StartupPrepareTrace(monkeypatch, errors)
     summaries = []
-    with caplog.at_level(logging.INFO, logger=logger.name):
-        if mode == "disk-io":
-            with pytest.raises(sqlite3.OperationalError) as raised:
-                run_queue_loop(
-                    queue, Engine(),
-                    lambda item: Transaction(
-                        reference=item.reference, steps=[_SuccessStep("step", 1)]
-                    ),
-                    {}, _CREDS, worker_id="test-worker", logger=logger,
-                    transaction_db_path=transaction_db, on_finish=summaries.append,
-                )
-            assert raised.value is disk_error
-        else:
-            with pytest.raises(RuntimeError, match="version 11"):
-                run_queue_loop(
-                    queue, Engine(),
-                    lambda item: Transaction(
-                        reference=item.reference, steps=[_SuccessStep("step", 1)]
-                    ),
-                    {}, _CREDS, worker_id="test-worker", logger=logger,
-                    transaction_db_path=transaction_db, on_finish=summaries.append,
-                )
+    with pytest.raises(expected) as raised:
+        _run_startup(queue, transaction_db, caplog, summaries)
 
-    assert tracked["calls"]() == 1
-    assert _startup_tx_warnings(caplog) == []
-    terminal = _startup_tx_terminal(caplog)
-    assert len(terminal) == 1
-    assert terminal[0].event == "queue_run_aborted"
-    assert terminal[0].levelno == logging.ERROR
-    assert summaries == [QueueRunSummary()]
-    stored = queue.get_item(f"startup-tx-{mode}")
-    assert stored.status is QueueStatus.PENDING
-    assert stored.retry_count == 0
-    assert stored.transaction_id == ""
-    assert queue.list_attempts(f"startup-tx-{mode}") == []
-    if before is not None:
+    if future_schema:
+        assert "version 11" in str(raised.value)
         assert Path(transaction_db).read_bytes() == before
+    else:
+        assert raised.value is _DISK_IO_ERROR
+    assert trace.attempts == 1
+    assert _records(caplog, "transaction_prepare_retry") == []
+    assert _run_outcomes(caplog) == [("queue_run_aborted", logging.ERROR)]
+    assert summaries == [QueueRunSummary()]
+    _assert_never_claimed(queue, reference)
 
 
 def test_startup_transaction_prepare_first_attempt_runs_when_already_stopped(
     tmp_path, monkeypatch, caplog
 ):
     queue, transaction_db = _startup_tx_queue(tmp_path, "startup-tx-prestopped")
-    _prepare_future_schema_transaction_db(transaction_db)
-    tracked = _patch_startup_prepare(monkeypatch, [])
+    _set_future_transaction_schema(transaction_db)
+    trace = _StartupPrepareTrace(monkeypatch, [])
     stop = threading.Event()
     stop.set()
-    logger = logging.getLogger("test.startup.transaction_prepare")
     summaries = []
-    with caplog.at_level(logging.INFO, logger=logger.name), pytest.raises(
-        RuntimeError, match="version 11"
-    ):
-        run_queue_loop(
-            queue, Engine(),
-            lambda item: Transaction(
-                reference=item.reference, steps=[_SuccessStep("step", 1)]
-            ),
-            {}, _CREDS, worker_id="test-worker", logger=logger,
-            transaction_db_path=transaction_db, stop_event=stop,
-            on_finish=summaries.append,
-        )
+    with pytest.raises(RuntimeError, match="version 11"):
+        _run_startup(queue, transaction_db, caplog, summaries, stop_event=stop)
 
-    assert tracked["calls"]() == 1
-    assert _startup_tx_warnings(caplog) == []
+    assert trace.attempts == 1
+    assert _records(caplog, "transaction_prepare_retry") == []
     assert summaries == [QueueRunSummary()]
-    stored = queue.get_item("startup-tx-prestopped")
-    assert stored.status is QueueStatus.PENDING
-    assert queue.list_attempts("startup-tx-prestopped") == []
+    _assert_never_claimed(queue, "startup-tx-prestopped")

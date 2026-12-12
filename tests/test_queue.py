@@ -5,9 +5,9 @@ from __future__ import annotations
 import logging
 import multiprocessing
 import threading
-from contextlib import contextmanager
 import time
 import sqlite3
+from contextlib import contextmanager
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from unittest.mock import MagicMock, patch

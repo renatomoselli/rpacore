@@ -230,7 +230,7 @@ def run_queue_loop(
                     operation="prepare_transaction_database",
                     worker_id=worker_id,
                     queue_item_id="",
-                    should_stop=lambda: stop_event is not None and stop_event.is_set(),
+                    should_stop=stop_event.is_set if stop_event is not None else None,
                 )
             except _PreparationStopped:
                 return summary
