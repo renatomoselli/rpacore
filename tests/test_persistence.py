@@ -3579,6 +3579,8 @@ class TestInspectionDefaultDeprecation:
         "Pass readonly=True to read without writing, or readonly=False to "
         "keep this behavior."
     )
+    _LIST_WARNING = _LOAD_WARNING.replace("load_transaction created", "list_transactions created")
+    _ITER_WARNING = _LOAD_WARNING.replace("load_transaction created", "iter_transactions created")
 
     @staticmethod
     def _readonly_warnings(caught):
@@ -3593,13 +3595,17 @@ class TestInspectionDefaultDeprecation:
         assert cls._readonly_warnings(caught) == []
 
     @classmethod
-    def _assert_one_load_warning(cls, caught) -> None:
+    def _assert_one_warning(cls, caught, expected: str) -> None:
         readonly_warnings = cls._readonly_warnings(caught)
         assert len(readonly_warnings) == 1
         warning = readonly_warnings[0]
         assert warning.category is FutureWarning
-        assert str(warning.message) == cls._LOAD_WARNING
+        assert str(warning.message) == expected
         assert warning.filename == __file__
+
+    @classmethod
+    def _assert_one_load_warning(cls, caught) -> None:
+        cls._assert_one_warning(caught, cls._LOAD_WARNING)
 
     @staticmethod
     def _schema_version(db_path: str) -> int:
@@ -3619,6 +3625,38 @@ class TestInspectionDefaultDeprecation:
             save_transaction(transaction, db_path)
         downgrade_current_db_to_v9(db_path)
         return db_path
+
+    @staticmethod
+    def _install_peer_migration(monkeypatch, db_path: str) -> list[int]:
+        """Wrap the schema read once so a peer migrates before the caller's lock."""
+        real_ensure_supported_schema = persistence_module.ensure_supported_schema
+        state = {"in_peer": False, "done": False}
+        first_reads: list[int] = []
+
+        def wrapper(conn, *, component, supported_version, label=None):
+            version = real_ensure_supported_schema(
+                conn,
+                component=component,
+                supported_version=supported_version,
+                label=label,
+            )
+            if state["in_peer"] or state["done"] or component != "transactions":
+                return version
+            first_reads.append(version)
+            state["in_peer"] = True
+            try:
+                peer = persistence_module._connect(db_path)
+                try:
+                    persistence_module._ensure_schema(peer)
+                finally:
+                    peer.close()
+            finally:
+                state["in_peer"] = False
+                state["done"] = True
+            return version
+
+        monkeypatch.setattr(persistence_module, "ensure_supported_schema", wrapper)
+        return first_reads
 
     @staticmethod
     def _schema_rows(db_path: str):
@@ -3769,33 +3807,7 @@ class TestInspectionDefaultDeprecation:
     ) -> None:
         transaction = make_transaction()
         db_path = self._make_v9_db(tmp_path, "tx.db", [transaction])
-        real_ensure_supported_schema = persistence_module.ensure_supported_schema
-        state = {"in_peer": False, "done": False}
-        first_reads: list[int] = []
-
-        def wrapper(conn, *, component, supported_version, label=None):
-            version = real_ensure_supported_schema(
-                conn,
-                component=component,
-                supported_version=supported_version,
-                label=label,
-            )
-            if state["in_peer"] or state["done"] or component != "transactions":
-                return version
-            first_reads.append(version)
-            state["in_peer"] = True
-            try:
-                peer = persistence_module._connect(db_path)
-                try:
-                    persistence_module._ensure_schema(peer)
-                finally:
-                    peer.close()
-            finally:
-                state["in_peer"] = False
-                state["done"] = True
-            return version
-
-        monkeypatch.setattr(persistence_module, "ensure_supported_schema", wrapper)
+        first_reads = self._install_peer_migration(monkeypatch, db_path)
 
         with warnings.catch_warnings(record=True) as caught:
             warnings.simplefilter("always")
@@ -3810,11 +3822,15 @@ class TestInspectionDefaultDeprecation:
         "scenario",
         [
             pytest.param("future-load", id="INSP-14-future-load"),
+            pytest.param("future-list", id="INSP-14-future-list"),
+            pytest.param("future-iter", id="INSP-14-future-iter"),
             pytest.param("not-sqlite", id="INSP-14-not-sqlite"),
+            pytest.param("not-sqlite-list", id="INSP-14-not-sqlite-list"),
+            pytest.param("not-sqlite-iter", id="INSP-14-not-sqlite-iter"),
         ],
     )
     def test_failed_schema_phase_does_not_warn(self, scenario, tmp_path) -> None:
-        if scenario == "future-load":
+        if scenario.startswith("future-"):
             db_path = str(tmp_path / "tx.db")
             conn = sqlite3.connect(db_path)
             try:
@@ -3835,7 +3851,12 @@ class TestInspectionDefaultDeprecation:
                 with pytest.raises(
                     RuntimeError, match="Unsupported transaction schema version 99"
                 ):
-                    load_transaction("any", db_path)
+                    if scenario == "future-load":
+                        load_transaction("any", db_path)
+                    elif scenario == "future-list":
+                        list_transactions(db_path)
+                    else:
+                        list(iter_transactions(db_path))
 
             self._assert_no_readonly_warning(caught)
             assert Path(db_path).read_bytes() == before
@@ -3849,26 +3870,50 @@ class TestInspectionDefaultDeprecation:
             with warnings.catch_warnings(record=True) as caught:
                 warnings.simplefilter("always")
                 with pytest.raises(Exception) as default_info:
-                    load_transaction("nope", str(default_path))
+                    if scenario == "not-sqlite":
+                        load_transaction("nope", str(default_path))
+                    elif scenario == "not-sqlite-list":
+                        list_transactions(str(default_path))
+                    else:
+                        list(iter_transactions(str(default_path)))
             with pytest.raises(Exception) as explicit_info:
-                load_transaction("nope", str(explicit_path), readonly=False)
+                if scenario == "not-sqlite":
+                    load_transaction("nope", str(explicit_path), readonly=False)
+                elif scenario == "not-sqlite-list":
+                    list_transactions(str(explicit_path), readonly=False)
+                else:
+                    list(iter_transactions(str(explicit_path), readonly=False))
 
             self._assert_no_readonly_warning(caught)
             assert type(default_info.value) is type(explicit_info.value)
             assert str(default_info.value) == str(explicit_info.value)
 
-    @pytest.mark.parametrize("count", [pytest.param(2, id="INSP-05-load")])
-    def test_default_read_of_current_database_does_not_warn(self, count, tmp_path) -> None:
-        transactions = [make_transaction() for _ in range(count)]
+    @pytest.mark.parametrize(
+        "reader",
+        [
+            pytest.param("load", id="INSP-05-load"),
+            pytest.param("list", id="INSP-05-list"),
+            pytest.param("iter", id="INSP-05-iter"),
+        ],
+    )
+    def test_default_read_of_current_database_does_not_warn(self, reader, tmp_path) -> None:
+        transactions = [make_transaction() for _ in range(2)]
         db_path = str(tmp_path / "tx.db")
         for transaction in transactions:
             save_transaction(transaction, db_path)
 
         with warnings.catch_warnings(record=True) as caught:
             warnings.simplefilter("always")
-            loaded = load_transaction(transactions[0].id, db_path)
+            if reader == "load":
+                loaded = load_transaction(transactions[0].id, db_path)
+                assert loaded.id == transactions[0].id
+            elif reader == "list":
+                result = list_transactions(db_path)
+                assert {t.id for t in result} == {t.id for t in transactions}
+            else:
+                result = list(iter_transactions(db_path))
+                assert {t.id for t in result} == {t.id for t in transactions}
 
-        assert loaded.id == transactions[0].id
         self._assert_no_readonly_warning(caught)
 
     @pytest.mark.parametrize(
@@ -3876,36 +3921,84 @@ class TestInspectionDefaultDeprecation:
         [
             pytest.param("missing", id="INSP-06-load-missing"),
             pytest.param("v9", id="INSP-06-load-v9"),
+            pytest.param("list-missing", id="INSP-06-list-missing"),
+            pytest.param("list-v9", id="INSP-06-list-v9"),
+            pytest.param("iter-missing", id="INSP-06-iter-missing"),
+            pytest.param("iter-v9", id="INSP-06-iter-v9"),
         ],
     )
     def test_explicit_readonly_false_writes_without_warning(self, scenario, tmp_path) -> None:
+        reader = scenario.split("-")[0] if "-" in scenario else "load"
+        missing = scenario.endswith("missing")
         db_path = str(tmp_path / "tx.db")
-        if scenario == "missing":
-            with warnings.catch_warnings(record=True) as caught:
-                warnings.simplefilter("always")
-                with pytest.raises(KeyError):
-                    load_transaction("nope", db_path, readonly=False)
-            self._assert_no_readonly_warning(caught)
-            assert self._schema_version(db_path) == 10
-        else:
+        transaction = None
+        if not missing:
             transaction = make_transaction()
             db_path = self._make_v9_db(tmp_path, "tx.db", [transaction])
-            with warnings.catch_warnings(record=True) as caught:
-                warnings.simplefilter("always")
-                loaded = load_transaction(transaction.id, db_path, readonly=False)
-            assert loaded.id == transaction.id
-            self._assert_no_readonly_warning(caught)
-            assert self._schema_version(db_path) == 10
 
-    @pytest.mark.parametrize("case", [pytest.param("load-none", id="INSP-06-load-none")])
+        def call():
+            if reader == "load":
+                return load_transaction(
+                    "nope" if missing else transaction.id, db_path, readonly=False
+                )
+            if reader == "list":
+                return list_transactions(db_path, readonly=False)
+            return list(iter_transactions(db_path, readonly=False))
+
+        with warnings.catch_warnings(record=True) as caught:
+            warnings.simplefilter("always")
+            result = None
+            error = None
+            try:
+                result = call()
+            except KeyError as exc:
+                error = exc
+        self._assert_no_readonly_warning(caught)
+        assert self._schema_version(db_path) == 10
+        if missing:
+            if reader == "load":
+                assert isinstance(error, KeyError)
+            else:
+                assert error is None and result == []
+        else:
+            assert error is None
+            if reader == "load":
+                assert result.id == transaction.id
+            else:
+                assert [t.id for t in result] == [transaction.id]
+
+    @pytest.mark.parametrize(
+        "case",
+        [
+            pytest.param("load-none", id="INSP-06-load-none"),
+            pytest.param("list-none", id="INSP-06-list-none"),
+            pytest.param("iter-none", id="INSP-06-iter-none"),
+        ],
+    )
     def test_explicit_readonly_none_matches_default_mode(self, case, tmp_path) -> None:
-        assert case == "load-none"
+        reader = case.split("-")[0]
+        expected = {
+            "load": self._LOAD_WARNING,
+            "list": self._LIST_WARNING,
+            "iter": self._ITER_WARNING,
+        }[reader]
+
+        def call(db_path: str, transaction_id: str | None = None):
+            if reader == "load":
+                return load_transaction(transaction_id, db_path, readonly=None)
+            if reader == "list":
+                return list_transactions(db_path, readonly=None)
+            return list(iter_transactions(db_path, readonly=None))
+
         missing_path = tmp_path / "missing.db"
         with warnings.catch_warnings(record=True) as caught:
             warnings.simplefilter("always")
-            with pytest.raises(KeyError):
-                load_transaction("nope", str(missing_path), readonly=None)
-        self._assert_one_load_warning(caught)
+            if reader == "load":
+                with pytest.raises(KeyError):
+                    call(str(missing_path), "nope")
+            else:
+                assert call(str(missing_path)) == []
+        self._assert_one_warning(caught, expected)
         assert missing_path.exists()
         assert self._schema_version(str(missing_path)) == 10
 
@@ -3913,19 +4006,33 @@ class TestInspectionDefaultDeprecation:
         db_path = self._make_v9_db(tmp_path, "tx.db", [transaction])
         with warnings.catch_warnings(record=True) as caught:
             warnings.simplefilter("always")
-            loaded = load_transaction(transaction.id, db_path, readonly=None)
-        assert loaded.id == transaction.id
-        self._assert_one_load_warning(caught)
+            result = call(db_path, transaction.id)
+        if reader == "load":
+            assert result.id == transaction.id
+        else:
+            assert [t.id for t in result] == [transaction.id]
+        self._assert_one_warning(caught, expected)
         assert self._schema_version(db_path) == 10
 
-    @pytest.mark.parametrize("case", [pytest.param("load", id="INSP-07-load")])
+    @pytest.mark.parametrize(
+        "case",
+        [
+            pytest.param("load", id="INSP-07-load"),
+            pytest.param("list", id="INSP-07-list"),
+            pytest.param("iter", id="INSP-07-iter"),
+        ],
+    )
     def test_readonly_true_never_writes_or_warns(self, case, tmp_path) -> None:
-        assert case == "load"
         missing_path = tmp_path / "missing.db"
         with warnings.catch_warnings(record=True) as caught:
             warnings.simplefilter("always")
             with pytest.raises(FileNotFoundError):
-                load_transaction("nope", str(missing_path), readonly=True)
+                if case == "load":
+                    load_transaction("nope", str(missing_path), readonly=True)
+                elif case == "list":
+                    list_transactions(str(missing_path), readonly=True)
+                else:
+                    list(iter_transactions(str(missing_path), readonly=True))
         self._assert_no_readonly_warning(caught)
         assert not missing_path.exists()
 
@@ -3935,7 +4042,12 @@ class TestInspectionDefaultDeprecation:
         with warnings.catch_warnings(record=True) as caught:
             warnings.simplefilter("always")
             with pytest.raises(RuntimeError):
-                load_transaction(transaction.id, db_path, readonly=True)
+                if case == "load":
+                    load_transaction(transaction.id, db_path, readonly=True)
+                elif case == "list":
+                    list_transactions(db_path, readonly=True)
+                else:
+                    list(iter_transactions(db_path, readonly=True))
         self._assert_no_readonly_warning(caught)
         assert Path(db_path).read_bytes() == before
 
@@ -3943,6 +4055,8 @@ class TestInspectionDefaultDeprecation:
         "scenario",
         [
             pytest.param("load", id="INSP-08-load"),
+            pytest.param("list", id="INSP-08-list"),
+            pytest.param("iter", id="INSP-08-iter"),
             pytest.param("probe-p3", id="INSP-08-probe-p3"),
         ],
     )
@@ -3972,12 +4086,262 @@ class TestInspectionDefaultDeprecation:
 
             with warnings.catch_warnings(record=True):
                 warnings.simplefilter("always")
-                default_loaded = load_transaction(transactions[0].id, str(default_path))
-            explicit_loaded = load_transaction(
-                transactions[0].id, str(explicit_path), readonly=False
-            )
+                if scenario == "load":
+                    default_result = load_transaction(transactions[0].id, str(default_path))
+                elif scenario == "list":
+                    default_result = list_transactions(str(default_path))
+                else:
+                    default_result = list(iter_transactions(str(default_path)))
+            if scenario == "load":
+                explicit_result = load_transaction(
+                    transactions[0].id, str(explicit_path), readonly=False
+                )
+            elif scenario == "list":
+                explicit_result = list_transactions(str(explicit_path), readonly=False)
+            else:
+                explicit_result = list(iter_transactions(str(explicit_path), readonly=False))
 
-            assert default_loaded == explicit_loaded
+            assert default_result == explicit_result
             assert self._schema_rows(str(default_path)) == self._schema_rows(
                 str(explicit_path)
             )
+
+    @pytest.mark.parametrize(
+        "scenario",
+        [
+            pytest.param("missing", id="INSP-03-missing"),
+            pytest.param("v9", id="INSP-03-v9"),
+            pytest.param("empty", id="INSP-03-empty-list"),
+        ],
+    )
+    def test_default_list_warns_once_per_call(self, scenario, tmp_path) -> None:
+        transactions = [make_transaction() for _ in range(3)] if scenario == "v9" else []
+        if scenario == "v9":
+            db_path = self._make_v9_db(tmp_path, "tx.db", transactions)
+        else:
+            db_path = str(tmp_path / "tx.db")
+            if scenario == "empty":
+                Path(db_path).write_bytes(b"")
+
+        with warnings.catch_warnings(record=True) as caught:
+            warnings.simplefilter("always")
+            result = list_transactions(db_path)
+
+        self._assert_one_warning(caught, self._LIST_WARNING)
+        assert "load_transaction" not in str(self._readonly_warnings(caught)[0].message)
+        if scenario == "missing":
+            assert result == []
+        else:
+            assert {t.id for t in result} == {t.id for t in transactions}
+        assert self._schema_version(db_path) == 10
+
+    @pytest.mark.parametrize(
+        "scenario",
+        [
+            pytest.param("missing", id="INSP-04-missing"),
+            pytest.param("v9", id="INSP-04-v9"),
+            pytest.param("empty", id="INSP-04-empty"),
+        ],
+    )
+    def test_default_iter_warns_once_on_first_iteration(self, scenario, tmp_path) -> None:
+        transactions = [make_transaction() for _ in range(3)] if scenario == "v9" else []
+        db_path = (
+            self._make_v9_db(tmp_path, "tx.db", transactions)
+            if scenario == "v9"
+            else str(tmp_path / "tx.db")
+        )
+        if scenario == "empty":
+            Path(db_path).write_bytes(b"")
+
+        with warnings.catch_warnings(record=True) as caught:
+            warnings.simplefilter("always")
+            iterator = iter_transactions(db_path)
+            self._assert_no_readonly_warning(caught)
+            if scenario in ("missing", "empty"):
+                if scenario == "missing":
+                    assert not Path(db_path).exists()
+                with pytest.raises(StopIteration):
+                    next(iterator)
+                self._assert_one_warning(caught, self._ITER_WARNING)
+                assert list(iterator) == []
+            else:
+                first = next(iterator)
+                self._assert_one_warning(caught, self._ITER_WARNING)
+                rest = list(iterator)
+                assert {t.id for t in [first, *rest]} == {t.id for t in transactions}
+            self._assert_one_warning(caught, self._ITER_WARNING)
+
+        assert self._schema_version(db_path) == 10
+
+    @pytest.mark.parametrize(
+        "reader",
+        [
+            pytest.param("load", id="INSP-10-load"),
+            pytest.param("list", id="INSP-10-list"),
+            pytest.param("iter", id="INSP-10-iter"),
+        ],
+    )
+    def test_default_filters_show_warning_at_caller(self, reader, tmp_path) -> None:
+        if reader == "load":
+            call = (
+                "try:\n"
+                "    load_transaction('nope', db_path)\n"
+                "except KeyError:\n"
+                "    pass\n"
+            )
+        elif reader == "list":
+            call = "list_transactions(db_path)\n"
+        else:
+            call = "list(iter_transactions(db_path))\n"
+        source = (
+            "from pathlib import Path\n"
+            "from rpacore.persistence import iter_transactions, list_transactions, load_transaction\n"
+            "\n"
+            'db_path = str(Path(__file__).resolve().with_name("caller.db"))\n'
+            + call
+        )
+        (tmp_path / "inspect_caller.py").write_text(source, encoding="utf-8")
+
+        env = {
+            key: value
+            for key, value in os.environ.items()
+            if key not in {"PYTHONWARNINGS", "PYTHONDEVMODE"}
+        }
+        repo_root = str(Path(__file__).resolve().parents[1])
+        existing = env.get("PYTHONPATH")
+        env["PYTHONPATH"] = repo_root if not existing else repo_root + os.pathsep + existing
+
+        result = subprocess.run(
+            [sys.executable, "-c", "import inspect_caller"],
+            cwd=tmp_path,
+            env=env,
+            capture_output=True,
+            text=True,
+            timeout=60,
+        )
+
+        assert result.returncode == 0, result.stderr
+        assert "FutureWarning" in result.stderr
+        assert "inspect_caller.py" in result.stderr
+        assert "readonly=True" in result.stderr
+
+    @pytest.mark.parametrize(
+        "reader",
+        [
+            pytest.param("list", id="INSP-03-per-row-failure-list"),
+            pytest.param("iter", id="INSP-04-per-row-failure-iter"),
+        ],
+    )
+    def test_default_warning_precedes_per_row_failure(
+        self, reader, tmp_path, monkeypatch
+    ) -> None:
+        transactions = [make_transaction() for _ in range(3)]
+        db_path = self._make_v9_db(tmp_path, "tx.db", transactions)
+        expected = self._LIST_WARNING if reader == "list" else self._ITER_WARNING
+        warned_before_failure: list[bool] = []
+
+        with warnings.catch_warnings(record=True) as caught:
+            warnings.simplefilter("always")
+
+            def boom(*args, **kwargs):
+                warned_before_failure.append(len(self._readonly_warnings(caught)) == 1)
+                raise RuntimeError("per-row failure")
+
+            monkeypatch.setattr(persistence_module, "load_transaction", boom)
+            with pytest.raises(RuntimeError, match="per-row failure"):
+                if reader == "list":
+                    list_transactions(db_path)
+                else:
+                    list(iter_transactions(db_path))
+
+        assert warned_before_failure == [True]
+        self._assert_one_warning(caught, expected)
+        assert self._schema_version(db_path) == 10
+
+    @pytest.mark.parametrize(
+        "reader",
+        [
+            pytest.param("list", id="INSP-13-list"),
+            pytest.param("iter", id="INSP-13-iter"),
+        ],
+    )
+    def test_peer_migration_before_lock_does_not_warn_for_list_iter(
+        self, reader, tmp_path, monkeypatch
+    ) -> None:
+        transactions = [make_transaction() for _ in range(2)]
+        db_path = self._make_v9_db(tmp_path, "tx.db", transactions)
+        first_reads = self._install_peer_migration(monkeypatch, db_path)
+
+        with warnings.catch_warnings(record=True) as caught:
+            warnings.simplefilter("always")
+            if reader == "list":
+                result = list_transactions(db_path)
+            else:
+                result = list(iter_transactions(db_path))
+
+        assert first_reads == [9]
+        assert {t.id for t in result} == {t.id for t in transactions}
+        self._assert_no_readonly_warning(caught)
+        assert self._schema_version(db_path) == 10
+
+    @pytest.mark.parametrize(
+        "reader",
+        [
+            pytest.param("list", id="INSP-14-rollback-list"),
+            pytest.param("iter", id="INSP-14-rollback-iter"),
+        ],
+    )
+    def test_failed_migration_rolls_back_without_warning(
+        self, reader, tmp_path, monkeypatch
+    ) -> None:
+        transaction = make_transaction(steps=[Step("validate", 1)])
+        db_path = self._make_v9_db(tmp_path, "tx.db", [transaction])
+        record_version = persistence_module._record_component_schema_version
+
+        def fail_before_v10_marker(conn, component, version):
+            if component == "transactions" and version == 10:
+                raise RuntimeError("forced v10 migration failure")
+            record_version(conn, component, version)
+
+        monkeypatch.setattr(
+            persistence_module, "_record_component_schema_version", fail_before_v10_marker
+        )
+
+        with warnings.catch_warnings(record=True) as caught:
+            warnings.simplefilter("always")
+            with pytest.raises(RuntimeError, match="forced v10 migration failure"):
+                if reader == "list":
+                    list_transactions(db_path)
+                else:
+                    list(iter_transactions(db_path))
+
+        self._assert_no_readonly_warning(caught)
+        assert self._schema_version(db_path) == 9
+
+    @pytest.mark.parametrize(
+        "reader",
+        [
+            pytest.param("list", id="INSP-03-since-list"),
+            pytest.param("iter", id="INSP-04-since-iter"),
+        ],
+    )
+    def test_default_since_warning_precedes_readonly_warning(
+        self, reader, tmp_path
+    ) -> None:
+        db_path = str(tmp_path / "tx.db")
+        expected = self._LIST_WARNING if reader == "list" else self._ITER_WARNING
+
+        with warnings.catch_warnings(record=True) as caught:
+            warnings.simplefilter("always")
+            if reader == "list":
+                result = list_transactions(db_path, since=datetime(2026, 1, 1, 12, 0))
+            else:
+                result = list(
+                    iter_transactions(db_path, since=datetime(2026, 1, 1, 12, 0))
+                )
+
+        future_warnings = [w for w in caught if w.category is FutureWarning]
+        assert len(future_warnings) == 2
+        assert "since" in str(future_warnings[0].message)
+        assert str(future_warnings[1].message) == expected
+        assert result == []

@@ -1201,7 +1201,7 @@ def list_transactions(
     since: datetime | None = None,
     metadata_filter: dict[str, object] | None = None,
     limit: int = 100,
-    readonly: bool = False,
+    readonly: bool | None = None,
 ) -> list[Transaction]:
     """Return transactions matching optional filters, newest first by UTC instant.
 
@@ -1219,15 +1219,17 @@ def list_transactions(
     A selected transaction removed by concurrent cleanup before its deferred
     load is omitted. Every other load failure propagates.
     """
+    # None means default mode.
+    resolved = False if readonly is None else bool(readonly)
     normalized_since = _since_timestamp(since)
     metadata_json = (
         _metadata_to_storage(metadata_filter, path="metadata_filter")
         if metadata_filter is not None
         else {}
     )
-    conn = _connect(db_path, readonly=readonly)
+    conn = _connect(db_path, readonly=resolved)
     try:
-        if readonly:
+        if resolved:
             ensure_database_compatibility(conn)
             require_current_schema(
                 conn,
@@ -1236,7 +1238,17 @@ def list_transactions(
                 label="transaction",
             )
         else:
-            _ensure_schema(conn)
+            migrated = _ensure_schema(conn)
+            if readonly is None and migrated:
+                warnings.warn(
+                    "list_transactions created or migrated the transaction database because "
+                    "readonly defaults to False. In rpacore 0.5 the default becomes "
+                    "readonly=True, which never creates or migrates a database. "
+                    "Pass readonly=True to read without writing, or readonly=False to "
+                    "keep this behavior.",
+                    FutureWarning,
+                    stacklevel=2,
+                )
         query, params = _transaction_id_query(
             status=status,
             normalized_since=normalized_since,
@@ -1254,7 +1266,7 @@ def list_transactions(
             transaction = load_transaction(
                 transaction_id,
                 db_path,
-                readonly=readonly,
+                readonly=resolved,
             )
         except KeyError:
             continue
@@ -1268,7 +1280,7 @@ def iter_transactions(
     status: Status | None = None,
     since: datetime | None = None,
     metadata_filter: dict[str, object] | None = None,
-    readonly: bool = False,
+    readonly: bool | None = None,
 ) -> Iterator[Transaction]:
     """Yield a fixed matching transaction set, newest first by UTC instant.
 
@@ -1281,15 +1293,17 @@ def iter_transactions(
     when that transaction is loaded. A transaction deleted before its deferred
     load is omitted. Every other load failure propagates.
     """
+    # None means default mode.
+    resolved = False if readonly is None else bool(readonly)
     normalized_since = _since_timestamp(since)
     metadata_json = (
         _metadata_to_storage(metadata_filter, path="metadata_filter")
         if metadata_filter is not None
         else {}
     )
-    conn = _connect(db_path, readonly=readonly)
+    conn = _connect(db_path, readonly=resolved)
     try:
-        if readonly:
+        if resolved:
             ensure_database_compatibility(conn)
             require_current_schema(
                 conn,
@@ -1298,7 +1312,17 @@ def iter_transactions(
                 label="transaction",
             )
         else:
-            _ensure_schema(conn)
+            migrated = _ensure_schema(conn)
+            if readonly is None and migrated:
+                warnings.warn(
+                    "iter_transactions created or migrated the transaction database because "
+                    "readonly defaults to False. In rpacore 0.5 the default becomes "
+                    "readonly=True, which never creates or migrates a database. "
+                    "Pass readonly=True to read without writing, or readonly=False to "
+                    "keep this behavior.",
+                    FutureWarning,
+                    stacklevel=2,
+                )
         query, params = _transaction_id_query(
             status=status,
             normalized_since=normalized_since,
@@ -1314,7 +1338,7 @@ def iter_transactions(
             transaction = load_transaction(
                 transaction_id,
                 db_path,
-                readonly=readonly,
+                readonly=resolved,
             )
         except KeyError:
             continue
