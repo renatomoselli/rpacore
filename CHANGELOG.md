@@ -41,6 +41,17 @@ All notable user-facing changes are recorded here.
   raised unchanged. A lock held past that bounded budget can still stop
   startup. No schema change and no examples-repository update is needed.
 
+### Deprecated
+
+- The defaults of `load_transaction`, `list_transactions` and
+  `iter_transactions` are deprecated as writing inspection modes: a default
+  call (`readonly=None`) which creates or migrates the transaction database
+  warns with `FutureWarning` in 0.4.x. In 0.5 the default becomes
+  `readonly=True`, which requires an existing current-schema database and
+  never creates or migrates one. Until then, pass `readonly=True` to read
+  without writing or `readonly=False` to keep the writing behavior without
+  the warning. No schema change and no examples-repository update are needed.
+
 ## v0.4.0 - 2026-12-07
 
 ### Added
