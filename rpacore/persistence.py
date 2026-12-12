@@ -471,6 +471,16 @@ def _migrate_transactions_to_v10(conn: sqlite3.Connection) -> None:
     _record_component_schema_version(conn, _TRANSACTION_SCHEMA_COMPONENT, 10)
 
 
+def _readonly_default_message(function: str) -> str:
+    return (
+        f"{function} created or migrated the transaction database because "
+        "readonly defaults to False. In rpacore 0.5 the default becomes "
+        "readonly=True, which never creates or migrates a database. "
+        "Pass readonly=True to read without writing, or readonly=False to "
+        "keep this behavior."
+    )
+
+
 def _ensure_schema(conn: sqlite3.Connection) -> bool:
     """Confirm a current transaction schema, or migrate it in one write transaction.
 
@@ -978,11 +988,7 @@ def _load_transaction_with_revision(
             migrated = _ensure_schema(conn)
             if readonly is None and migrated:
                 warnings.warn(
-                    "load_transaction created or migrated the transaction database because "
-                    "readonly defaults to False. In rpacore 0.5 the default becomes "
-                    "readonly=True, which never creates or migrates a database. "
-                    "Pass readonly=True to read without writing, or readonly=False to "
-                    "keep this behavior.",
+                    _readonly_default_message("load_transaction"),
                     FutureWarning,
                     stacklevel=3,
                 )
@@ -1241,11 +1247,7 @@ def list_transactions(
             migrated = _ensure_schema(conn)
             if readonly is None and migrated:
                 warnings.warn(
-                    "list_transactions created or migrated the transaction database because "
-                    "readonly defaults to False. In rpacore 0.5 the default becomes "
-                    "readonly=True, which never creates or migrates a database. "
-                    "Pass readonly=True to read without writing, or readonly=False to "
-                    "keep this behavior.",
+                    _readonly_default_message("list_transactions"),
                     FutureWarning,
                     stacklevel=2,
                 )
@@ -1315,11 +1317,7 @@ def iter_transactions(
             migrated = _ensure_schema(conn)
             if readonly is None and migrated:
                 warnings.warn(
-                    "iter_transactions created or migrated the transaction database because "
-                    "readonly defaults to False. In rpacore 0.5 the default becomes "
-                    "readonly=True, which never creates or migrates a database. "
-                    "Pass readonly=True to read without writing, or readonly=False to "
-                    "keep this behavior.",
+                    _readonly_default_message("iter_transactions"),
                     FutureWarning,
                     stacklevel=2,
                 )
