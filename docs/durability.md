@@ -12,6 +12,53 @@ persistence adapters for databases such as PostgreSQL or MySQL.
 The storage contract is still kept explicit and portable so a future backend can
 preserve the same transaction semantics without changing how steps are written.
 
+## Storage Location
+
+The queue database and the transaction database live on a
+fixed local disk of the one machine that runs every process
+opening them, not on a network share or in a cloud-synced folder.
+SMB/CIFS shares, NFS mounts, UNC paths such as `\\server\share`, and
+a mapped network drive are unsupported locations for either database.
+Several worker processes on the same machine may share both local
+database files.
+
+A database on a network share can appear to work for a long time,
+but that does not make it supported:
+
+- SQLite is not tested or supported over network filesystems.
+  Lock or sync failures there can be silent and can corrupt
+  databases. See SQLite's guidance on [using SQLite over a network
+  filesystem](https://www.sqlite.org/useovernet.html) for details.
+- Lease expiry compares the reclaiming machine's clock with the
+  claim or renewal time another machine wrote. If clocks differ by
+  more than `lease_timeout` minus the renewal interval (about 20
+  seconds with the default 30-second lease), a live item can be
+  reclaimed and run twice.
+- The bounded lock retries are sized for a local disk, so network
+  latency turns into more lock errors, queue retries, and failed runs.
+
+Cloud-synced folders, such as OneDrive or Dropbox, are also
+unsupported because a sync client can copy the database apart from
+its journal mid-transaction.
+
+Where work spans several machines, use one of two shapes:
+
+1. Each machine runs its own local queue and transaction database;
+   the project decides which machine receives which work. This has
+   no shared pool or central view.
+2. For one shared pool, provide a shared queue through a custom
+   `QueueProvider` whose store decides lease expiry by one clock.
+   That queue is never a shared SQLite file across machines.
+
+Today, `run_queue_loop()` with `transaction_db_path` requires `SqliteQueue`,
+so a custom provider runs without durable queue-run checkpoints.
+
+If a database already sits on a share, stop every process that
+opens it, then move the database together with any `-journal` file
+to a local-disk path (or copy it with `VACUUM INTO` or the SQLite
+backup API), and restart against that path. Never copy a live
+database.
+
 ## Durable State and Resources
 
 `Transaction.state` is the durable, transaction-owned state mapping. Steps
