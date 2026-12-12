@@ -471,16 +471,6 @@ def _migrate_transactions_to_v10(conn: sqlite3.Connection) -> None:
     _record_component_schema_version(conn, _TRANSACTION_SCHEMA_COMPONENT, 10)
 
 
-def _readonly_default_message(function: str) -> str:
-    return (
-        f"{function} created or migrated the transaction database because "
-        "readonly defaults to False. In rpacore 0.5 the default becomes "
-        "readonly=True, which never creates or migrates a database. "
-        "Pass readonly=True to read without writing, or readonly=False to "
-        "keep this behavior."
-    )
-
-
 def _ensure_schema(conn: sqlite3.Connection) -> bool:
     """Confirm a current transaction schema, or migrate it in one write transaction.
 
@@ -564,6 +554,42 @@ def _ensure_schema(conn: sqlite3.Connection) -> bool:
     else:
         conn.commit()
     return migrated
+
+
+def _prepare_inspection_schema(
+    conn: sqlite3.Connection,
+    *,
+    readonly: bool | None,
+    function: str,
+    stacklevel: int,
+) -> None:
+    """Check or prepare the transaction schema before an inspection read.
+
+    A truthy ``readonly`` requires an existing current schema and never writes.
+    Any other value creates or migrates the schema as needed. ``None`` is the
+    default mode: it also warns when this call committed a migration, because
+    the default becomes ``readonly=True`` in rpacore 0.5. ``stacklevel`` counts
+    from the frame that calls this helper, as for :func:`warnings.warn`.
+    """
+    if readonly:
+        ensure_database_compatibility(conn)
+        require_current_schema(
+            conn,
+            component=_TRANSACTION_SCHEMA_COMPONENT,
+            supported_version=_TRANSACTION_SCHEMA_VERSION,
+            label="transaction",
+        )
+        return
+    if _ensure_schema(conn) and readonly is None:
+        warnings.warn(
+            f"{function} created or migrated the transaction database because "
+            "readonly defaults to False. In rpacore 0.5 the default becomes "
+            "readonly=True, which never creates or migrates a database. "
+            "Pass readonly=True to read without writing, or readonly=False to "
+            "keep this behavior.",
+            FutureWarning,
+            stacklevel=stacklevel + 1,
+        )
 
 
 def _step_id(transaction_id: str, step: Step) -> str:
@@ -961,7 +987,13 @@ def load_transaction(
     *,
     readonly: bool | None = None,
 ) -> Transaction:
-    """Load one coherent transaction; default mode may migrate older storage."""
+    """Load one coherent transaction; default mode may create or migrate storage.
+
+    ``readonly=True`` requires an existing current-schema database and never
+    writes. The default ``readonly=None`` behaves as ``readonly=False`` and
+    warns with ``FutureWarning`` when it creates or migrates the database; in
+    rpacore 0.5 the default becomes ``readonly=True``.
+    """
     transaction, _ = _load_transaction_with_revision(transaction_id, db_path, readonly=readonly)
     return transaction
 
@@ -973,25 +1005,11 @@ def _load_transaction_with_revision(
     readonly: bool | None = False,
 ) -> tuple[Transaction, int]:
     """Load domain rows and their fencing revision from the same snapshot."""
-    # None means default mode.
     conn = _connect(db_path, readonly=bool(readonly))
     try:
-        if readonly:
-            ensure_database_compatibility(conn)
-            require_current_schema(
-                conn,
-                component=_TRANSACTION_SCHEMA_COMPONENT,
-                supported_version=_TRANSACTION_SCHEMA_VERSION,
-                label="transaction",
-            )
-        else:
-            migrated = _ensure_schema(conn)
-            if readonly is None and migrated:
-                warnings.warn(
-                    _readonly_default_message("load_transaction"),
-                    FutureWarning,
-                    stacklevel=3,
-                )
+        _prepare_inspection_schema(
+            conn, readonly=readonly, function="load_transaction", stacklevel=3
+        )
         conn.execute("BEGIN")
         rows = _read_transaction_rows(conn, transaction_id)
     finally:
@@ -1221,36 +1239,25 @@ def list_transactions(
         metadata_filter:
                   Exact-match filter for top-level transaction metadata values.
         limit:   Maximum number of results. Defaults to 100.
+        readonly: ``True`` requires an existing current-schema database and
+                  never writes. The default ``None`` behaves as ``False`` and
+                  warns with ``FutureWarning`` when it creates or migrates the
+                  database; in rpacore 0.5 the default becomes ``True``.
 
     A selected transaction removed by concurrent cleanup before its deferred
     load is omitted. Every other load failure propagates.
     """
-    # None means default mode.
-    resolved = False if readonly is None else bool(readonly)
     normalized_since = _since_timestamp(since)
     metadata_json = (
         _metadata_to_storage(metadata_filter, path="metadata_filter")
         if metadata_filter is not None
         else {}
     )
-    conn = _connect(db_path, readonly=resolved)
+    conn = _connect(db_path, readonly=bool(readonly))
     try:
-        if resolved:
-            ensure_database_compatibility(conn)
-            require_current_schema(
-                conn,
-                component=_TRANSACTION_SCHEMA_COMPONENT,
-                supported_version=_TRANSACTION_SCHEMA_VERSION,
-                label="transaction",
-            )
-        else:
-            migrated = _ensure_schema(conn)
-            if readonly is None and migrated:
-                warnings.warn(
-                    _readonly_default_message("list_transactions"),
-                    FutureWarning,
-                    stacklevel=2,
-                )
+        _prepare_inspection_schema(
+            conn, readonly=readonly, function="list_transactions", stacklevel=2
+        )
         query, params = _transaction_id_query(
             status=status,
             normalized_since=normalized_since,
@@ -1268,7 +1275,8 @@ def list_transactions(
             transaction = load_transaction(
                 transaction_id,
                 db_path,
-                readonly=resolved,
+                # bool() maps default mode to False: per-row loads never warn again.
+                readonly=bool(readonly),
             )
         except KeyError:
             continue
@@ -1286,8 +1294,9 @@ def iter_transactions(
 ) -> Iterator[Transaction]:
     """Yield a fixed matching transaction set, newest first by UTC instant.
 
-    Filters match :func:`list_transactions`, without its limit; argument
-    errors and the ``since`` warning surface on the first iteration.
+    Filters and ``readonly`` match :func:`list_transactions`, without its
+    limit; argument errors, the ``since`` warning and the default-mode
+    ``readonly`` warning surface on the first iteration.
 
     Matching identifiers are snapshotted and the inspection connection is
     closed before the first transaction is yielded. Inserts after iteration
@@ -1295,32 +1304,17 @@ def iter_transactions(
     when that transaction is loaded. A transaction deleted before its deferred
     load is omitted. Every other load failure propagates.
     """
-    # None means default mode.
-    resolved = False if readonly is None else bool(readonly)
     normalized_since = _since_timestamp(since)
     metadata_json = (
         _metadata_to_storage(metadata_filter, path="metadata_filter")
         if metadata_filter is not None
         else {}
     )
-    conn = _connect(db_path, readonly=resolved)
+    conn = _connect(db_path, readonly=bool(readonly))
     try:
-        if resolved:
-            ensure_database_compatibility(conn)
-            require_current_schema(
-                conn,
-                component=_TRANSACTION_SCHEMA_COMPONENT,
-                supported_version=_TRANSACTION_SCHEMA_VERSION,
-                label="transaction",
-            )
-        else:
-            migrated = _ensure_schema(conn)
-            if readonly is None and migrated:
-                warnings.warn(
-                    _readonly_default_message("iter_transactions"),
-                    FutureWarning,
-                    stacklevel=2,
-                )
+        _prepare_inspection_schema(
+            conn, readonly=readonly, function="iter_transactions", stacklevel=2
+        )
         query, params = _transaction_id_query(
             status=status,
             normalized_since=normalized_since,
@@ -1336,7 +1330,8 @@ def iter_transactions(
             transaction = load_transaction(
                 transaction_id,
                 db_path,
-                readonly=resolved,
+                # bool() maps default mode to False: per-row loads never warn again.
+                readonly=bool(readonly),
             )
         except KeyError:
             continue

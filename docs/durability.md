@@ -603,6 +603,11 @@ load_transaction(transaction_id, db_path="rpacore.db")
 list_transactions(db_path="rpacore.db")
 ```
 
+With `readonly=True` these loads require an existing current-schema database
+and never write. The default creates or migrates storage like
+`readonly=False`, and warns with `FutureWarning` when it does; in 0.5 the
+default becomes `readonly=True`.
+
 Each individual transaction load captures its header, steps, exceptions,
 history, metadata and artifacts in one SQLite read transaction after schema
 handling. It fetches raw rows and closes the connection before decoding JSON

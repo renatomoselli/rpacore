@@ -3917,55 +3917,45 @@ class TestInspectionDefaultDeprecation:
         self._assert_no_readonly_warning(caught)
 
     @pytest.mark.parametrize(
-        "scenario",
+        ("reader", "state"),
         [
-            pytest.param("missing", id="INSP-06-load-missing"),
-            pytest.param("v9", id="INSP-06-load-v9"),
-            pytest.param("list-missing", id="INSP-06-list-missing"),
-            pytest.param("list-v9", id="INSP-06-list-v9"),
-            pytest.param("iter-missing", id="INSP-06-iter-missing"),
-            pytest.param("iter-v9", id="INSP-06-iter-v9"),
+            pytest.param("load", "missing", id="INSP-06-load-missing"),
+            pytest.param("load", "v9", id="INSP-06-load-v9"),
+            pytest.param("list", "missing", id="INSP-06-list-missing"),
+            pytest.param("list", "v9", id="INSP-06-list-v9"),
+            pytest.param("iter", "missing", id="INSP-06-iter-missing"),
+            pytest.param("iter", "v9", id="INSP-06-iter-v9"),
         ],
     )
-    def test_explicit_readonly_false_writes_without_warning(self, scenario, tmp_path) -> None:
-        reader = scenario.split("-")[0] if "-" in scenario else "load"
-        missing = scenario.endswith("missing")
-        db_path = str(tmp_path / "tx.db")
-        transaction = None
-        if not missing:
+    def test_explicit_readonly_false_writes_without_warning(
+        self, reader, state, tmp_path
+    ) -> None:
+        if state == "missing":
+            db_path = str(tmp_path / "tx.db")
+            expected_ids: list[str] = []
+            load_id = "nope"
+        else:
             transaction = make_transaction()
             db_path = self._make_v9_db(tmp_path, "tx.db", [transaction])
-
-        def call():
-            if reader == "load":
-                return load_transaction(
-                    "nope" if missing else transaction.id, db_path, readonly=False
-                )
-            if reader == "list":
-                return list_transactions(db_path, readonly=False)
-            return list(iter_transactions(db_path, readonly=False))
+            expected_ids = [transaction.id]
+            load_id = transaction.id
 
         with warnings.catch_warnings(record=True) as caught:
             warnings.simplefilter("always")
-            result = None
-            error = None
-            try:
-                result = call()
-            except KeyError as exc:
-                error = exc
+            if reader == "load" and state == "missing":
+                with pytest.raises(KeyError):
+                    load_transaction(load_id, db_path, readonly=False)
+                result_ids = []
+            elif reader == "load":
+                result_ids = [load_transaction(load_id, db_path, readonly=False).id]
+            elif reader == "list":
+                result_ids = [t.id for t in list_transactions(db_path, readonly=False)]
+            else:
+                result_ids = [t.id for t in iter_transactions(db_path, readonly=False)]
+
         self._assert_no_readonly_warning(caught)
         assert self._schema_version(db_path) == 10
-        if missing:
-            if reader == "load":
-                assert isinstance(error, KeyError)
-            else:
-                assert error is None and result == []
-        else:
-            assert error is None
-            if reader == "load":
-                assert result.id == transaction.id
-            else:
-                assert [t.id for t in result] == [transaction.id]
+        assert result_ids == expected_ids
 
     @pytest.mark.parametrize(
         "case",
