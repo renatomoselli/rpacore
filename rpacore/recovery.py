@@ -73,6 +73,13 @@ def _prepare_resumed_transaction(
         bool(transaction.history)
         and transaction.history[-1].event is HistoryEvent.TRANSACTION_RESUMED
     )
+    interrupted_step_keys = [
+        (step.name, step.execution_order)
+        for step in transaction.ordered_steps()
+        if step.status is Status.IN_PROGRESS
+    ]
+    persisted_status = transaction.status
+    persisted_retry_count = transaction.retry_count
     preserve_recovery_state = interrupted or already_resumed
     halt_propagated_skips = _halt_propagated_skipped_step_keys(transaction)
     preserved_skips = {
@@ -129,7 +136,17 @@ def _prepare_resumed_transaction(
     transaction.retry_count = 0
     transaction.started_at = None
     transaction.finished_at = None
-    if not already_resumed:
+    restored_by_key = {
+        (step.name, step.execution_order): step for step in restored
+    }
+    for name, execution_order in interrupted_step_keys:
+        transaction.append_history(
+            HistoryEvent.STEP_INTERRUPTED,
+            status=persisted_status,
+            retry_number=persisted_retry_count,
+            step=restored_by_key[(name, execution_order)],
+        )
+    if not already_resumed or interrupted_step_keys:
         transaction.append_history(HistoryEvent.TRANSACTION_RESUMED)
     return transaction
 
