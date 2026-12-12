@@ -30,7 +30,7 @@ def resume_transaction(
     transaction is effectively a no-op, though callers should still check
     transaction status first to avoid unnecessary work.
     """
-    transaction = load_transaction(tx_id, db_path)
+    transaction = load_transaction(tx_id, db_path, readonly=False)
     return _prepare_resumed_transaction(
         transaction,
         steps,

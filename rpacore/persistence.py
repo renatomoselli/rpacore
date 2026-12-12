@@ -471,10 +471,11 @@ def _migrate_transactions_to_v10(conn: sqlite3.Connection) -> None:
     _record_component_schema_version(conn, _TRANSACTION_SCHEMA_COMPONENT, 10)
 
 
-def _ensure_schema(conn: sqlite3.Connection) -> None:
+def _ensure_schema(conn: sqlite3.Connection) -> bool:
     """Confirm a current transaction schema, or migrate it in one write transaction.
 
     Callers invoke this outside a transaction, so a migration never joins one.
+    Returns True only when this call committed a migration.
     """
     # Read compatibility and version without a transaction first: a current
     # schema needs no write lock, mirroring queue ``_ensure_schema``. A behind
@@ -490,11 +491,12 @@ def _ensure_schema(conn: sqlite3.Connection) -> None:
         )
         == _TRANSACTION_SCHEMA_VERSION
     ):
-        return
+        return False
     # sqlite3's connection context manager does not begin a transaction for
     # DDL. Start one explicitly so a failed migration cannot leave its columns
     # or indexes ahead of the component schema marker.
     conn.execute("BEGIN IMMEDIATE")
+    migrated = False
     try:
         ensure_database_compatibility(conn)
         ensure_supported_schema(
@@ -510,6 +512,7 @@ def _ensure_schema(conn: sqlite3.Connection) -> None:
             # the v1 migration, which adds missing columns without rewriting
             # existing execution truth.
             current_version = 0
+        migrated = current_version < _TRANSACTION_SCHEMA_VERSION
         if current_version < 1:
             _migrate_transactions_to_v1(conn)
             current_version = 1
@@ -550,6 +553,7 @@ def _ensure_schema(conn: sqlite3.Connection) -> None:
         raise
     else:
         conn.commit()
+    return migrated
 
 
 def _step_id(transaction_id: str, step: Step) -> str:
@@ -945,7 +949,7 @@ def load_transaction(
     transaction_id: str,
     db_path: str = "rpacore.db",
     *,
-    readonly: bool = False,
+    readonly: bool | None = None,
 ) -> Transaction:
     """Load one coherent transaction; default mode may migrate older storage."""
     transaction, _ = _load_transaction_with_revision(transaction_id, db_path, readonly=readonly)
@@ -956,10 +960,11 @@ def _load_transaction_with_revision(
     transaction_id: str,
     db_path: str,
     *,
-    readonly: bool = False,
+    readonly: bool | None = False,
 ) -> tuple[Transaction, int]:
     """Load domain rows and their fencing revision from the same snapshot."""
-    conn = _connect(db_path, readonly=readonly)
+    # None means default mode.
+    conn = _connect(db_path, readonly=bool(readonly))
     try:
         if readonly:
             ensure_database_compatibility(conn)
@@ -970,7 +975,17 @@ def _load_transaction_with_revision(
                 label="transaction",
             )
         else:
-            _ensure_schema(conn)
+            migrated = _ensure_schema(conn)
+            if readonly is None and migrated:
+                warnings.warn(
+                    "load_transaction created or migrated the transaction database because "
+                    "readonly defaults to False. In rpacore 0.5 the default becomes "
+                    "readonly=True, which never creates or migrates a database. "
+                    "Pass readonly=True to read without writing, or readonly=False to "
+                    "keep this behavior.",
+                    FutureWarning,
+                    stacklevel=3,
+                )
         conn.execute("BEGIN")
         rows = _read_transaction_rows(conn, transaction_id)
     finally:

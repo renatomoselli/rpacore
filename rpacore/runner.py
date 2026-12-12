@@ -997,7 +997,7 @@ def _load_bound_transaction_with_retries(
     """
     for attempt in range(_PERSISTENCE_SAVE_ATTEMPTS):
         try:
-            return _load_transaction_with_revision(transaction_id, db_path)
+            return _load_transaction_with_revision(transaction_id, db_path, readonly=False)
         except sqlite3.OperationalError as exc:
             if (
                 not is_transient_sqlite_lock(exc)
@@ -1233,7 +1233,7 @@ def _strict_transaction_checkpoint(
 def _checkpoint_failure_allows_queue_retry(transaction: Transaction, *, db_path: str) -> bool:
     """Return False only when the current durable snapshot proves retry is unsafe."""
     try:
-        durable = load_transaction(transaction.id, db_path)
+        durable = load_transaction(transaction.id, db_path, readonly=False)
     except Exception:
         return _in_memory_checkpoint_failure_allows_queue_retry(transaction)
 

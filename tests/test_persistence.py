@@ -1,6 +1,7 @@
 """Tests for rpacore.persistence."""
 
 import json
+import logging
 import os
 import sqlite3
 import subprocess
@@ -19,6 +20,7 @@ from rpacore._queue_checkpoint import _save_queue_transaction_fenced
 from rpacore.persistence import _prepare_transaction_database
 
 import rpacore.persistence as persistence_module
+import rpacore.runner as runner_module
 from rpacore.context import ProcessContext
 from rpacore.engine import Engine
 from rpacore.exceptions import (
@@ -2525,8 +2527,10 @@ class TestSchemaMigration:
             fail_before_v10_marker,
         )
 
-        with pytest.raises(RuntimeError, match="forced v10 migration failure"):
-            load_transaction(transaction.id, db_path)
+        with warnings.catch_warnings(record=True) as caught:
+            warnings.simplefilter("always")
+            with pytest.raises(RuntimeError, match="forced v10 migration failure"):
+                load_transaction(transaction.id, db_path)
 
         conn = sqlite3.connect(db_path)
         try:
@@ -2548,6 +2552,11 @@ class TestSchemaMigration:
         assert rows_after == rows_before
         assert version == 9
         assert has_steps is None
+        assert [
+            warning
+            for warning in caught
+            if warning.category is FutureWarning and "readonly" in str(warning.message)
+        ] == []
 
     def test_migrated_interrupted_transaction_resumes_with_equivalent_steps(
         self, db_path
@@ -3560,3 +3569,415 @@ def test_readonly_paths_never_run_schema_assurance(db_path, monkeypatch):
     assert [t.id for t in list_transactions(db_path, readonly=True)] == [transaction.id]
     assert [t.id for t in iter_transactions(db_path, readonly=True)] == [transaction.id]
     assert [t.id for t in query_transactions(db_path).transactions] == [transaction.id]
+
+
+class TestInspectionDefaultDeprecation:
+    _LOAD_WARNING = (
+        "load_transaction created or migrated the transaction database because "
+        "readonly defaults to False. In rpacore 0.5 the default becomes "
+        "readonly=True, which never creates or migrates a database. "
+        "Pass readonly=True to read without writing, or readonly=False to "
+        "keep this behavior."
+    )
+
+    @staticmethod
+    def _readonly_warnings(caught):
+        return [
+            warning
+            for warning in caught
+            if warning.category is FutureWarning and "readonly" in str(warning.message)
+        ]
+
+    @classmethod
+    def _assert_no_readonly_warning(cls, caught) -> None:
+        assert cls._readonly_warnings(caught) == []
+
+    @classmethod
+    def _assert_one_load_warning(cls, caught) -> None:
+        readonly_warnings = cls._readonly_warnings(caught)
+        assert len(readonly_warnings) == 1
+        warning = readonly_warnings[0]
+        assert warning.category is FutureWarning
+        assert str(warning.message) == cls._LOAD_WARNING
+        assert warning.filename == __file__
+
+    @staticmethod
+    def _schema_version(db_path: str) -> int:
+        conn = sqlite3.connect(db_path)
+        try:
+            row = conn.execute(
+                "SELECT version FROM rpacore_schema_versions WHERE component = 'transactions'"
+            ).fetchone()
+            return int(row[0])
+        finally:
+            conn.close()
+
+    @staticmethod
+    def _make_v9_db(tmp_path, name: str, transactions) -> str:
+        db_path = str(tmp_path / name)
+        for transaction in transactions:
+            save_transaction(transaction, db_path)
+        downgrade_current_db_to_v9(db_path)
+        return db_path
+
+    @staticmethod
+    def _schema_rows(db_path: str):
+        conn = sqlite3.connect(db_path)
+        try:
+            master = conn.execute(
+                "SELECT type, name, tbl_name, sql FROM sqlite_master ORDER BY type, name, tbl_name"
+            ).fetchall()
+            versions = conn.execute(
+                "SELECT component, version FROM rpacore_schema_versions ORDER BY component"
+            ).fetchall()
+            return master, versions
+        finally:
+            conn.close()
+
+    @pytest.mark.parametrize(
+        ("scenario", "transaction_id"),
+        [
+            pytest.param("missing", "nope", id="INSP-01"),
+            pytest.param("empty", "nope", id="INSP-01-empty"),
+        ],
+    )
+    def test_default_load_creates_missing_database_with_warning(
+        self, scenario, transaction_id, tmp_path
+    ) -> None:
+        path = tmp_path / "typo.db"
+        if scenario == "empty":
+            path.write_bytes(b"")
+        db_path = str(path)
+
+        with warnings.catch_warnings(record=True) as caught:
+            warnings.simplefilter("always")
+            with pytest.raises(KeyError):
+                load_transaction(transaction_id, db_path)
+
+        self._assert_one_load_warning(caught)
+        assert path.exists()
+        assert self._schema_version(db_path) == 10
+
+    @pytest.mark.parametrize(
+        "schema",
+        [
+            pytest.param("legacy", id="INSP-02-legacy"),
+            pytest.param("v1", id="INSP-02-v1"),
+            pytest.param("v4", id="INSP-02-v4"),
+            pytest.param("v9", id="INSP-02-v9"),
+        ],
+    )
+    def test_default_load_migrates_older_schema_with_warning(self, schema, tmp_path) -> None:
+        db_path = str(tmp_path / "tx.db")
+        if schema == "legacy":
+            transaction_id = create_legacy_db(db_path)
+        elif schema == "v9":
+            transaction = make_transaction()
+            save_transaction(transaction, db_path)
+            downgrade_current_db_to_v9(db_path)
+            transaction_id = transaction.id
+        else:
+            transaction_id = create_versioned_db(db_path, int(schema[1:]))
+
+        with warnings.catch_warnings(record=True) as caught:
+            warnings.simplefilter("always")
+            loaded = load_transaction(transaction_id, db_path)
+
+        assert loaded.id == transaction_id
+        self._assert_one_load_warning(caught)
+        assert self._schema_version(db_path) == 10
+
+    @pytest.mark.parametrize(
+        "scenario",
+        [
+            pytest.param("save-missing", id="INSP-09-save-missing"),
+            pytest.param("query-writable-missing", id="INSP-09-query-writable-missing"),
+            pytest.param("resume-v9", id="INSP-09-resume-v9"),
+            pytest.param("bound-load-v9", id="INSP-09-bound-load-v9"),
+            pytest.param("guard-missing", id="INSP-09-guard-missing"),
+            pytest.param("guard-v9", id="INSP-09-guard-v9"),
+        ],
+    )
+    def test_write_paths_never_warn(self, scenario, tmp_path) -> None:
+        with warnings.catch_warnings(record=True) as caught:
+            warnings.simplefilter("always")
+            if scenario == "save-missing":
+                transaction = make_transaction()
+                db_path = str(tmp_path / "tx.db")
+                save_transaction(transaction, db_path)
+                assert self._schema_version(db_path) == 10
+            elif scenario == "query-writable-missing":
+                db_path = str(tmp_path / "tx.db")
+                page = query_transactions(db_path, readonly=False)
+                assert page.transactions == ()
+                assert self._schema_version(db_path) == 10
+            elif scenario == "resume-v9":
+                completed = Step("completed", 1)
+                completed.status = Status.SUCCESSFUL
+                interrupted = Step("interrupted", 2)
+                interrupted.status = Status.IN_PROGRESS
+                transaction = make_transaction(
+                    status=Status.IN_PROGRESS,
+                    state={"completed": True},
+                    steps=[completed, interrupted],
+                )
+                db_path = self._make_v9_db(tmp_path, "tx.db", [transaction])
+                resumed = resume_transaction(
+                    transaction.id,
+                    [Step("completed", 1), Step("interrupted", 2)],
+                    definition_identity=transaction.definition_identity,
+                    db_path=db_path,
+                )
+                assert resumed.id == transaction.id
+                assert self._schema_version(db_path) == 10
+            elif scenario == "bound-load-v9":
+                transaction = make_transaction()
+                db_path = self._make_v9_db(tmp_path, "tx.db", [transaction])
+                loaded, revision = runner_module._load_bound_transaction_with_retries(
+                    transaction.id,
+                    db_path=db_path,
+                    log=logging.getLogger(__name__),
+                    queue_item_id="item-1",
+                    worker_id="worker-1",
+                    clock=runner_module._SYSTEM_CLOCK,
+                )
+                assert loaded.id == transaction.id
+                assert isinstance(revision, int)
+                assert self._schema_version(db_path) == 10
+            elif scenario == "guard-missing":
+                transaction = make_transaction()
+                result = runner_module._checkpoint_failure_allows_queue_retry(
+                    transaction, db_path=str(tmp_path / "missing.db")
+                )
+                assert isinstance(result, bool)
+            elif scenario == "guard-v9":
+                transaction = make_transaction()
+                db_path = self._make_v9_db(tmp_path, "tx.db", [transaction])
+                result = runner_module._checkpoint_failure_allows_queue_retry(
+                    transaction, db_path=db_path
+                )
+                assert isinstance(result, bool)
+                assert self._schema_version(db_path) == 10
+            else:  # pragma: no cover - parametrize guards this
+                raise AssertionError(scenario)
+
+        self._assert_no_readonly_warning(caught)
+
+    @pytest.mark.parametrize("expected_version", [pytest.param(9, id="INSP-13")])
+    def test_peer_migration_before_lock_does_not_warn(
+        self, expected_version, tmp_path, monkeypatch
+    ) -> None:
+        transaction = make_transaction()
+        db_path = self._make_v9_db(tmp_path, "tx.db", [transaction])
+        real_ensure_supported_schema = persistence_module.ensure_supported_schema
+        state = {"in_peer": False, "done": False}
+        first_reads: list[int] = []
+
+        def wrapper(conn, *, component, supported_version, label=None):
+            version = real_ensure_supported_schema(
+                conn,
+                component=component,
+                supported_version=supported_version,
+                label=label,
+            )
+            if state["in_peer"] or state["done"] or component != "transactions":
+                return version
+            first_reads.append(version)
+            state["in_peer"] = True
+            try:
+                peer = persistence_module._connect(db_path)
+                try:
+                    persistence_module._ensure_schema(peer)
+                finally:
+                    peer.close()
+            finally:
+                state["in_peer"] = False
+                state["done"] = True
+            return version
+
+        monkeypatch.setattr(persistence_module, "ensure_supported_schema", wrapper)
+
+        with warnings.catch_warnings(record=True) as caught:
+            warnings.simplefilter("always")
+            loaded = load_transaction(transaction.id, db_path)
+
+        assert first_reads == [expected_version]
+        assert loaded.id == transaction.id
+        self._assert_no_readonly_warning(caught)
+        assert self._schema_version(db_path) == 10
+
+    @pytest.mark.parametrize(
+        "scenario",
+        [
+            pytest.param("future-load", id="INSP-14-future-load"),
+            pytest.param("not-sqlite", id="INSP-14-not-sqlite"),
+        ],
+    )
+    def test_failed_schema_phase_does_not_warn(self, scenario, tmp_path) -> None:
+        if scenario == "future-load":
+            db_path = str(tmp_path / "tx.db")
+            conn = sqlite3.connect(db_path)
+            try:
+                conn.execute(
+                    "CREATE TABLE rpacore_schema_versions ("
+                    "component TEXT PRIMARY KEY, version INTEGER NOT NULL)"
+                )
+                conn.execute(
+                    "INSERT INTO rpacore_schema_versions VALUES ('transactions', 99)"
+                )
+                conn.commit()
+            finally:
+                conn.close()
+            before = Path(db_path).read_bytes()
+
+            with warnings.catch_warnings(record=True) as caught:
+                warnings.simplefilter("always")
+                with pytest.raises(
+                    RuntimeError, match="Unsupported transaction schema version 99"
+                ):
+                    load_transaction("any", db_path)
+
+            self._assert_no_readonly_warning(caught)
+            assert Path(db_path).read_bytes() == before
+        else:
+            payload = b"not-a-sqlite-database" * 16
+            default_path = tmp_path / "default.db"
+            explicit_path = tmp_path / "explicit.db"
+            default_path.write_bytes(payload)
+            explicit_path.write_bytes(payload)
+
+            with warnings.catch_warnings(record=True) as caught:
+                warnings.simplefilter("always")
+                with pytest.raises(Exception) as default_info:
+                    load_transaction("nope", str(default_path))
+            with pytest.raises(Exception) as explicit_info:
+                load_transaction("nope", str(explicit_path), readonly=False)
+
+            self._assert_no_readonly_warning(caught)
+            assert type(default_info.value) is type(explicit_info.value)
+            assert str(default_info.value) == str(explicit_info.value)
+
+    @pytest.mark.parametrize("count", [pytest.param(2, id="INSP-05-load")])
+    def test_default_read_of_current_database_does_not_warn(self, count, tmp_path) -> None:
+        transactions = [make_transaction() for _ in range(count)]
+        db_path = str(tmp_path / "tx.db")
+        for transaction in transactions:
+            save_transaction(transaction, db_path)
+
+        with warnings.catch_warnings(record=True) as caught:
+            warnings.simplefilter("always")
+            loaded = load_transaction(transactions[0].id, db_path)
+
+        assert loaded.id == transactions[0].id
+        self._assert_no_readonly_warning(caught)
+
+    @pytest.mark.parametrize(
+        "scenario",
+        [
+            pytest.param("missing", id="INSP-06-load-missing"),
+            pytest.param("v9", id="INSP-06-load-v9"),
+        ],
+    )
+    def test_explicit_readonly_false_writes_without_warning(self, scenario, tmp_path) -> None:
+        db_path = str(tmp_path / "tx.db")
+        if scenario == "missing":
+            with warnings.catch_warnings(record=True) as caught:
+                warnings.simplefilter("always")
+                with pytest.raises(KeyError):
+                    load_transaction("nope", db_path, readonly=False)
+            self._assert_no_readonly_warning(caught)
+            assert self._schema_version(db_path) == 10
+        else:
+            transaction = make_transaction()
+            db_path = self._make_v9_db(tmp_path, "tx.db", [transaction])
+            with warnings.catch_warnings(record=True) as caught:
+                warnings.simplefilter("always")
+                loaded = load_transaction(transaction.id, db_path, readonly=False)
+            assert loaded.id == transaction.id
+            self._assert_no_readonly_warning(caught)
+            assert self._schema_version(db_path) == 10
+
+    @pytest.mark.parametrize("case", [pytest.param("load-none", id="INSP-06-load-none")])
+    def test_explicit_readonly_none_matches_default_mode(self, case, tmp_path) -> None:
+        assert case == "load-none"
+        missing_path = tmp_path / "missing.db"
+        with warnings.catch_warnings(record=True) as caught:
+            warnings.simplefilter("always")
+            with pytest.raises(KeyError):
+                load_transaction("nope", str(missing_path), readonly=None)
+        self._assert_one_load_warning(caught)
+        assert missing_path.exists()
+        assert self._schema_version(str(missing_path)) == 10
+
+        transaction = make_transaction()
+        db_path = self._make_v9_db(tmp_path, "tx.db", [transaction])
+        with warnings.catch_warnings(record=True) as caught:
+            warnings.simplefilter("always")
+            loaded = load_transaction(transaction.id, db_path, readonly=None)
+        assert loaded.id == transaction.id
+        self._assert_one_load_warning(caught)
+        assert self._schema_version(db_path) == 10
+
+    @pytest.mark.parametrize("case", [pytest.param("load", id="INSP-07-load")])
+    def test_readonly_true_never_writes_or_warns(self, case, tmp_path) -> None:
+        assert case == "load"
+        missing_path = tmp_path / "missing.db"
+        with warnings.catch_warnings(record=True) as caught:
+            warnings.simplefilter("always")
+            with pytest.raises(FileNotFoundError):
+                load_transaction("nope", str(missing_path), readonly=True)
+        self._assert_no_readonly_warning(caught)
+        assert not missing_path.exists()
+
+        transaction = make_transaction()
+        db_path = self._make_v9_db(tmp_path, "tx.db", [transaction])
+        before = Path(db_path).read_bytes()
+        with warnings.catch_warnings(record=True) as caught:
+            warnings.simplefilter("always")
+            with pytest.raises(RuntimeError):
+                load_transaction(transaction.id, db_path, readonly=True)
+        self._assert_no_readonly_warning(caught)
+        assert Path(db_path).read_bytes() == before
+
+    @pytest.mark.parametrize(
+        "scenario",
+        [
+            pytest.param("load", id="INSP-08-load"),
+            pytest.param("probe-p3", id="INSP-08-probe-p3"),
+        ],
+    )
+    def test_default_mode_matches_explicit_writer(self, scenario, tmp_path) -> None:
+        if scenario == "probe-p3":
+            default_path = tmp_path / "default.db"
+            explicit_path = tmp_path / "explicit.db"
+
+            with warnings.catch_warnings(record=True):
+                warnings.simplefilter("always")
+                with pytest.raises(KeyError):
+                    load_transaction("nope", str(default_path))
+            with pytest.raises(KeyError):
+                load_transaction("nope", str(explicit_path), readonly=False)
+
+            assert self._schema_rows(str(default_path)) == self._schema_rows(
+                str(explicit_path)
+            )
+        else:
+            transactions = [make_transaction() for _ in range(3)]
+            base_path = self._make_v9_db(tmp_path, "base.db", transactions)
+            data = Path(base_path).read_bytes()
+            default_path = tmp_path / "default.db"
+            explicit_path = tmp_path / "explicit.db"
+            default_path.write_bytes(data)
+            explicit_path.write_bytes(data)
+
+            with warnings.catch_warnings(record=True):
+                warnings.simplefilter("always")
+                default_loaded = load_transaction(transactions[0].id, str(default_path))
+            explicit_loaded = load_transaction(
+                transactions[0].id, str(explicit_path), readonly=False
+            )
+
+            assert default_loaded == explicit_loaded
+            assert self._schema_rows(str(default_path)) == self._schema_rows(
+                str(explicit_path)
+            )
