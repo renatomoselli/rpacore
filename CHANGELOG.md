@@ -4,6 +4,13 @@ All notable user-facing changes are recorded here.
 
 ## Unreleased
 
+### Changed
+
+- Documented the single-host local-disk rule: the queue and transaction
+  databases belong on a fixed local disk of one machine, not on network
+  shares or cloud-sync folders. No behavior changed; no schema change and no
+  examples-repository update is needed.
+
 ### Fixed
 
 - Resuming a bound queue transaction no longer fails terminally on a transient
