@@ -8,8 +8,8 @@ All notable user-facing changes are recorded here.
 
 - Documented the single-host local-disk rule: the queue and transaction
   databases belong on a fixed local disk of one machine, not on network
-  shares or cloud-sync folders. No behavior changed; no schema change and no
-  examples-repository update is needed.
+  shares or in cloud-synced folders. No runtime behavior or schema changed, and
+  no examples-repository update is needed.
 
 ### Fixed
 

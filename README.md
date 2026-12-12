@@ -434,9 +434,8 @@ RPA Core is local-first:
 - projects remain normal Python repos
 - runs persist locally
 - logs, reports, queues, transactions, and artifacts stay readable
-- transaction and queue databases stay on a fixed local disk of one machine;
-  see
-  [Storage Location](docs/durability.md#storage-location)
+- transaction and queue databases belong on a fixed local disk of one machine;
+  see [Storage Location](docs/durability.md#storage-location)
 
 Remote orchestration and distributed worker protocols are outside the current
 Core runtime; see
