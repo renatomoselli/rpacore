@@ -11,7 +11,7 @@ import time
 from contextlib import contextmanager
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
-from typing import Any, Callable, Iterator
+from typing import Any, Callable
 
 import pytest
 
@@ -2343,6 +2343,110 @@ class TestRunnerManagedTransactionPersistence:
         assert counts == {"first": 1, "second": 2}
         assert queue.fail_retries == [True]
         assert queue.completed == ["retry"]
+
+    @pytest.mark.parametrize("advance_seconds", [pytest.param(31, id="INTR-08")])
+    def test_queue_redelivery_records_interrupted_step_after_crash(
+        self, tmp_path, advance_seconds
+    ) -> None:
+        db_path = str(tmp_path / "transactions.db")
+        item = _item("interrupted")
+        queue = _RecordingSqliteQueue(
+            [item],
+            str(tmp_path / "queue.db"),
+            max_retries=1,
+        )
+        now = datetime(2026, 7, 27, tzinfo=timezone.utc)
+
+        class Clock(_RecordingClock):
+            def now_utc(self):
+                return now
+
+        queue._clock = Clock()
+        counts = 0
+        build_calls = 0
+
+        class CrashesOnceStep(Step):
+            def execute(self, ctx: ProcessContext) -> None:
+                nonlocal counts
+                counts += 1
+                if counts == 1:
+                    raise KeyboardInterrupt
+
+        def build(queue_item: QueueItem) -> Transaction:
+            nonlocal build_calls
+            build_calls += 1
+            return Transaction(
+                reference=queue_item.reference,
+                steps=[CrashesOnceStep("step", 1)],
+            )
+
+        with pytest.raises(KeyboardInterrupt):
+            run_queue_loop(
+                queue=queue,
+                engine=Engine(),
+                build_transaction=build,
+                config={},
+                credentials=_CREDS,
+                worker_id="crashed-worker",
+                transaction_db_path=db_path,
+            )
+
+        stored = queue.get_item(item.id)
+        assert stored is not None
+        assert stored.status is QueueStatus.IN_PROGRESS
+        assert stored.claimed_by == "crashed-worker"
+        assert stored.transaction_id
+        crashed = load_transaction(stored.transaction_id, db_path)
+        assert crashed.status is Status.IN_PROGRESS
+        assert crashed.steps[0].status is Status.IN_PROGRESS
+        assert [entry.event for entry in crashed.history] == [
+            HistoryEvent.TRANSACTION_STARTED,
+            HistoryEvent.STEP_STARTED,
+        ]
+
+        # Advance past the lease timeout so the next loop reclaims the item.
+        now += timedelta(seconds=advance_seconds)
+        summary = run_queue_loop(
+            queue=queue,
+            engine=Engine(),
+            build_transaction=build,
+            config={},
+            credentials=_CREDS,
+            worker_id="replacement-worker",
+            transaction_db_path=db_path,
+        )
+
+        assert summary == QueueRunSummary(processed=1, completed=1, failed=0)
+        assert build_calls == 2
+        assert counts == 2
+        assert queue.completed == [item.id]
+        loaded = load_transaction(stored.transaction_id, db_path)
+        assert loaded.status is Status.SUCCESSFUL
+        interrupted = [
+            entry
+            for entry in loaded.history
+            if entry.event is HistoryEvent.STEP_INTERRUPTED
+        ]
+        assert [(entry.step_name, entry.step_execution_order) for entry in interrupted] == [
+            ("step", 1)
+        ]
+        interrupted_index = next(
+            index
+            for index, entry in enumerate(loaded.history)
+            if entry.event is HistoryEvent.STEP_INTERRUPTED
+        )
+        resumed_index = next(
+            index
+            for index, entry in enumerate(loaded.history)
+            if entry.event is HistoryEvent.TRANSACTION_RESUMED
+        )
+        started_indexes = [
+            index
+            for index, entry in enumerate(loaded.history)
+            if entry.event is HistoryEvent.STEP_STARTED and entry.step_name == "step"
+        ]
+        assert interrupted_index < resumed_index < started_indexes[-1]
+        assert started_indexes[0] < interrupted_index
 
     def test_bound_queue_retry_rejects_definition_identity_mismatch_without_mutation(
         self,

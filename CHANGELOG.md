@@ -2,6 +2,18 @@
 
 All notable user-facing changes are recorded here.
 
+## Unreleased
+
+### Changed
+
+- Resuming a transaction now records one `step_interrupted` history entry for
+  each step persisted `IN_PROGRESS`, before `transaction_resumed`, in both
+  `resume_transaction` and queue-bound resume in `run_queue_loop`: the
+  interrupted step then runs again under at-least-once delivery, so its
+  external effects must be idempotent. This is a deliberate standalone change
+  to resume history. No schema change and no examples-repository update is
+  needed.
+
 ## v0.4.1 - 2026-12-12
 
 ### Changed
