@@ -14,7 +14,11 @@ from rpacore._queue_checkpoint import _save_local_transaction_fenced
 from rpacore.context import ProcessContext
 from rpacore.credentials import EnvCredentialProvider
 from rpacore.engine import Engine
-from rpacore.exceptions import ExecutionValidationError, SystemException
+from rpacore.exceptions import (
+    BusinessException,
+    ExecutionValidationError,
+    SystemException,
+)
 from rpacore.persistence import list_transactions, load_transaction, save_transaction
 from rpacore.queue import QueueItem, QueueLeaseLostError, QueueStatus, SqliteQueue
 from rpacore.runner import run_queue_loop
@@ -23,6 +27,7 @@ from rpacore.status import Status
 from rpacore.step import Step
 from rpacore.transaction import HistoryEvent, Transaction
 from tests.fake_remote_queue import FakeRemoteQueue
+from tests.test_persistence import transaction_storage_snapshot
 
 
 _IDENTITY = "tests.custom-provider/v1"
@@ -128,6 +133,17 @@ def _run(queue, build, db_path, **kwargs):
 
 def _assert_no_overlap(queue: FakeRemoteQueue) -> None:
     assert queue.overlapping_calls == 0
+
+
+def _assert_lease_lost_stop(summary, queue: FakeRemoteQueue, after_items: list) -> None:
+    assert summary.processed == 1
+    assert summary.failed == 1
+    assert summary.lease_lost == 1
+    assert summary.completed == 0
+    assert after_items == []
+    assert queue.call_count("complete") == 0
+    assert queue.call_count("fail") == 0
+    _assert_no_overlap(queue)
 
 
 @pytest.mark.parametrize(
@@ -1555,3 +1571,635 @@ def test_LCKP_14_stale_worker_resume_leaves_owner_progress_unchanged(tmp_path) -
         "step-1", "step-2", "step-2", "step-3",
     ]
     _assert_no_overlap(queue)
+
+
+def _wait_until(predicate, *, timeout: float) -> bool:
+    deadline = time.monotonic() + timeout
+    while time.monotonic() < deadline:
+        if predicate():
+            return True
+        time.sleep(0.005)
+    return bool(predicate())
+
+
+def _capture_heartbeats(monkeypatch) -> list:
+    captured: list = []
+    real_start = runner_module._start_lease_heartbeat
+
+    def capture_start(*args, **kwargs):
+        heartbeat = real_start(*args, **kwargs)
+        captured.append(heartbeat)
+        return heartbeat
+
+    monkeypatch.setattr(runner_module, "_start_lease_heartbeat", capture_start)
+    return captured
+
+
+class _BlockingEffectStep(Step):
+    def __init__(self, name, order, effects, started, release) -> None:
+        super().__init__(name, order)
+        self._effects = effects
+        self._started = started
+        self._release = release
+
+    def execute(self, ctx: ProcessContext) -> None:
+        self._started.set()
+        self._release.wait(timeout=5)
+        self._effects.append(self.name)
+        ctx.state[self.name] = "done"
+
+
+def test_LCKP_12_finished_step_is_saved_after_heartbeat_loss(tmp_path, monkeypatch) -> None:
+    db_path = tmp_path / "transactions.db"
+    effects: list[str] = []
+    started = threading.Event()
+    release = threading.Event()
+    captured = _capture_heartbeats(monkeypatch)
+    queue = FakeRemoteQueue([_item("lease-lost-after-step")], lease_timeout=0.9)
+
+    def build(item: QueueItem) -> Transaction:
+        return Transaction(
+            reference=item.reference,
+            steps=[
+                _BlockingEffectStep("step-1", 1, effects, started, release),
+                _EffectStep("step-2", 2, effects),
+                _EffectStep("step-3", 3, effects),
+            ],
+            definition_identity=_IDENTITY,
+        )
+
+    summaries: list = []
+    errors: list[BaseException] = []
+    after_items: list = []
+
+    def run_worker() -> None:
+        try:
+            summaries.append(
+                _run(
+                    queue,
+                    build,
+                    db_path,
+                    after_item=lambda item, tx, err: after_items.append((item, tx, err)),
+                )
+            )
+        except BaseException as exc:  # surfaced by the assertions below
+            errors.append(exc)
+
+    worker = threading.Thread(target=run_worker)
+    worker.start()
+    try:
+        assert started.wait(timeout=5)
+        queue.replace_claim("lease-lost-after-step", claimed_by="worker-b")
+        assert _wait_until(lambda: bool(captured and captured[0].error is not None), timeout=5)
+        assert isinstance(captured[0].error, QueueLeaseLostError)
+    finally:
+        release.set()
+        worker.join(timeout=5)
+
+    assert not worker.is_alive()
+    assert errors == []
+    assert len(summaries) == 1
+    summary = summaries[0]
+    _assert_lease_lost_stop(summary, queue, after_items)
+    assert effects == ["step-1"]
+
+    stored = queue.get_item("lease-lost-after-step")
+    assert stored is not None
+    transaction_id = stored.transaction_id
+    assert transaction_id
+    loaded = load_transaction(transaction_id, str(db_path), readonly=True)
+    assert [entry.event for entry in loaded.history] == [
+        HistoryEvent.TRANSACTION_STARTED,
+        HistoryEvent.STEP_STARTED,
+        HistoryEvent.STEP_SUCCEEDED,
+    ]
+    assert loaded.history[-1].step_name == "step-1"
+    assert loaded.state == {"step-1": "done"}
+
+    queue.expire_claim("lease-lost-after-step")
+    summary = _run(queue, build, db_path)
+
+    assert summary.completed == 1
+    assert summary.failed == 0
+    assert summary.lease_lost == 0
+    assert effects == ["step-1", "step-2", "step-3"]
+    assert effects.count("step-1") == 1
+    loaded = load_transaction(transaction_id, str(db_path), readonly=True)
+    assert loaded.status is Status.SUCCESSFUL
+    succeeded = [
+        entry.step_name
+        for entry in loaded.history
+        if entry.event is HistoryEvent.STEP_SUCCEEDED
+    ]
+    assert succeeded == ["step-1", "step-2", "step-3"]
+    _assert_no_overlap(queue)
+
+
+def test_LCKP_13_stale_revision_save_is_rejected_without_changing_record(tmp_path) -> None:
+    db_path = tmp_path / "transactions.db"
+    effects: list[str] = []
+    holder: dict = {}
+
+    class _AdvancingStep(Step):
+        def execute(self, ctx: ProcessContext) -> None:
+            other = load_transaction(ctx.transaction.id, str(db_path), readonly=True)
+            other.state["other_worker"] = "saved"
+            save_transaction(other, str(db_path))
+            holder["rows"] = transaction_storage_snapshot(
+                str(db_path), ctx.transaction.id
+            )
+            holder["transaction_id"] = ctx.transaction.id
+            effects.append(self.name)
+            ctx.state[self.name] = "done"
+
+    def build(item: QueueItem) -> Transaction:
+        return Transaction(
+            reference=item.reference,
+            steps=[
+                _AdvancingStep("step-1", 1),
+                _EffectStep("step-2", 2, effects),
+            ],
+            definition_identity=_IDENTITY,
+        )
+
+    queue = FakeRemoteQueue([_item("stale-revision")])
+    after_items: list = []
+    summary = _run(
+        queue,
+        build,
+        db_path,
+        after_item=lambda item, tx, err: after_items.append((item, tx, err)),
+    )
+
+    assert holder["rows"]
+    _assert_lease_lost_stop(summary, queue, after_items)
+    assert effects == ["step-1"]
+    loaded = load_transaction(holder["transaction_id"], str(db_path), readonly=True)
+    assert (
+        transaction_storage_snapshot(str(db_path), holder["transaction_id"])
+        == holder["rows"]
+    )
+    assert loaded.state == {"other_worker": "saved"}
+    assert [entry.event for entry in loaded.history] == [
+        HistoryEvent.TRANSACTION_STARTED,
+        HistoryEvent.STEP_STARTED,
+    ]
+    assert loaded.steps[0].status is Status.IN_PROGRESS
+    _assert_no_overlap(queue)
+
+
+class _RenewRecordingQueue(FakeRemoteQueue):
+    """Record each renewal's start and completion, with its thread."""
+
+    def __init__(self, items, **kwargs) -> None:
+        super().__init__(items, **kwargs)
+        self._renew_observations_lock = threading.Lock()
+        self.renew_starts: list[tuple[float, str]] = []
+        self.renew_completions: list[tuple[float, str]] = []
+
+    def renew_lease(self, item_id, *, claimed_by, claim_token):
+        thread_name = threading.current_thread().name
+        with self._renew_observations_lock:
+            self.renew_starts.append((time.monotonic(), thread_name))
+        try:
+            return super().renew_lease(
+                item_id, claimed_by=claimed_by, claim_token=claim_token
+            )
+        finally:
+            with self._renew_observations_lock:
+                self.renew_completions.append((time.monotonic(), thread_name))
+
+    def replace_claim_counted(
+        self, item_id: str, claimed_by: str, heartbeat_thread_name: str
+    ) -> tuple[int, float]:
+        """Replace the claim and snapshot judged heartbeat renewals atomically.
+
+        Judged renewals are those logged under the fake lock, so the count
+        and the loss time share one instant with the replacement: renewals
+        judged afterwards are exactly the post-loss ones, however long the
+        calling thread stalls around this method.
+        """
+        with self._lock:
+            judged = len(
+                [
+                    call
+                    for call in self.calls_for("renew_lease")
+                    if call.thread_name == heartbeat_thread_name
+                ]
+            )
+            loss_time = time.monotonic()
+            self.replace_claim(item_id, claimed_by=claimed_by)
+            return judged, loss_time
+
+
+@pytest.mark.parametrize(
+    "renew_delay",
+    [
+        pytest.param(0.0, id="[LCKP-15-no-delay-between-renewals]"),
+        pytest.param(0.3, id="[LCKP-15-delay-in-progress-accepted]"),
+    ],
+)
+def test_LCKP_15_heartbeat_records_loss_with_one_renewal_after_loss(
+    tmp_path, monkeypatch, renew_delay
+) -> None:
+    db_path = tmp_path / "transactions.db"
+    item_id = "heartbeat-bound"
+    heartbeat_thread_name = f"rpacore-lease-{item_id}"
+    interval = 0.3  # lease_timeout 0.9 / 3, via the fake's attribute
+    effects: list[str] = []
+    started = threading.Event()
+    release = threading.Event()
+    captured = _capture_heartbeats(monkeypatch)
+    queue = _RenewRecordingQueue(
+        [_item(item_id)], lease_timeout=0.9, renew_delay=renew_delay
+    )
+
+    def heartbeat_starts() -> list[float]:
+        return [ts for ts, name in queue.renew_starts if name == heartbeat_thread_name]
+
+    def heartbeat_completions() -> list[float]:
+        return [
+            ts for ts, name in queue.renew_completions if name == heartbeat_thread_name
+        ]
+
+    def heartbeat_calls() -> int:
+        return len(
+            [
+                call
+                for call in queue.calls_for("renew_lease")
+                if call.thread_name == heartbeat_thread_name
+            ]
+        )
+
+    def build(item: QueueItem) -> Transaction:
+        return Transaction(
+            reference=item.reference,
+            steps=[
+                _BlockingEffectStep("step-1", 1, effects, started, release),
+                _EffectStep("step-2", 2, effects),
+            ],
+            definition_identity=_IDENTITY,
+        )
+
+    summaries: list = []
+    errors: list[BaseException] = []
+    after_items: list = []
+
+    def run_worker() -> None:
+        try:
+            summaries.append(
+                _run(
+                    queue,
+                    build,
+                    db_path,
+                    after_item=lambda item, tx, err: after_items.append((item, tx, err)),
+                )
+            )
+        except BaseException as exc:  # surfaced by the assertions below
+            errors.append(exc)
+
+    worker = threading.Thread(target=run_worker)
+    worker.start()
+    try:
+        assert started.wait(timeout=5)
+        if renew_delay > 0:
+            # Stage the loss while a renewal is in flight: the fake records
+            # the call under its lock when the token is judged, before the
+            # delay. Replacing the claim after that record therefore lands
+            # (by lock order) after the judgement, during the delay.
+            baseline_starts = len(heartbeat_starts())
+            assert _wait_until(lambda: len(heartbeat_starts()) > baseline_starts, timeout=5)
+            assert _wait_until(lambda: heartbeat_calls() >= len(heartbeat_starts()), timeout=5)
+        else:
+            # Stage the loss between renewals: a renewal has completed and
+            # the next one starts one interval later.
+            baseline_completions = len(heartbeat_completions())
+            assert _wait_until(
+                lambda: len(heartbeat_completions()) > baseline_completions, timeout=5
+            )
+        judged_at_loss, loss_time = queue.replace_claim_counted(
+            item_id, "worker-b", heartbeat_thread_name
+        )
+        assert _wait_until(lambda: bool(captured and captured[0].error is not None), timeout=5)
+        detected_at = time.monotonic()
+        assert isinstance(captured[0].error, QueueLeaseLostError)
+        # Specified bound (one interval + two renew durations) plus a modest
+        # explicit scheduling allowance for the 5ms detection poll.
+        bound = interval + 2 * renew_delay + 0.75
+        assert detected_at - loss_time <= bound
+        judged_after_detection = heartbeat_calls()
+        assert judged_after_detection == judged_at_loss + 1
+        time.sleep(2 * interval + 0.05)
+        assert heartbeat_calls() == judged_after_detection
+    finally:
+        release.set()
+        worker.join(timeout=5)
+
+    assert not worker.is_alive()
+    assert errors == []
+    assert len(summaries) == 1
+    summary = summaries[0]
+    _assert_lease_lost_stop(summary, queue, after_items)
+    assert effects == ["step-1"]
+
+
+def test_LCKP_12_heartbeat_loss_wins_over_finished_step_save_failure(
+    tmp_path, monkeypatch
+) -> None:
+    db_path = tmp_path / "transactions.db"
+    effects: list[str] = []
+    started = threading.Event()
+    release = threading.Event()
+    captured = _capture_heartbeats(monkeypatch)
+    queue = FakeRemoteQueue([_item("loss-beats-save-failure")], lease_timeout=0.9)
+
+    def build(item: QueueItem) -> Transaction:
+        return Transaction(
+            reference=item.reference,
+            steps=[
+                _BlockingEffectStep("step-1", 1, effects, started, release),
+                _EffectStep("step-2", 2, effects),
+            ],
+            definition_identity=_IDENTITY,
+        )
+
+    real_save = runner_module._save_local_transaction_fenced
+    save_calls: list[int] = []
+
+    def failing_save(transaction, **kwargs):
+        save_calls.append(len(save_calls) + 1)
+        if len(save_calls) == 4:  # step_succeeded checkpoint save
+            raise RuntimeError("injected save failure")
+        return real_save(transaction, **kwargs)
+
+    monkeypatch.setattr(runner_module, "_save_local_transaction_fenced", failing_save)
+    summaries: list = []
+    errors: list[BaseException] = []
+    after_items: list = []
+
+    def run_worker() -> None:
+        try:
+            summaries.append(
+                _run(
+                    queue,
+                    build,
+                    db_path,
+                    after_item=lambda item, tx, err: after_items.append((item, tx, err)),
+                )
+            )
+        except BaseException as exc:  # surfaced by the assertions below
+            errors.append(exc)
+
+    worker = threading.Thread(target=run_worker)
+    worker.start()
+    try:
+        assert started.wait(timeout=5)
+        queue.replace_claim("loss-beats-save-failure", claimed_by="worker-b")
+        assert _wait_until(
+            lambda: bool(captured and captured[0].error is not None), timeout=5
+        )
+    finally:
+        release.set()
+        worker.join(timeout=5)
+
+    assert not worker.is_alive()
+    assert errors == []
+    assert len(summaries) == 1
+    _assert_lease_lost_stop(summaries[0], queue, after_items)
+    assert summaries[0].persistence_errors == 1
+    assert effects == ["step-1"]
+    stored = queue.get_item("loss-beats-save-failure")
+    assert stored is not None
+    loaded = load_transaction(stored.transaction_id, str(db_path), readonly=True)
+    assert [entry.event for entry in loaded.history] == [
+        HistoryEvent.TRANSACTION_STARTED,
+        HistoryEvent.STEP_STARTED,
+    ]
+    assert loaded.history[-1].step_name == "step-1"
+
+
+def test_LCKP_13_fence_at_start_checkpoint_after_lease_check_allows(
+    tmp_path, monkeypatch
+) -> None:
+    db_path = tmp_path / "transactions.db"
+    effects: list[str] = []
+    attempts: dict[str, int] = {}
+    queue = FakeRemoteQueue([_item("start-checkpoint-fence")])
+    build = _build(
+        effects,
+        attempts=attempts,
+        dying_name="step-2",
+        step_names=("step-1", "step-2", "step-3"),
+    )
+
+    with pytest.raises(KeyboardInterrupt):
+        _run(queue, build, db_path)
+    assert effects == ["step-1"]
+    stored = queue.get_item("start-checkpoint-fence")
+    assert stored is not None
+    transaction_id = stored.transaction_id
+    assert transaction_id
+    queue.expire_claim("start-checkpoint-fence")
+
+    holder: dict = {}
+    real_prepare = runner_module._prepare_resumed_transaction
+
+    def advancing_prepare(transaction, candidate_steps, **kwargs):
+        other = load_transaction(transaction.id, str(db_path), readonly=True)
+        other.state["other_worker"] = "saved"
+        save_transaction(other, str(db_path))
+        holder["rows"] = transaction_storage_snapshot(str(db_path), transaction.id)
+        return real_prepare(transaction, candidate_steps, **kwargs)
+
+    monkeypatch.setattr(
+        runner_module, "_prepare_resumed_transaction", advancing_prepare
+    )
+    after_items: list = []
+    summary = _run(
+        queue,
+        build,
+        db_path,
+        after_item=lambda item, tx, err: after_items.append((item, tx, err)),
+    )
+
+    _assert_lease_lost_stop(summary, queue, after_items)
+    assert summary.persistence_errors == 0
+    assert effects == ["step-1"]
+    assert (
+        transaction_storage_snapshot(str(db_path), transaction_id) == holder["rows"]
+    )
+
+
+class _RecordingRetrySqliteQueue(SqliteQueue):
+    """SqliteQueue that records completed items and fail() retry values."""
+
+    def __init__(self, db_path) -> None:
+        super().__init__(
+            {
+                "db_path": str(db_path),
+                "lease_timeout": 30,
+                "max_retries": 0,
+                "retry_delay": 0,
+            }
+        )
+        self.completed_items: list[str] = []
+        self.fail_retries: list[bool] = []
+
+    def complete(self, item_id, *, claimed_by, claim_token):
+        super().complete(item_id, claimed_by=claimed_by, claim_token=claim_token)
+        self.completed_items.append(item_id)
+
+    def fail(self, item_id, *, retry=True, claimed_by, claim_token):
+        outcome = super().fail(
+            item_id, retry=retry, claimed_by=claimed_by, claim_token=claim_token
+        )
+        self.fail_retries.append(retry)
+        return outcome
+
+
+@pytest.mark.parametrize(
+    "position,target_save,expected_retry,business",
+    [
+        pytest.param("first", 1, True, False, id="[LCKP-17-first]"),
+        pytest.param(
+            "transaction_started", 2, True, False, id="[LCKP-17-transaction-started]"
+        ),
+        pytest.param("step_started", 3, True, False, id="[LCKP-17-step-started]"),
+        pytest.param("step_succeeded", 4, True, False, id="[LCKP-17-step-succeeded]"),
+        pytest.param(
+            "business_step_failed", 4, False, True, id="[LCKP-17-business-step-failed]"
+        ),
+        pytest.param(
+            "transaction_completed", 5, True, False, id="[LCKP-17-transaction-completed]"
+        ),
+    ],
+)
+def test_LCKP_17_save_failure_retry_matches_sqlite_mode(
+    tmp_path, monkeypatch, position, target_save, expected_retry, business
+) -> None:
+    class _BusinessStep(Step):
+        def execute(self, ctx: ProcessContext) -> None:
+            raise BusinessException("bad data", action=self.name)
+
+    def _run_mode(mode: str):
+        mode_dir = tmp_path / mode
+        mode_dir.mkdir(parents=True, exist_ok=True)
+        tx_db_path = mode_dir / "transactions.db"
+        effects: list[str] = []
+
+        def build(item: QueueItem) -> Transaction:
+            step = (
+                _BusinessStep("step-1", 1)
+                if business
+                else _EffectStep("step-1", 1, effects)
+            )
+            return Transaction(
+                reference=item.reference,
+                steps=[step],
+                definition_identity=_IDENTITY,
+            )
+
+        if mode == "custom":
+            queue = FakeRemoteQueue([_item(f"lckp17-{position}")], max_retries=0)
+            real_save = runner_module._save_local_transaction_fenced
+            seam = "_save_local_transaction_fenced"
+        else:
+            queue = _RecordingRetrySqliteQueue(mode_dir / "queue.db")
+            queue.add(_item(f"lckp17-{position}"))
+            real_save = runner_module._save_queue_transaction_fenced
+            seam = "_save_queue_transaction_fenced"
+
+        save_calls: list[int] = []
+
+        def failing_save(transaction, **kwargs):
+            save_calls.append(len(save_calls) + 1)
+            if len(save_calls) == target_save:
+                raise RuntimeError("injected save failure")
+            return real_save(transaction, **kwargs)
+
+        monkeypatch.setattr(runner_module, seam, failing_save)
+        summary = _run(queue, build, tx_db_path)
+
+        assert save_calls == list(range(1, target_save + 1))
+        if mode == "custom":
+            fail_retries = [call.retry for call in queue.calls_for("fail")]
+            complete_count = queue.call_count("complete")
+            _assert_no_overlap(queue)
+        else:
+            fail_retries = list(queue.fail_retries)
+            complete_count = len(queue.completed_items)
+        return summary, fail_retries, complete_count
+
+    sqlite_summary, sqlite_fail_retries, sqlite_completes = _run_mode("sqlite")
+    custom_summary, custom_fail_retries, custom_completes = _run_mode("custom")
+
+    assert sqlite_fail_retries == [expected_retry]
+    assert custom_fail_retries == sqlite_fail_retries
+    assert sqlite_completes == 0
+    assert custom_completes == 0
+    for summary in (sqlite_summary, custom_summary):
+        assert summary.processed == 1
+        assert summary.completed == 0
+        assert summary.failed == 1
+        assert summary.persistence_errors == 1
+        assert summary.lease_lost == 0
+
+
+def test_LCKP_17_landed_step_save_reported_failed_retries_in_neither_mode(
+    tmp_path, monkeypatch
+) -> None:
+    def _run_mode(mode: str):
+        mode_dir = tmp_path / mode
+        mode_dir.mkdir(parents=True, exist_ok=True)
+        tx_db_path = mode_dir / "transactions.db"
+        effects: list[str] = []
+
+        def build(item: QueueItem) -> Transaction:
+            return Transaction(
+                reference=item.reference,
+                steps=[_EffectStep("step-1", 1, effects)],
+                definition_identity=_IDENTITY,
+            )
+
+        if mode == "custom":
+            queue = FakeRemoteQueue([_item("lckp17-landed")], max_retries=0)
+            real_save = runner_module._save_local_transaction_fenced
+            seam = "_save_local_transaction_fenced"
+        else:
+            queue = _RecordingRetrySqliteQueue(mode_dir / "queue.db")
+            queue.add(_item("lckp17-landed"))
+            real_save = runner_module._save_queue_transaction_fenced
+            seam = "_save_queue_transaction_fenced"
+
+        save_calls: list[int] = []
+
+        def landed_then_failing_save(transaction, **kwargs):
+            save_calls.append(len(save_calls) + 1)
+            result = real_save(transaction, **kwargs)
+            if len(save_calls) == 4:  # step_succeeded checkpoint save landed
+                raise RuntimeError("failure reported after the save landed")
+            return result
+
+        monkeypatch.setattr(runner_module, seam, landed_then_failing_save)
+        summary = _run(queue, build, tx_db_path)
+
+        if mode == "custom":
+            fail_retries = [call.retry for call in queue.calls_for("fail")]
+            complete_count = queue.call_count("complete")
+            _assert_no_overlap(queue)
+        else:
+            fail_retries = list(queue.fail_retries)
+            complete_count = len(queue.completed_items)
+        return summary, fail_retries, complete_count
+
+    sqlite_summary, sqlite_fail_retries, sqlite_completes = _run_mode("sqlite")
+    custom_summary, custom_fail_retries, custom_completes = _run_mode("custom")
+
+    assert sqlite_fail_retries == [False]
+    assert custom_fail_retries == sqlite_fail_retries
+    assert sqlite_completes == 0
+    assert custom_completes == 0
+    for summary in (sqlite_summary, custom_summary):
+        assert summary.failed == 1
+        assert summary.persistence_errors == 1
+        assert summary.lease_lost == 0

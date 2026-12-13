@@ -74,7 +74,7 @@ class FakeRemoteQueue:
         self.max_retries = max_retries
         self.lease_timeout = lease_timeout
         self.renew_delay = renew_delay
-        self._lock = threading.Lock()
+        self._lock = threading.RLock()
         self._items: list[_StoredItem] = []
         self._by_id: dict[str, _StoredItem] = {}
         self._fail_next: dict[str, list[_FailNext]] = {}
