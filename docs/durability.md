@@ -470,7 +470,11 @@ A provider used in this mode must meet all of these:
   repeated `complete()` or `fail()` with the token that already settled the
   item returns the stored outcome instead of raising.
 - Transport errors are handled by the provider's own bounded retries inside
-  its methods; the runner does not retry provider calls.
+  its methods; the runner does not retry provider calls for them. The one
+  exception is a transient SQLite lock error (`database is locked` or
+  `database is busy`) raised by `renew_lease`, `complete()`, or `fail()`: the
+  runner retries that call a bounded number of times before giving up, so a
+  SQLite-backed provider can see the same call repeated.
 - For one claim the runner calls the provider from two threads — the main
   thread and the lease heartbeat thread — and never at the same time. Calls
   for different claims, including two claims of the same item, can be
