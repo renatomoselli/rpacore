@@ -15,6 +15,7 @@ All notable user-facing changes are recorded here.
   `SqliteQueue` path. Provider obligations, failure outcomes, and lease
   guidance are documented under "Custom Queue Providers with Local
   Checkpoints". No schema change and no examples-repository update is needed.
+- Added `rpacore.testing.check_queue_provider`, a conformance kit for custom queue providers, and the `docs/extension-points.md` page listing the supported hooks; no schema change and no examples-repository update is needed.
 
 ### Changed
 

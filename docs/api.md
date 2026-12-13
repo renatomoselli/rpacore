@@ -409,6 +409,17 @@ payloads fail item decoding without quarantine or partial results; attempts and
 poison events remain independently inspectable. No attempt history is invented
 for pre-tracking rows. Storage errors propagate without repair or migration.
 
+### Testing helpers
+
+`rpacore.testing` is a public submodule for checking a custom `QueueProvider`
+before using it with `run_queue_loop`. Call
+`rpacore.testing.check_queue_provider(factory)` in a test, passing a factory
+that returns a fresh provider on each call; it returns `None` when every
+checked obligation passes and otherwise raises `AssertionError` naming each
+broken obligation. See [Extension Points](extension-points.md) for the factory
+requirements, the `local_checkpoints=False` case for providers that refuse a
+repeated settle, and the kit's limits.
+
 ## Manifest and Project Entrypoints
 
 | Symbol | Purpose | Side effects |

@@ -34,6 +34,9 @@ Start here:
 - [Release Rehearsal](release-rehearsal.md): freeze inputs, release manifest,
   required checks, examples validation, and release approval.
 - [Testing Steps](testing.md): plain pytest patterns for user-authored steps.
+- [Extension Points](extension-points.md): supported hooks for queue providers,
+  credentials, notifications, transition sinks, and runner callbacks, and the
+  queue-provider conformance kit.
 - [Public Submodule Policy](public-submodules.md): supported import boundary for
   application code.
 - [Migrating from v0.2 to v0.3](v0.3-migration.md): breaking vocabulary,

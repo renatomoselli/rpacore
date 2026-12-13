@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import ast
+import re
 import subprocess
 import sys
 import uuid
@@ -1685,3 +1686,27 @@ def test_PCK_23_non_callable_probe_skips_due_probe(_pck_case) -> None:
     assert check_queue_provider(factory) is None
 
     assert factory.calls == 1 + 18
+
+
+@_requirement("PCK-25-smoke-pinned")
+def test_PCK_25_installed_wheel_smoke_runs_conformance_kit(_pck_case) -> None:
+    source = (_REPO_ROOT / "scripts" / "validate_installed_wheel.py").read_text(
+        encoding="utf-8"
+    )
+
+    assert "from rpacore.testing import check_queue_provider" in source
+    assert "rpacore.testing" in source
+    assert "check_queue_provider" in source
+    assert "local_checkpoints=False" in source
+    assert '"retry_delay": 0' in source
+    assert "Installed queue provider conformance kit passed" in source
+
+
+@_requirement("PCK-20-page-examples-compile")
+def test_PCK_20_extension_points_python_blocks_compile(_pck_case) -> None:
+    page = (_REPO_ROOT / "docs" / "extension-points.md").read_text(encoding="utf-8")
+    blocks = re.findall(r"```python\n(.*?)```", page, flags=re.DOTALL)
+
+    assert blocks
+    for block in blocks:
+        compile(block, "docs/extension-points.md", "exec")

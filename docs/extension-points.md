@@ -1,0 +1,194 @@
+# Extension Points
+
+This page lists the hooks an application can supply to rpacore. Each hook is
+explicit Python supplied by your code; there is no generic event bus. See the
+[Extension and Event API Decision](durability.md#extension-and-event-api-decision)
+for why that surface stays narrow.
+
+An external scheduler or orchestrator can drive rpacore without rpacore owning
+that scheduling process: work is enqueued through a queue provider, and a
+worker process invokes `run_queue_loop` again when it is next started. One
+invocation drains the items that are currently eligible and returns; it does
+not wait in-process for delayed items.
+
+## Custom queue providers
+
+`QueueProvider` is the protocol a queue backend implements, and `SqliteQueue`
+is the shipped implementation. The runner calls it while draining a queue:
+`next_item` claims work, `bind_transaction` and `renew_lease` maintain the
+claim, and `complete` or `fail` settles it. An application, or an external
+scheduler or orchestrator on its behalf, can also call `add` to enqueue work
+for a worker to claim later.
+
+The provider owns errors raised by its own methods, including retries for its
+own transport. How the runner treats those errors is documented in the
+[Runner Failure Policy](durability.md#runner-failure-policy) and, for local
+checkpoints, in
+[Custom Queue Providers with Local Checkpoints](durability.md#custom-queue-providers-with-local-checkpoints).
+That section states the provider obligations; this page does not restate them.
+
+The worker id passed to `next_item` comes back as `claimed_by` on the
+delivered item. The runner then passes that `claimed_by`, together with the
+item's `claim_token`, to every later provider call for that claim.
+
+A provider may expose a `lease_timeout` attribute, in seconds, to say how long
+a claim is kept; see the
+[lease timing](durability.md#lease-timing) guidance. The conformance kit does
+not test lease expiry or concurrency, and it cannot move a provider's clock.
+
+### Optional `has_due_item`
+
+A provider may define `has_due_item(self) -> bool`. It returns `True` exactly
+when `next_item` would deliver an item if called now, and `False` otherwise.
+A delayed item that `next_item` would not yet deliver therefore does not
+count. The probe is read-only: it must not claim an item, change any claim
+token, or change any lease. It returns a `bool`.
+
+The probe is optional. Providers without it keep working, and nothing in
+rpacore calls it yet.
+
+### Checking a provider with the conformance kit
+
+Run `rpacore.testing.check_queue_provider` against your provider before using
+it for real work:
+
+```python
+from rpacore.testing import check_queue_provider
+
+
+def make_provider():
+    return MyQueue(...)  # a new, empty provider on every call
+
+
+def test_queue_provider_conformance():
+    check_queue_provider(make_provider)
+```
+
+Each factory call must return a new, empty provider that allows at least one
+retry, redelivers a retried item at once, and keeps a claim for at least 30
+seconds.
+
+By default the kit also checks that a repeated settle with the token that
+settled an item returns the stored outcome. Providers such as `SqliteQueue`
+that refuse a repeated settle instead need `local_checkpoints=False`:
+
+```python
+check_queue_provider(make_provider, local_checkpoints=False)
+```
+
+After an item has been claimed again, a repeated settle is read differently.
+A superseded `fail()` may raise `QueueLeaseLostError` or return the outcome
+the first claim settled with, and it must not end the current claim.
+`bind_transaction`, `renew_lease`, and `complete` called with a superseded
+claim must raise `QueueLeaseLostError`.
+
+## `CredentialProvider`
+
+`CredentialProvider.get(name)` runs when your step or other calling code asks
+for a named credential, for example through `ctx.credentials.get(name)` during
+execution. Provider construction itself reads no secret. Use the shipped
+providers, or your own backed by your secret store, when your steps need
+credentials that are not kept in configuration.
+
+Your calling code owns handling errors from `get`; a provider raises its own
+lookup failures for the caller to handle. See
+[Credentials, Logging, Reports, and Notifications](api.md#credentials-logging-reports-and-notifications)
+and
+[Credential selection in existing projects](config.md#credential-selection-in-existing-projects).
+
+## `Notifier`
+
+A `Notifier` implements `send(report)`. `run_queue_loop` sends each item's
+report through the configured notifiers after the transaction runs, and an
+application can also call `send` or `dispatch` directly. Use the shipped
+notifiers, or your own, to forward a report to your mail, webhook, or other
+notification backend.
+
+A direct `send` caller owns errors that `send` raises. Through `dispatch` or
+`run_queue_loop`, ordinary notifier failures are contained as documented in
+[Credentials, Logging, Reports, and Notifications](api.md#credentials-logging-reports-and-notifications)
+and the [Runner Failure Policy](durability.md#runner-failure-policy).
+
+## `Engine.run` `transition_sink`
+
+`transition_sink` is an optional `Engine.run` argument. The callable it names
+receives one `ExecutionTransition` after each lifecycle change, before the
+matching checkpoint. Use it to send those facts to your own logs, metrics, or
+audit store; rpacore performs no I/O in the sink itself.
+
+The sink callable owns its errors: if it raises, the exception propagates as
+documented in the
+[Execution transition sink](api.md#execution-transition-sink) section.
+`run_queue_loop` does not take a `transition_sink` yet, so queue runs do not
+emit through this hook.
+
+## `run_queue_loop` arguments
+
+These arguments are supplied by the calling application for one invocation of
+`run_queue_loop`. An external scheduler or orchestrator starts the worker
+invocation; it does not call these hooks across a process boundary. Error
+handling for the runner-owned dispositions is summarized in the
+[Runner Failure Policy](durability.md#runner-failure-policy).
+
+### `build_transaction`
+
+The runner calls `build_transaction(item)` after claiming an item, to build
+the `Transaction` the engine runs for it. Use it to map the item's reference
+and payload to your steps, arguments, and definition identity.
+
+Your callable owns the errors it raises. The runner turns them into the queue
+outcome documented in the
+[Runner Failure Policy](durability.md#runner-failure-policy).
+
+### `after_item`
+
+The runner calls `after_item(item, transaction, error)` once per ordinary item
+outcome, after execution, checkpointing, reporting, and notification dispatch,
+and before the final queue transition. Use it to observe or record that
+item's outcome in your own systems.
+
+Your callback owns its side effects and ordinary errors, which the runner
+contains without changing the intended queue transition. See the
+[Runner Failure Policy](durability.md#runner-failure-policy), including the
+fatal-signal cases that still propagate.
+
+### `on_finish`
+
+The runner calls `on_finish(summary)` exactly once after the loop exits,
+including on an empty queue. Use it to record the run summary in the worker
+process, for example by logging it or writing it where the invoking scheduler
+or orchestrator reads results.
+
+Your callback owns its side effects. Ordinary `on_finish` errors are logged
+and swallowed by the runner, as documented in the
+[Runner Failure Policy](durability.md#runner-failure-policy).
+
+### `resource_scope`
+
+The runner enters `resource_scope` before claiming any item and exits it
+after processing. Resources it yields are copied into each item's context.
+Use it to open shared resources once per invocation and close them paired
+with that opening.
+
+Your scope owns its setup and cleanup errors. Setup failures stop the run
+before any claim, and cleanup failures propagate after queue outcomes already
+decided, as documented in the
+[Runner Failure Policy](durability.md#runner-failure-policy).
+
+### `stop_event`
+
+`stop_event` is a `threading.Event` the runner checks before claiming the
+next item. The item already in flight finishes normally. A signal handler or
+another thread in the worker process can set it to stop claiming gracefully;
+an external scheduler or orchestrator controls the worker process that owns
+the event. The caller owns creating and setting the event; the runner only
+reads it.
+
+## Compatibility
+
+These hooks follow the compatibility policy in [SUPPORT.md](../SUPPORT.md).
+There is no integrator-specific contract for any particular scheduler,
+orchestrator, queue backend, or notification backend: integrations built on
+these hooks are user code, and the conformance kit's checks are the guarantee
+for a custom queue provider rather than a promise about a specific system's
+behavior.

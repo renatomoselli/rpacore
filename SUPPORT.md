@@ -29,6 +29,15 @@ third-party systems. Issues in user-authored automation code, third-party
 websites, desktop applications, credentials, network services, or optional
 libraries may be redirected when they are outside the framework boundary.
 
+Integrations built on extension points are user code. See
+[Extension Points](docs/extension-points.md) for the supported hooks. A
+framework bug report must reproduce with the conformance kit
+(`rpacore.testing.check_queue_provider`) or a minimal case before it is
+treated as a framework bug. The kit's checks are the conformance guarantee for
+a custom queue provider, not a frozen integrator API: they check the
+documented obligations, without promising any particular integrator system's
+behavior.
+
 ## Compatibility Policy
 
 Before v1.0, compatibility is still conservative: documented public APIs,

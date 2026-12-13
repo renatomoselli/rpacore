@@ -145,6 +145,7 @@ from rpacore import (
     ReportRecord,
     RetryDisposition,
     Step,
+    SqliteQueue,
     Status,
     SystemException,
     Transaction,
@@ -319,6 +320,17 @@ log_payload = json.loads(log_stream.getvalue())
 assert log_payload["log_format_version"] == 3
 assert log_payload["event"] == "rpacore.wheel.log.proof"
 assert log_payload["attributes"]["transaction_id"] == "installed-wheel-log"
+
+from rpacore.testing import check_queue_provider
+
+conformance_counter = 0
+def conformance_provider():
+    global conformance_counter
+    conformance_counter += 1
+    return SqliteQueue({{"db_path": "conformance-queue-" + str(conformance_counter) + ".db", "retry_delay": 0}})
+
+check_queue_provider(conformance_provider, local_checkpoints=False)
+print("Installed queue provider conformance kit passed")
 print(rpacore.__version__)
 print(f"Python {{platform.python_version()}}; SQLite {{sqlite3.sqlite_version}}")
 """

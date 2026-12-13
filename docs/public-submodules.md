@@ -20,3 +20,9 @@ Queue inspection follows the same boundary: import `QueuePage`, `get_queue_item`
 `rpacore`. The `_queue_read` and `_queue_cli` modules are private implementation
 details. Delivery timing in `_queue_retry` is private as well; applications use
 `SqliteQueue` settings and the top-level `QueueItem.available_at` field.
+
+`rpacore.testing` is a public submodule even though it is not re-exported from
+the top-level package. Import `check_queue_provider` from `rpacore.testing` to
+check a custom `QueueProvider` against the obligations `run_queue_loop` relies
+on; see [Testing helpers](api.md#testing-helpers) and
+[Extension Points](extension-points.md).
