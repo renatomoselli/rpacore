@@ -10,7 +10,13 @@ from pathlib import Path
 
 import pytest
 
-from rpacore.queue import QueueItem, QueueLeaseLostError, QueueStatus
+from rpacore.queue import (
+    QueueAttemptOutcome,
+    QueueItem,
+    QueueLeaseLostError,
+    QueueStatus,
+    SqliteQueue,
+)
 from rpacore.testing import check_queue_provider
 from tests.fake_remote_queue import FakeRemoteQueue
 
@@ -42,14 +48,26 @@ def test_PCK_01_correct_provider_passes_and_factory_call_count(_pck_case) -> Non
     assert check_queue_provider(factory) is None
 
     # One call for the `methods` check plus one per case that runs
-    # (S2: 8 always cases - 2 claim, exclusive, renew, new-token, 2 binding-kept, binding-per-item).
-    assert factory.calls == 1 + 8
+    # (S3: 18 always cases - 8 through binding-per-item, 4 stale-claim-refused,
+    # 3 settle, 3 repeat-settle).
+    assert factory.calls == 1 + 18
     assert len({id(instance) for instance in factory.instances}) == factory.calls
 
 
 @_requirement("PCK-01-max-retries")
 def test_PCK_01_correct_provider_with_one_retry_passes(_pck_case) -> None:
     assert check_queue_provider(lambda: FakeRemoteQueue(max_retries=1)) is None
+
+
+def _is_current_claim(queue, item_id, claimed_by, claim_token) -> bool:
+    """True when ``claim_token``/``claimed_by`` match the item's stored current claim."""
+    stored = queue.get_item(item_id)
+    return (
+        stored is not None
+        and stored.status is QueueStatus.IN_PROGRESS
+        and stored.claimed_by == claimed_by
+        and stored.claim_token == claim_token
+    )
 
 
 class _TwoObligationDefectsQueue(FakeRemoteQueue):
@@ -61,7 +79,13 @@ class _TwoObligationDefectsQueue(FakeRemoteQueue):
         )
 
     def bind_transaction(self, item_id, transaction_id, *, claimed_by, claim_token):
-        return None
+        # Stores nothing for a current claim; a superseded claim still
+        # gets QueueLeaseLostError from the fake, so only binding-kept fails.
+        if _is_current_claim(self, item_id, claimed_by, claim_token):
+            return None
+        return super().bind_transaction(
+            item_id, transaction_id, claimed_by=claimed_by, claim_token=claim_token
+        )
 
 
 @_requirement("PCK-02")
@@ -308,7 +332,13 @@ def test_PCK_10_renew_lease_on_current_claim_fails_renew_current(_pck_case) -> N
 
 class _RenewRaisesRuntimeErrorQueue(FakeRemoteQueue):
     def renew_lease(self, item_id, *, claimed_by, claim_token):
-        raise RuntimeError("boom\nwith\tlines")
+        # Only a current claim raises, so the stale-renew case still sees
+        # QueueLeaseLostError and only renew-current fails.
+        if _is_current_claim(self, item_id, claimed_by, claim_token):
+            raise RuntimeError("boom\nwith\tlines")
+        return super().renew_lease(
+            item_id, claimed_by=claimed_by, claim_token=claim_token
+        )
 
 
 @_requirement("PCK-10-runtime-error")
@@ -423,10 +453,14 @@ def test_PCK_09_same_object_redelivery_with_new_token_passes(_pck_case) -> None:
 
 
 class _BindStoresNothingQueue(FakeRemoteQueue):
-    """`bind_transaction` stores nothing."""
+    """`bind_transaction` stores nothing for a current claim."""
 
     def bind_transaction(self, item_id, transaction_id, *, claimed_by, claim_token):
-        return None
+        if _is_current_claim(self, item_id, claimed_by, claim_token):
+            return None
+        return super().bind_transaction(
+            item_id, transaction_id, claimed_by=claimed_by, claim_token=claim_token
+        )
 
 
 class _BindClearsOtherBindingsQueue(FakeRemoteQueue):
@@ -642,7 +676,13 @@ class _BindRaisesRuntimeErrorQueue(_HandsOutClaimedItemQueue):
     """
 
     def bind_transaction(self, item_id, transaction_id, *, claimed_by, claim_token):
-        raise RuntimeError("boom\nwith lines")
+        # Only a current claim raises, so the stale-bind case still sees
+        # QueueLeaseLostError and no stale-claim-refused line appears.
+        if _is_current_claim(self, item_id, claimed_by, claim_token):
+            raise RuntimeError("boom\nwith lines")
+        return super().bind_transaction(
+            item_id, transaction_id, claimed_by=claimed_by, claim_token=claim_token
+        )
 
 
 @_requirement("PCK-06-runtime-error")
@@ -726,3 +766,586 @@ def test_PCK_17_testing_module_imports_only_stdlib_and_rpacore(_pck_case) -> Non
         for name in names:
             top_level = name.split(".")[0]
             assert top_level == "rpacore" or top_level in sys.stdlib_module_names, name
+
+
+@_requirement("PCK-03")
+def test_PCK_03_sqlite_queue_passes_without_local_checkpoints(_pck_case, tmp_path) -> None:
+    count = 0
+
+    def factory():
+        nonlocal count
+        count += 1
+        return SqliteQueue(
+            {"db_path": str(tmp_path / f"q{count}.db"), "retry_delay": 0}
+        )
+
+    assert check_queue_provider(factory, local_checkpoints=False) is None
+
+    with pytest.raises(AssertionError) as excinfo:
+        check_queue_provider(factory)
+
+    lines = str(excinfo.value).splitlines()
+    assert lines[0] == "queue provider broke 1 conformance obligation(s):"
+    assert len(lines) == 2
+    assert lines[1].startswith("repeat-settle:")
+    for label in ("complete", "fail(retry=False)", "fail(retry=True)"):
+        assert label in lines[1]
+    assert (
+        lines[1].index("complete")
+        < lines[1].index("fail(retry=False)")
+        < lines[1].index("fail(retry=True)")
+    )
+    assert "QueueLeaseLostError" in lines[1]
+
+
+class _AcceptsIssuedTokenMixin:
+    """Return the stored item's current claim when the token supplied is superseded."""
+
+    def _current_claim_for_superseded_token(self, item_id, claim_token):
+        stored = self.get_item(item_id)
+        if (
+            stored is not None
+            and stored.status is QueueStatus.IN_PROGRESS
+            and stored.claim_token
+            and claim_token != stored.claim_token
+        ):
+            return stored.claimed_by, stored.claim_token
+        return None
+
+
+class _StaleBindAcceptedQueue(_AcceptsIssuedTokenMixin, FakeRemoteQueue):
+    def bind_transaction(self, item_id, transaction_id, *, claimed_by, claim_token):
+        current = self._current_claim_for_superseded_token(item_id, claim_token)
+        if current is not None:
+            return super().bind_transaction(
+                item_id, transaction_id, claimed_by=current[0], claim_token=current[1]
+            )
+        return super().bind_transaction(
+            item_id, transaction_id, claimed_by=claimed_by, claim_token=claim_token
+        )
+
+
+class _StaleRenewAcceptedQueue(_AcceptsIssuedTokenMixin, FakeRemoteQueue):
+    def renew_lease(self, item_id, *, claimed_by, claim_token):
+        current = self._current_claim_for_superseded_token(item_id, claim_token)
+        if current is not None:
+            return super().renew_lease(
+                item_id, claimed_by=current[0], claim_token=current[1]
+            )
+        return super().renew_lease(
+            item_id, claimed_by=claimed_by, claim_token=claim_token
+        )
+
+
+class _StaleCompleteAcceptedQueue(_AcceptsIssuedTokenMixin, FakeRemoteQueue):
+    def complete(self, item_id, *, claimed_by, claim_token):
+        current = self._current_claim_for_superseded_token(item_id, claim_token)
+        if current is not None:
+            return super().complete(
+                item_id, claimed_by=current[0], claim_token=current[1]
+            )
+        return super().complete(
+            item_id, claimed_by=claimed_by, claim_token=claim_token
+        )
+
+
+class _StaleFailAcceptedQueue(_AcceptsIssuedTokenMixin, FakeRemoteQueue):
+    """A superseded `fail` is applied with the current claim, ending it."""
+
+    def fail(self, item_id, *, retry=True, claimed_by, claim_token):
+        current = self._current_claim_for_superseded_token(item_id, claim_token)
+        if current is not None:
+            return super().fail(
+                item_id, retry=retry, claimed_by=current[0], claim_token=current[1]
+            )
+        return super().fail(
+            item_id, retry=retry, claimed_by=claimed_by, claim_token=claim_token
+        )
+
+
+@pytest.mark.parametrize(
+    "queue_cls,method",
+    [
+        pytest.param(_StaleBindAcceptedQueue, "bind_transaction", id="[PCK-13-bind_transaction]"),
+        pytest.param(_StaleRenewAcceptedQueue, "renew_lease", id="[PCK-13-renew_lease]"),
+        pytest.param(_StaleCompleteAcceptedQueue, "complete", id="[PCK-13-complete]"),
+        pytest.param(_StaleFailAcceptedQueue, "fail", id="[PCK-13-fail]"),
+    ],
+)
+def test_PCK_13_superseded_token_accepted_fails_stale_claim_refused(queue_cls, method) -> None:
+    with pytest.raises(AssertionError) as excinfo:
+        check_queue_provider(lambda: queue_cls())
+
+    lines = str(excinfo.value).splitlines()
+    assert lines[0] == "queue provider broke 1 conformance obligation(s):"
+    assert len(lines) == 2
+    assert lines[1].startswith("stale-claim-refused:")
+    assert method in lines[1]
+
+
+class _RememberedSettledOutcomeQueue(FakeRemoteQueue):
+    """`fail` with a settled token returns its stored outcome without applying it."""
+
+    def __init__(self, *args, **kwargs) -> None:
+        super().__init__(*args, **kwargs)
+        self._settled_outcomes: dict[str, QueueAttemptOutcome] = {}
+
+    def complete(self, item_id, *, claimed_by, claim_token):
+        result = super().complete(
+            item_id, claimed_by=claimed_by, claim_token=claim_token
+        )
+        self._settled_outcomes[claim_token] = QueueAttemptOutcome.SUCCESSFUL
+        return result
+
+    def fail(self, item_id, *, retry=True, claimed_by, claim_token):
+        if claim_token in self._settled_outcomes and not _is_current_claim(
+            self, item_id, claimed_by, claim_token
+        ):
+            return self._settled_outcomes[claim_token]
+        outcome = super().fail(
+            item_id, retry=retry, claimed_by=claimed_by, claim_token=claim_token
+        )
+        self._settled_outcomes[claim_token] = outcome
+        return outcome
+
+
+@_requirement("PCK-13-stored-outcome")
+def test_PCK_13_stored_outcome_for_superseded_fail_passes(_pck_case) -> None:
+    assert check_queue_provider(lambda: _RememberedSettledOutcomeQueue()) is None
+
+
+class _CompleteLeavesItemPendingQueue(FakeRemoteQueue):
+    """`complete` settles, then the stored item goes back to pending."""
+
+    def complete(self, item_id, *, claimed_by, claim_token):
+        super().complete(item_id, claimed_by=claimed_by, claim_token=claim_token)
+        entry = self._by_id[item_id]
+        entry.item.status = QueueStatus.PENDING
+        entry.item.claimed_by = ""
+        entry.item.claimed_at = None
+        entry.item.claim_token = ""
+        # The settled token/outcome is kept, so a repeated complete still passes.
+
+
+class _FailRetryReturnsFailedQueue(FakeRemoteQueue):
+    def fail(self, item_id, *, retry=True, claimed_by, claim_token):
+        outcome = super().fail(
+            item_id, retry=retry, claimed_by=claimed_by, claim_token=claim_token
+        )
+        if retry:
+            return QueueAttemptOutcome.FAILED
+        return outcome
+
+
+class _FailRetryNeverRedeliversQueue(FakeRemoteQueue):
+    """`fail(retry=True)` returns RETRY_SCHEDULED but settles the item as failed."""
+
+    def fail(self, item_id, *, retry=True, claimed_by, claim_token):
+        if retry:
+            super().fail(
+                item_id, retry=False, claimed_by=claimed_by, claim_token=claim_token
+            )
+            return QueueAttemptOutcome.RETRY_SCHEDULED
+        return super().fail(
+            item_id, retry=retry, claimed_by=claimed_by, claim_token=claim_token
+        )
+
+
+class _FailNoRetryLeavesPendingQueue(FakeRemoteQueue):
+    def fail(self, item_id, *, retry=True, claimed_by, claim_token):
+        if not retry:
+            # Delegated outcome is discarded: only the pending branch is wrong.
+            super().fail(
+                item_id, retry=True, claimed_by=claimed_by, claim_token=claim_token
+            )
+            return QueueAttemptOutcome.FAILED
+        return super().fail(
+            item_id, retry=retry, claimed_by=claimed_by, claim_token=claim_token
+        )
+
+
+class _FailNoRetryReturnsRetryScheduledQueue(FakeRemoteQueue):
+    def fail(self, item_id, *, retry=True, claimed_by, claim_token):
+        outcome = super().fail(
+            item_id, retry=retry, claimed_by=claimed_by, claim_token=claim_token
+        )
+        if not retry:
+            return QueueAttemptOutcome.RETRY_SCHEDULED
+        return outcome
+
+
+class _FailReturnsNoneQueue(FakeRemoteQueue):
+    def fail(self, item_id, *, retry=True, claimed_by, claim_token):
+        super().fail(
+            item_id, retry=retry, claimed_by=claimed_by, claim_token=claim_token
+        )
+        return None
+
+
+@pytest.mark.parametrize(
+    "queue_cls,label",
+    [
+        pytest.param(
+            _CompleteLeavesItemPendingQueue, "complete", id="[PCK-14-complete-pending]"
+        ),
+        pytest.param(
+            _FailRetryReturnsFailedQueue,
+            "fail(retry=True)",
+            id="[PCK-14-fail-retry-returns-failed]",
+        ),
+        pytest.param(
+            _FailRetryNeverRedeliversQueue,
+            "fail(retry=True)",
+            id="[PCK-14-fail-retry-never-redelivers]",
+        ),
+        pytest.param(
+            _FailNoRetryLeavesPendingQueue,
+            "fail(retry=False)",
+            id="[PCK-14-fail-no-retry-pending]",
+        ),
+        pytest.param(
+            _FailNoRetryReturnsRetryScheduledQueue,
+            "fail(retry=False)",
+            id="[PCK-14-fail-no-retry-returns-retry]",
+        ),
+    ],
+)
+def test_PCK_14_bad_settle_fails_settle_only(queue_cls, label) -> None:
+    with pytest.raises(AssertionError) as excinfo:
+        check_queue_provider(lambda: queue_cls())
+
+    lines = str(excinfo.value).splitlines()
+    assert lines[0] == "queue provider broke 1 conformance obligation(s):"
+    assert len(lines) == 2
+    assert lines[1].startswith("settle:")
+    assert label in lines[1]
+
+
+@_requirement("PCK-14-fail-returns-none")
+def test_PCK_14_fail_returning_none_passes(_pck_case) -> None:
+    assert check_queue_provider(lambda: _FailReturnsNoneQueue()) is None
+
+
+class _RepeatSettleRefusedQueue(FakeRemoteQueue):
+    """A repeated settle with a settled token raises QueueLeaseLostError."""
+
+    def __init__(self, *args, **kwargs) -> None:
+        super().__init__(*args, **kwargs)
+        self._settled_tokens: set[str] = set()
+
+    def complete(self, item_id, *, claimed_by, claim_token):
+        if claim_token in self._settled_tokens:
+            raise QueueLeaseLostError(
+                f"Queue item {item_id!r} is no longer claimed by {claimed_by!r}"
+            )
+        super().complete(item_id, claimed_by=claimed_by, claim_token=claim_token)
+        self._settled_tokens.add(claim_token)
+
+    def fail(self, item_id, *, retry=True, claimed_by, claim_token):
+        if claim_token in self._settled_tokens:
+            raise QueueLeaseLostError(
+                f"Queue item {item_id!r} is no longer claimed by {claimed_by!r}"
+            )
+        outcome = super().fail(
+            item_id, retry=retry, claimed_by=claimed_by, claim_token=claim_token
+        )
+        self._settled_tokens.add(claim_token)
+        return outcome
+
+
+@_requirement("PCK-15-repeat-refused")
+def test_PCK_15_repeat_settle_refused_fails_repeat_settle_only(_pck_case) -> None:
+    with pytest.raises(AssertionError) as excinfo:
+        check_queue_provider(lambda: _RepeatSettleRefusedQueue())
+
+    lines = str(excinfo.value).splitlines()
+    assert lines[0] == "queue provider broke 1 conformance obligation(s):"
+    assert len(lines) == 2
+    assert lines[1].startswith("repeat-settle:")
+    for label in ("complete", "fail(retry=False)", "fail(retry=True)"):
+        assert label in lines[1]
+
+    assert (
+        check_queue_provider(
+            lambda: _RepeatSettleRefusedQueue(), local_checkpoints=False
+        )
+        is None
+    )
+
+
+@_requirement("PCK-16")
+def test_PCK_16_kit_creates_no_files_and_calls_only_factory_providers(
+    _pck_case, tmp_path, monkeypatch
+) -> None:
+    factory = _RecordingFactory(lambda: FakeRemoteQueue())
+
+    monkeypatch.chdir(tmp_path)
+    assert check_queue_provider(factory) is None
+
+    assert list(tmp_path.iterdir()) == []
+    assert factory.calls == len(factory.instances)
+    assert len({id(instance) for instance in factory.instances}) == factory.calls
+    assert factory.instances[0].calls == []
+    assert all(len(instance.calls) >= 1 for instance in factory.instances[1:])
+    assert sum(len(instance.calls) for instance in factory.instances) > 0
+
+
+class _StaleFailReturnsDifferentOutcomeQueue(FakeRemoteQueue):
+    """A superseded `fail` returns FAILED without applying anything."""
+
+    def fail(self, item_id, *, retry=True, claimed_by, claim_token):
+        stored = self.get_item(item_id)
+        if (
+            stored is not None
+            and stored.status is QueueStatus.IN_PROGRESS
+            and stored.claim_token
+            and claim_token != stored.claim_token
+        ):
+            return QueueAttemptOutcome.FAILED
+        return super().fail(
+            item_id, retry=retry, claimed_by=claimed_by, claim_token=claim_token
+        )
+
+
+@_requirement("PCK-13-fail-outcome-mismatch")
+def test_PCK_13_superseded_fail_outcome_mismatch_fails_stale_only(_pck_case) -> None:
+    with pytest.raises(AssertionError) as excinfo:
+        check_queue_provider(lambda: _StaleFailReturnsDifferentOutcomeQueue())
+
+    lines = str(excinfo.value).splitlines()
+    assert lines[0] == "queue provider broke 1 conformance obligation(s):"
+    assert len(lines) == 2
+    assert lines[1].startswith("stale-claim-refused:")
+    assert "fail:" in lines[1]
+    assert "other than the first claim's settled outcome" in lines[1]
+    assert "ended the current claim" not in lines[1]
+
+
+class _StaleFailEndsClaimThenRaisesQueue(FakeRemoteQueue):
+    """A superseded `fail` ends the current claim, then raises QueueLeaseLostError."""
+
+    def fail(self, item_id, *, retry=True, claimed_by, claim_token):
+        stored = self.get_item(item_id)
+        if (
+            stored is not None
+            and stored.status is QueueStatus.IN_PROGRESS
+            and stored.claim_token
+            and claim_token != stored.claim_token
+        ):
+            super().fail(
+                item_id,
+                retry=retry,
+                claimed_by=stored.claimed_by,
+                claim_token=stored.claim_token,
+            )
+            raise QueueLeaseLostError(
+                f"Queue item {item_id!r} is no longer claimed by {claimed_by!r}"
+            )
+        return super().fail(
+            item_id, retry=retry, claimed_by=claimed_by, claim_token=claim_token
+        )
+
+
+@_requirement("PCK-13-fail-ends-claim-then-raises")
+def test_PCK_13_superseded_fail_ending_claim_fails_stale_only(_pck_case) -> None:
+    with pytest.raises(AssertionError) as excinfo:
+        check_queue_provider(lambda: _StaleFailEndsClaimThenRaisesQueue())
+
+    lines = str(excinfo.value).splitlines()
+    assert lines[0] == "queue provider broke 1 conformance obligation(s):"
+    assert len(lines) == 2
+    assert lines[1].startswith("stale-claim-refused:")
+    assert "fail:" in lines[1]
+    assert "ended the current claim" in lines[1]
+
+
+class _StoredTokenRepeatsOnRedeliveryQueue(FakeRemoteQueue):
+    """The stored claim token is reset to the first token on redelivery."""
+
+    def __init__(self, *args, **kwargs) -> None:
+        super().__init__(*args, **kwargs)
+        self._first_tokens: dict[str, str] = {}
+
+    def next_item(self, worker_id: str = ""):
+        item = super().next_item(worker_id)
+        if item is None:
+            return None
+        first_token = self._first_tokens.setdefault(item.id, item.claim_token)
+        if item.claim_token != first_token:
+            self._by_id[item.id].item.claim_token = first_token
+            item.claim_token = first_token
+        return item
+
+
+@_requirement("PCK-09-stored-token-repeats")
+def test_PCK_09_stored_token_repeating_fails_new_claim_token_only(_pck_case) -> None:
+    with pytest.raises(AssertionError) as excinfo:
+        check_queue_provider(lambda: _StoredTokenRepeatsOnRedeliveryQueue())
+
+    message = str(excinfo.value)
+    lines = message.splitlines()
+    assert lines[0] == "queue provider broke 1 conformance obligation(s):"
+    assert len(lines) == 2
+    assert lines[1].startswith("new-claim-token:")
+    assert "redelivery" in lines[1]
+    assert "stale-claim-refused:" not in message
+
+
+class _InvalidTokenStaleAcceptedQueue(FakeRemoteQueue):
+    """Stored token becomes "" on redelivery; superseded bind/renew/complete are
+    accepted silently, and a superseded `fail` returns the first settled outcome."""
+
+    def __init__(self, *args, **kwargs) -> None:
+        super().__init__(*args, **kwargs)
+        self._first_tokens: dict[str, str] = {}
+        self._settled_outcomes: dict[str, QueueAttemptOutcome] = {}
+
+    def _is_superseded(self, item_id, claim_token) -> bool:
+        stored = self.get_item(item_id)
+        return (
+            stored is not None
+            and stored.status is QueueStatus.IN_PROGRESS
+            and claim_token != stored.claim_token
+        )
+
+    def next_item(self, worker_id: str = ""):
+        item = super().next_item(worker_id)
+        if item is None:
+            return None
+        first_token = self._first_tokens.setdefault(item.id, item.claim_token)
+        if item.claim_token != first_token:
+            self._by_id[item.id].item.claim_token = ""
+            item.claim_token = ""
+        return item
+
+    def bind_transaction(self, item_id, transaction_id, *, claimed_by, claim_token):
+        if self._is_superseded(item_id, claim_token):
+            return None
+        return super().bind_transaction(
+            item_id, transaction_id, claimed_by=claimed_by, claim_token=claim_token
+        )
+
+    def renew_lease(self, item_id, *, claimed_by, claim_token):
+        if self._is_superseded(item_id, claim_token):
+            return None
+        return super().renew_lease(
+            item_id, claimed_by=claimed_by, claim_token=claim_token
+        )
+
+    def complete(self, item_id, *, claimed_by, claim_token):
+        if self._is_superseded(item_id, claim_token):
+            return None
+        return super().complete(
+            item_id, claimed_by=claimed_by, claim_token=claim_token
+        )
+
+    def fail(self, item_id, *, retry=True, claimed_by, claim_token):
+        if claim_token in self._settled_outcomes and self._is_superseded(
+            item_id, claim_token
+        ):
+            return self._settled_outcomes[claim_token]
+        outcome = super().fail(
+            item_id, retry=retry, claimed_by=claimed_by, claim_token=claim_token
+        )
+        self._settled_outcomes[claim_token] = outcome
+        return outcome
+
+
+@_requirement("PCK-13-invalid-token-stale")
+def test_PCK_13_invalid_redelivered_token_still_checked_for_stale(_pck_case) -> None:
+    with pytest.raises(AssertionError) as excinfo:
+        check_queue_provider(lambda: _InvalidTokenStaleAcceptedQueue())
+
+    lines = str(excinfo.value).splitlines()
+    assert lines[0] == "queue provider broke 2 conformance obligation(s):"
+    assert len(lines) == 3
+    assert lines[1].startswith("new-claim-token:")
+    assert "redelivery" in lines[1]
+    assert lines[2].startswith("stale-claim-refused:")
+    for label in ("bind_transaction", "renew_lease", "complete"):
+        assert label in lines[2]
+    assert "fail:" not in lines[2]
+
+
+class _RepeatFailDifferentOutcomeQueue(FakeRemoteQueue):
+    """Second `fail` with a settled token (before any new claim) returns the opposite outcome."""
+
+    def __init__(self, *args, **kwargs) -> None:
+        super().__init__(*args, **kwargs)
+        self._settled_tokens: set[str] = set()
+
+    def fail(self, item_id, *, retry=True, claimed_by, claim_token):
+        stored = self.get_item(item_id)
+        if (
+            claim_token in self._settled_tokens
+            and stored is not None
+            and stored.status is not QueueStatus.IN_PROGRESS
+        ):
+            return (
+                QueueAttemptOutcome.FAILED
+                if retry
+                else QueueAttemptOutcome.RETRY_SCHEDULED
+            )
+        outcome = super().fail(
+            item_id, retry=retry, claimed_by=claimed_by, claim_token=claim_token
+        )
+        self._settled_tokens.add(claim_token)
+        return outcome
+
+
+@_requirement("PCK-15-fail-different-outcome")
+def test_PCK_15_repeat_fail_different_outcome_fails_repeat_settle(_pck_case) -> None:
+    with pytest.raises(AssertionError) as excinfo:
+        check_queue_provider(lambda: _RepeatFailDifferentOutcomeQueue())
+
+    lines = str(excinfo.value).splitlines()
+    assert lines[0] == "queue provider broke 1 conformance obligation(s):"
+    assert len(lines) == 2
+    assert lines[1].startswith("repeat-settle:")
+    assert "fail(retry=False)" in lines[1]
+    assert "fail(retry=True)" in lines[1]
+    assert "complete:" not in lines[1]
+
+
+class _SecondCompleteRuntimeErrorQueue(FakeRemoteQueue):
+    """Second `complete` with a settled token raises a multi-line RuntimeError."""
+
+    def __init__(self, *args, **kwargs) -> None:
+        super().__init__(*args, **kwargs)
+        self._completed_tokens: set[str] = set()
+
+    def _raise_on_second_complete(self) -> None:
+        raise RuntimeError("boom\nwith lines\nmore")
+
+    def complete(self, item_id, *, claimed_by, claim_token):
+        if claim_token in self._completed_tokens:
+            self._raise_on_second_complete()
+        super().complete(item_id, claimed_by=claimed_by, claim_token=claim_token)
+        self._completed_tokens.add(claim_token)
+
+
+class _SecondCompleteMemoryErrorQueue(_SecondCompleteRuntimeErrorQueue):
+    def _raise_on_second_complete(self) -> None:
+        raise MemoryError("boom")
+
+
+@_requirement("PCK-15-second-settle-memory-error")
+def test_PCK_15_second_complete_memory_error_propagates(_pck_case) -> None:
+    with pytest.raises(MemoryError):
+        check_queue_provider(lambda: _SecondCompleteMemoryErrorQueue())
+
+
+@_requirement("PCK-15-second-settle-multiline")
+def test_PCK_15_second_complete_multiline_error_stays_on_one_line(_pck_case) -> None:
+    with pytest.raises(AssertionError) as excinfo:
+        check_queue_provider(lambda: _SecondCompleteRuntimeErrorQueue())
+
+    message = str(excinfo.value)
+    lines = message.splitlines()
+    assert lines[0] == "queue provider broke 1 conformance obligation(s):"
+    assert len(lines) == 2
+    assert lines[1].startswith("repeat-settle:")
+    assert "complete" in lines[1]
+    assert "RuntimeError" in lines[1]
+    assert "boom with lines more" in lines[1]
+    assert "boom\nwith lines" not in message

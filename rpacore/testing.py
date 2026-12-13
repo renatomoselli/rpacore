@@ -5,8 +5,14 @@ from __future__ import annotations
 import uuid
 from collections.abc import Callable
 from dataclasses import dataclass
+from typing import NamedTuple, TypeVar
 
-from rpacore.queue import QueueAttemptOutcome, QueueItem, QueueProvider
+from rpacore.queue import (
+    QueueAttemptOutcome,
+    QueueItem,
+    QueueLeaseLostError,
+    QueueProvider,
+)
 
 __all__ = ["check_queue_provider"]
 
@@ -196,6 +202,219 @@ def _case_binding_per_item(provider: QueueProvider) -> None:
         )
 
 
+class _SupersededClaim(NamedTuple):
+    first_id: str
+    first_claimed_by: str
+    first_token: str
+    second_claimed_by: object
+    second_token: object
+    first_outcome: QueueAttemptOutcome | None
+
+
+def _superseded_claim(provider: QueueProvider) -> _SupersededClaim | None:
+    item = _claim_first(provider, 1, _WORKER_A)
+    first_id = item.id
+    first_claimed_by = item.claimed_by
+    first_token = item.claim_token
+    second, first_outcome = _redeliver(provider, item)
+    second_claimed_by: object = getattr(second, "claimed_by", None)
+    second_token: object = getattr(second, "claim_token", None)
+    # No superseded claim to judge when the token did not change; the
+    # new-claim-token case already reports that defect.
+    if second_token == first_token:
+        return None
+    return _SupersededClaim(
+        first_id=first_id,
+        first_claimed_by=first_claimed_by,
+        first_token=first_token,
+        second_claimed_by=second_claimed_by,
+        second_token=second_token,
+        first_outcome=first_outcome,
+    )
+
+
+def _case_stale_bind_transaction(provider: QueueProvider) -> None:
+    setup = _superseded_claim(provider)
+    if setup is None:
+        return
+    try:
+        provider.bind_transaction(
+            setup.first_id,
+            uuid.uuid4().hex,
+            claimed_by=setup.first_claimed_by,
+            claim_token=setup.first_token,
+        )
+    except QueueLeaseLostError:
+        return
+    raise _Violation(
+        "bind_transaction returned without raising QueueLeaseLostError "
+        "for a superseded claim"
+    )
+
+
+def _case_stale_renew_lease(provider: QueueProvider) -> None:
+    setup = _superseded_claim(provider)
+    if setup is None:
+        return
+    try:
+        provider.renew_lease(
+            setup.first_id,
+            claimed_by=setup.first_claimed_by,
+            claim_token=setup.first_token,
+        )
+    except QueueLeaseLostError:
+        return
+    raise _Violation(
+        "renew_lease returned without raising QueueLeaseLostError "
+        "for a superseded claim"
+    )
+
+
+def _case_stale_complete(provider: QueueProvider) -> None:
+    setup = _superseded_claim(provider)
+    if setup is None:
+        return
+    try:
+        provider.complete(
+            setup.first_id,
+            claimed_by=setup.first_claimed_by,
+            claim_token=setup.first_token,
+        )
+    except QueueLeaseLostError:
+        return
+    raise _Violation(
+        "complete returned without raising QueueLeaseLostError "
+        "for a superseded claim"
+    )
+
+
+def _case_stale_fail(provider: QueueProvider) -> None:
+    setup = _superseded_claim(provider)
+    if setup is None:
+        return
+    try:
+        outcome = provider.fail(
+            setup.first_id,
+            retry=True,
+            claimed_by=setup.first_claimed_by,
+            claim_token=setup.first_token,
+        )
+    except QueueLeaseLostError:
+        pass
+    else:
+        if outcome != setup.first_outcome:
+            raise _Violation(
+                "fail returned an outcome other than the first claim's "
+                "settled outcome for a superseded claim"
+            )
+    # The closing complete needs a usable second claim; when redelivery
+    # carried an invalid one, new-claim-token already reports that defect.
+    second_claimed_by = setup.second_claimed_by
+    second_token = setup.second_token
+    if (
+        isinstance(second_claimed_by, str)
+        and second_claimed_by
+        and isinstance(second_token, str)
+        and second_token
+    ):
+        try:
+            provider.complete(
+                setup.first_id,
+                claimed_by=second_claimed_by,
+                claim_token=second_token,
+            )
+        except QueueLeaseLostError:
+            raise _Violation(
+                "fail with a superseded claim ended the current claim "
+                "(complete with the current claim raised QueueLeaseLostError)"
+            ) from None
+
+
+def _case_settle_complete(provider: QueueProvider) -> None:
+    item = _claim_first(provider, 1, _WORKER_A)
+    item_id, claimed_by, claim_token = item.id, item.claimed_by, item.claim_token
+    provider.complete(item_id, claimed_by=claimed_by, claim_token=claim_token)
+    if provider.next_item(_WORKER_A) is not None:
+        raise _Violation("next_item returned an item after complete settled it")
+
+
+def _case_settle_fail_no_retry(provider: QueueProvider) -> None:
+    item = _claim_first(provider, 1, _WORKER_A)
+    item_id, claimed_by, claim_token = item.id, item.claimed_by, item.claim_token
+    outcome = provider.fail(
+        item_id, retry=False, claimed_by=claimed_by, claim_token=claim_token
+    )
+    if outcome not in (QueueAttemptOutcome.FAILED, None):
+        raise _Violation(
+            "fail(retry=False) returned an outcome other than FAILED or None"
+        )
+    if provider.next_item(_WORKER_A) is not None:
+        raise _Violation("next_item returned an item after fail(retry=False) settled it")
+
+
+def _case_settle_fail_retry(provider: QueueProvider) -> None:
+    item = _claim_first(provider, 1, _WORKER_A)
+    _delivered, outcome = _redeliver(provider, item)
+    if outcome not in (QueueAttemptOutcome.RETRY_SCHEDULED, None):
+        raise _Violation(
+            "fail(retry=True) returned an outcome other than RETRY_SCHEDULED or None"
+        )
+
+
+_SettleResult = TypeVar("_SettleResult")
+
+
+def _second_settle(call: Callable[[], _SettleResult], description: str) -> _SettleResult:
+    try:
+        return call()
+    except MemoryError:
+        raise
+    except Exception as exc:
+        detail = (
+            f"{description} raised {type(exc).__name__}: "
+            f"{' '.join(str(exc).split())}"
+        )
+        raise _Violation(detail) from None
+
+
+def _case_repeat_complete(provider: QueueProvider) -> None:
+    item = _claim_first(provider, 1, _WORKER_A)
+    item_id, claimed_by, claim_token = item.id, item.claimed_by, item.claim_token
+    provider.complete(item_id, claimed_by=claimed_by, claim_token=claim_token)
+    _second_settle(
+        lambda: provider.complete(
+            item_id, claimed_by=claimed_by, claim_token=claim_token
+        ),
+        "second complete",
+    )
+
+
+def _repeat_fail(provider: QueueProvider, retry: bool) -> None:
+    item = _claim_first(provider, 1, _WORKER_A)
+    item_id, claimed_by, claim_token = item.id, item.claimed_by, item.claim_token
+    first_outcome = provider.fail(
+        item_id, retry=retry, claimed_by=claimed_by, claim_token=claim_token
+    )
+    second_outcome = _second_settle(
+        lambda: provider.fail(
+            item_id, retry=retry, claimed_by=claimed_by, claim_token=claim_token
+        ),
+        f"second fail(retry={retry})",
+    )
+    if second_outcome != first_outcome:
+        raise _Violation(
+            f"second fail(retry={retry}) returned a different outcome than the first"
+        )
+
+
+def _case_repeat_fail_no_retry(provider: QueueProvider) -> None:
+    _repeat_fail(provider, False)
+
+
+def _case_repeat_fail_retry(provider: QueueProvider) -> None:
+    _repeat_fail(provider, True)
+
+
 @dataclass(frozen=True)
 class _Case:
     obligation: str
@@ -213,6 +432,26 @@ _CASES: tuple[_Case, ...] = (
     _Case("binding-kept", "bound, then redelivered", _case_binding_kept),
     _Case("binding-kept", "binding replaced", _case_binding_replaced),
     _Case("binding-per-item", "two items", _case_binding_per_item),
+    _Case("stale-claim-refused", "bind_transaction", _case_stale_bind_transaction),
+    _Case("stale-claim-refused", "renew_lease", _case_stale_renew_lease),
+    _Case("stale-claim-refused", "complete", _case_stale_complete),
+    _Case("stale-claim-refused", "fail", _case_stale_fail),
+    _Case("settle", "complete", _case_settle_complete),
+    _Case("settle", "fail(retry=False)", _case_settle_fail_no_retry),
+    _Case("settle", "fail(retry=True)", _case_settle_fail_retry),
+    _Case("repeat-settle", "complete", _case_repeat_complete, "local_checkpoints"),
+    _Case(
+        "repeat-settle",
+        "fail(retry=False)",
+        _case_repeat_fail_no_retry,
+        "local_checkpoints",
+    ),
+    _Case(
+        "repeat-settle",
+        "fail(retry=True)",
+        _case_repeat_fail_retry,
+        "local_checkpoints",
+    ),
 )
 
 
