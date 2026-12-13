@@ -2203,3 +2203,69 @@ def test_LCKP_17_landed_step_save_reported_failed_retries_in_neither_mode(
         assert summary.failed == 1
         assert summary.persistence_errors == 1
         assert summary.lease_lost == 0
+
+
+@pytest.mark.parametrize(
+    "lease_timeout,expected",
+    [
+        pytest.param("missing", 10.0, id="[LCKP-23-interval-missing]"),
+        pytest.param(None, 10.0, id="[LCKP-23-interval-none]"),
+        pytest.param(True, 10.0, id="[LCKP-23-interval-bool]"),
+        pytest.param(0, 10.0, id="[LCKP-23-interval-zero]"),
+        pytest.param(-5, 10.0, id="[LCKP-23-interval-negative]"),
+        pytest.param("30", 10.0, id="[LCKP-23-interval-text]"),
+        pytest.param(0.9, 0.3, id="[LCKP-23-interval-third]"),
+        pytest.param(0.15, 0.1, id="[LCKP-23-interval-floor]"),
+        pytest.param(30, 10.0, id="[LCKP-23-interval-at-cap]"),
+        pytest.param(90, 10.0, id="[LCKP-23-interval-capped]"),
+    ],
+)
+def test_LCKP_23_lease_renewal_interval_rule(lease_timeout, expected) -> None:
+    class _QueueStub:
+        pass
+
+    queue = _QueueStub()
+    if lease_timeout != "missing":
+        queue.lease_timeout = lease_timeout  # type: ignore[attr-defined]
+    assert runner_module._lease_renewal_interval(queue) == expected
+
+
+def test_LCKP_22_complete_ordinary_error_ends_loop_without_next_claim(tmp_path) -> None:
+    db_path = tmp_path / "transactions.db"
+    effects: list[str] = []
+    queue = FakeRemoteQueue([_item("complete-fails"), _item("second-pending")])
+    queue.fail_next("complete", RuntimeError("complete transport down"), applied=False)
+
+    with pytest.raises(RuntimeError, match="complete transport down"):
+        _run(queue, _build(effects), db_path)
+
+    assert effects == ["step-1"]
+    assert queue.call_count("next_item") == 1
+    second = queue.get_item("second-pending")
+    assert second is not None
+    assert second.status is QueueStatus.PENDING
+    assert second.claim_token == ""
+    _assert_no_overlap(queue)
+
+
+def test_LCKP_22_fail_ordinary_error_ends_loop_without_next_claim(tmp_path) -> None:
+    db_path = tmp_path / "transactions.db"
+    effects: list[str] = []
+    queue = FakeRemoteQueue(
+        [
+            _item("fail-fails", transaction_id="missing-tx"),
+            _item("second-pending"),
+        ]
+    )
+    queue.fail_next("fail", RuntimeError("fail transport down"), applied=False)
+
+    with pytest.raises(RuntimeError, match="fail transport down"):
+        _run(queue, _build(effects), db_path)
+
+    assert effects == []
+    assert queue.call_count("next_item") == 1
+    second = queue.get_item("second-pending")
+    assert second is not None
+    assert second.status is QueueStatus.PENDING
+    assert second.claim_token == ""
+    _assert_no_overlap(queue)

@@ -187,11 +187,23 @@ def run_queue_loop(
                            queue retry policy. Defaults to False so deterministic business
                            failures are terminal queue outcomes.
         transaction_db_path:
-                           Optional SQLite transaction database path. When set, the
-                           queue must be SqliteQueue. The runner supplies atomic
-                           claim-token and revision-fenced checkpoints throughout
-                           engine.run(ctx). Checkpoint failures stop execution and
-                           prevent queue completion.
+                           Optional SQLite transaction database path. When set,
+                           the runner supplies fenced checkpoints throughout
+                           engine.run(ctx) and checkpoint failures stop execution
+                           and prevent queue completion. With SqliteQueue (or a
+                           subclass) the claim and checkpoint commit together;
+                           that single commit for save and binding applies to
+                           SqliteQueue only. With any other QueueProvider the
+                           runner saves the pending transaction locally, calls
+                           bind_transaction, and makes one lease check before
+                           the transaction-starts and each step-starts
+                           checkpoint; see "Custom Queue Providers with Local
+                           Checkpoints" in the durability documentation for the
+                           provider obligations and failure outcomes. For an
+                           unbound item the built transaction id must not
+                           already be in the local database (a collision fails
+                           the item without retry and without binding); for a
+                           bound item the built id is ignored.
         resource_scope:    Optional context manager entered before queue claims and
                            exited after processing. It may return shared resources
                            shallow-copied into every item context. Cleanup failures

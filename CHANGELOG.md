@@ -4,6 +4,18 @@ All notable user-facing changes are recorded here.
 
 ## Unreleased
 
+### Added
+
+- `run_queue_loop` now checkpoints locally with any `QueueProvider`, not only
+  `SqliteQueue`: passing a custom provider together with
+  `transaction_db_path` saves the transaction to the worker's local database,
+  binds it through `bind_transaction`, and lease-checks before each step
+  starts, so a redelivered item resumes its saved transaction instead of
+  repeating finished steps. The single-commit save and binding remains the
+  `SqliteQueue` path. Provider obligations, failure outcomes, and lease
+  guidance are documented under "Custom Queue Providers with Local
+  Checkpoints". No schema change and no examples-repository update is needed.
+
 ### Changed
 
 - Resuming a transaction now records one `step_interrupted` history entry for

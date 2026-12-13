@@ -44,9 +44,11 @@ Where work spans several machines, use one of two shapes:
    or central view.
 2. For one shared pool, the project provides a shared queue through a custom
    `QueueProvider` whose store decides lease expiry by one clock. That queue is
-   never a shared SQLite file. Today, `run_queue_loop()` with
-   `transaction_db_path` requires `SqliteQueue`, so a custom provider runs
-   without durable queue-run checkpoints.
+   never a shared SQLite file. With `transaction_db_path`, a custom provider
+   uses the local-checkpoint mode described in
+   [Custom Queue Providers with Local Checkpoints](#custom-queue-providers-with-local-checkpoints):
+   the transaction is saved in the worker's local database and the provider
+   stores the binding.
 
 If a database already sits on a share, stop every process that opens it, then
 move the database together with any `-journal` file to a local-disk path (or
@@ -180,9 +182,13 @@ One-off transaction lifecycle:
   engine outcome
 
 When `run_queue_loop()` is configured with `transaction_db_path`, queue items
-also retain a durable `transaction_id` binding. This mode requires the concrete
-`SqliteQueue`; a custom `QueueProvider` cannot promise one atomic transaction
-across RPA Core's SQLite queue and transaction rows. The runner creates or
+also retain a durable `transaction_id` binding. The single SQLite commit that
+covers the claim, the checkpoint, and the binding applies to `SqliteQueue`
+only (including subclasses). A custom `QueueProvider` cannot join that commit:
+the runner saves the snapshot to the local transaction database first, then
+calls the provider's `bind_transaction`, and only then starts work; see
+[Custom Queue Providers with Local Checkpoints](#custom-queue-providers-with-local-checkpoints).
+The runner creates or
 migrates transaction storage before claiming work so an old/future schema cannot
 strand a newly claimed item. On the first claim, it builds the transaction,
 seeds queue payload into transaction state, and validates transaction wiring and
@@ -248,16 +254,21 @@ metadata. If a crash instead leaves a bound transaction durably successful
 before queue completion, reclaim completes the queue item without rerunning the
 Engine or appending another transaction lifecycle.
 
-Initial persistence validates the current queue token, requires an unused
-nonblank string transaction ID and an empty or matching queue binding, writes
-the pending snapshot, and binds the item in one SQLite transaction. Before any step runs,
-both the snapshot and binding commit together or neither does. This applies to
-shared-file storage and separate files attached under DELETE journals. Even an
-existing revision-zero transaction with the same definition identity is rejected;
-an ID collision terminally fails initialization without overwriting that record.
-Transient SQLite `locked` or `busy` errors retry the whole transaction within
-the bounded persistence retry policy. In-memory binding and revision become
+With `SqliteQueue`, initial persistence validates the current queue token,
+requires an unused nonblank string transaction ID and an empty or matching
+queue binding, writes the pending snapshot, and binds the item in one SQLite
+transaction. Before any step runs, both the snapshot and binding commit
+together or neither does. This applies to shared-file storage and separate
+files attached under DELETE journals. Even an existing revision-zero
+transaction with the same definition identity is rejected; an ID collision
+terminally fails initialization without overwriting that record. Transient
+SQLite `locked` or `busy` errors retry the whole transaction within the
+bounded persistence retry policy. In-memory binding and revision become
 available only after commit.
+
+With a custom provider, the same validation and revision rules guard the
+local snapshot, but the snapshot commit and the provider's
+`bind_transaction` call are two separate commits, in that order.
 
 The persisted SQLite runner performs this binding directly inside its storage
 transaction; it no longer invokes `SqliteQueue.bind_transaction()` overrides
@@ -269,8 +280,12 @@ persistence, the runner still builds work without a durable binding.
 
 Older runtimes could leave an unbound pending transaction after a process crash
 between save and bind, or after binding and compensating cleanup both failed.
-Those existing orphan records remain audit data; this runtime prevents new
-initialization orphans and does not discover, delete or repair old ones.
+Those existing orphan records remain audit data; the `SqliteQueue` path
+prevents new initialization orphans and does not discover, delete or repair old
+ones. With a custom provider the two commits are separate, so a crash — or a
+refused bind — between the local save and the binding still leaves one unbound
+pending record; redelivery then starts a new transaction and leaves that
+record unchanged for audit.
 
 Queue claims are leases, not ownership forever. `SqliteQueue` uses
 `lease_timeout` to decide when an `IN_PROGRESS` item is abandoned and may be
@@ -413,6 +428,100 @@ After confirmed lease loss, the old worker records the item as failed in its run
 summary but leaves the queue row untouched. If another worker already claimed
 the item, that worker owns the next transition. If no worker owns it, normal
 lease expiry makes the item reclaimable later.
+
+## Custom Queue Providers with Local Checkpoints
+
+With `SqliteQueue`, the claim, the checkpoint, and the binding commit in one
+SQLite transaction. A custom `QueueProvider` cannot join that commit, so when
+`run_queue_loop()` gets any other provider together with
+`transaction_db_path`, it uses a different order: save the pending transaction
+to the worker's local database, call `bind_transaction`, then — before the
+`transaction_started` checkpoint and before each `step_started` checkpoint —
+make one lease check (`renew_lease`) and only then save. Checkpoints after a
+step finishes save locally with no lease check, so a finished step's result is
+recorded even if the lease was lost while the step ran. Passing the provider
+and `transaction_db_path` together is enough to switch this mode on; a
+provider that lacks `next_item`, `bind_transaction`, `renew_lease`,
+`complete`, or `fail` is refused with `TypeError` before the transaction
+database is created or any item is claimed.
+
+For an item with an empty `transaction_id`, the transaction built by
+`build_transaction` must have an id that is not in the local database yet. If
+the first save finds that id already there, no step runs, the existing record
+is left unchanged, no `bind_transaction` call is made, and the item fails
+without retry. For a bound item, the runner ignores the built transaction's
+id and loads the transaction named by `transaction_id` instead.
+
+### Provider obligations
+
+A provider used in this mode must meet all of these:
+
+- The item id is stable across deliveries, and each claim gets a new,
+  non-empty `claim_token`.
+- The binding given to `bind_transaction` is stored, returned as
+  `transaction_id` on later deliveries, and replaceable by the current claim.
+- A bound item is delivered to a worker that uses the transaction database
+  holding its transaction, or it comes back with an empty `transaction_id`.
+  An empty `transaction_id` on redelivery asks the runner to restart the item
+  from its first step with a new transaction, leaving any earlier local
+  record unchanged.
+- `bind_transaction`, `renew_lease`, `complete()`, and `fail()` raise
+  `QueueLeaseLostError` only when the claim is not the current claim. A
+  repeated `complete()` or `fail()` with the token that already settled the
+  item returns the stored outcome instead of raising.
+- Transport errors are handled by the provider's own bounded retries inside
+  its methods; the runner does not retry provider calls.
+- For one claim the runner calls the provider from two threads — the main
+  thread and the lease heartbeat thread — and never at the same time. Calls
+  for different claims, including two claims of the same item, can be
+  concurrent, so the provider store must be safe for concurrent use.
+
+### Failure outcomes
+
+| Situation | Outcome |
+| --- | --- |
+| A redelivered item's bound transaction is already saved as successful because the worker died before `complete()`, or its response was lost | The runner calls `complete()` without running a step. |
+| A claimed item's `transaction_id` is not in the local database | No step runs and nothing is saved; the binding is left unchanged and the runner calls `fail()` with `retry=False`. |
+| A claimed item, bound or not, has an empty `claim_token` | No step runs and nothing is saved; the runner makes a lease-lost stop: no `complete()` or `fail()` call, the item counts as `failed` and `lease_lost`, `after_item` is not called, and the loop claims no further item. |
+| A lease check or `bind_transaction` raises `QueueLeaseLostError` | No step starts and the runner makes a lease-lost stop. A checkpoint whose lease check was refused stays unsaved, so no step is left recorded as started. |
+| A lease check or `bind_transaction` raises any other ordinary exception | The step does not start and the runner calls `fail()` with `retry=True`. |
+| A step finishes after the heartbeat recorded a lost claim | The step's result is saved before the lease-lost stop, unless a stale revision rejects the save, so a redelivery on the same machine does not run that step again. |
+| Another worker saved the transaction after this worker loaded it | This worker's next save raises `TransactionFenceError`, changes no row, and makes a lease-lost stop. |
+| The worker died after the first local save and before the binding | Redelivery runs a new transaction once from its first step; the unbound record stays saved as pending. |
+| A local save fails for a reason other than a stale revision | The runner does not call `complete()`; it calls `fail()` with the same `retry` value the `SqliteQueue` mode uses for the same failure. The item is retried unless the step was a business failure, the data failed validation, or the database shows the save after a finished step did land. |
+| The binding was stored but its response was lost, or the worker died after the binding and before the first lease check | Redelivery resumes the bound transaction, runs each step once, and records no `step_interrupted` entry. |
+| The worker died after `step_started` was saved | Redelivery records `step_interrupted` and runs the step again: one external effect if the worker died before the effect happened, two if it died after. |
+| The first save finds a local transaction with the same id for an unbound item | No step runs, the existing record is left unchanged, no `bind_transaction` call is made, and the runner calls `fail()` with `retry=False`. |
+
+Three boundaries in this table deserve emphasis. First, the worker stopped by
+a rejected stale-revision save can be the current owner: the stale worker's
+saved step is the newer record, the owner's first save fails, and the owner
+makes a lease-lost stop without a queue transition. Its item returns after
+the lease expires, and the next delivery reads the step the stale worker
+saved, so no finished step is lost. Second, a step recorded as
+`step_interrupted` may never have run: `step_started` is saved before the step
+executes, and a lost claim between that save and execution leaves the same
+record, so the outcome is unknown and the step's effects must be idempotent.
+Third, an error from `complete()` or `fail()` that the provider does not
+absorb ends `run_queue_loop`; the runner does not convert it into a queue
+transition. Until the worker that lost its claim reaches its next lease
+check, two workers can act on one item: the current owner can start its work
+while the stale worker is still inside a step or saving its result, and only
+the next lease check or the revision guard stops the stale worker.
+
+### Lease timing
+
+While a step runs, the heartbeat thread records a lost claim within one
+renewal interval plus the duration of two `renew_lease` calls, and no further
+step starts after that. The renewal interval is one third of the provider's
+`lease_timeout` attribute, bounded between 0.1 and 10 seconds, or 10 seconds
+when the provider exposes no `lease_timeout`. Providers should expose
+`lease_timeout` in seconds, or keep leases of at least 30 seconds, and finish
+each `renew_lease` call — its own bounded retries included — within one third
+of the lease. A step that holds the GIL for longer than the lease can starve
+the heartbeat thread past that bound; that is a known limitation of this
+mode, and such steps need a lease comfortably longer than their longest
+GIL-holding section.
 
 ## Extension and Event API Decision
 
@@ -951,10 +1060,14 @@ unconditional non-queue API. If it is deliberately used on a queue-bound
 transaction, it advances the revision so an older runner snapshot fails closed
 instead of overwriting that manual save.
 
-Checkpoint failures prevent queue completion. If the failure happens after a
-successful, skipped, or terminal business-failed step outcome, the runner marks
-the queue item failed without automatic retry to avoid replaying side effects
-that already occurred. Earlier checkpoint failures remain retryable.
+Checkpoint failures prevent queue completion. The runner marks the queue item
+failed and the item is retried, unless the failure happened after a terminal
+business-failed step outcome, the work failed validation, or the database
+shows that the save after a finished step did land — in those cases a retry
+would replay work whose outcome is already decided or already saved. A stale
+revision is the separate fencing case described under
+[Custom Queue Providers with Local Checkpoints](#custom-queue-providers-with-local-checkpoints);
+it stops the worker without a queue transition.
 
 After any checkpoint failure, treat the in-memory `Transaction` object as a
 diagnostic snapshot of the interrupted run. For durable recovery, reload the
@@ -1005,9 +1118,10 @@ transaction wiring, invalid queue payload/state JSON, and invalid durable data
 are failed after one delivery attempt without queue retry. Initial validation
 applies queue payload precedence first, then validates wiring, state, transaction
 metadata, artifact metadata, and step arguments before any transaction database
-write or queue binding. System failures and unexpected processing errors remain
-retryable unless a checkpoint boundary proves retry would risk replaying already
-completed or terminal business-failed work.
+write or queue binding. System failures and unexpected processing errors,
+including checkpoint failures, remain retryable unless the failed step was a
+business failure, the data failed validation, or the database shows that the
+save after a finished step did land.
 
 An unavoidable boundary remains: external side effects can happen just before
 the checkpoint that records their success. Steps should still be idempotent

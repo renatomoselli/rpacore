@@ -329,7 +329,7 @@ summary prose is for people rather than semantic parsing.
 | `get_queue_item(item_id, db_path)` | Return a persisted `QueueItem`, or `None` if absent. IDs are opaque nonblank strings. | Always read-only; the database path is required. |
 | `QueuePage`, `query_queue_items(db_path, *, statuses=None, cursor=None, limit=100)`, `query_queue_attempts(db_path, *, item_id=None, cursor=None, limit=100)`, `query_queue_poison_events(db_path, *, item_id=None, cursor=None, limit=100)` | One typed page of items, claim attempts or poison events. | Always read-only; never creates, migrates, reclaims or quarantines. Requires existing current-schema storage and refuses WAL before opening SQLite. |
 | `QueueItem`, `QueueStatus`, `QueueLeaseLostError`, `QueueAdminEvent`, `QueueAttempt`, `QueueAttemptOutcome`, `QueuePoisonEvent`, `QueueProvider`, `SqliteQueue` | Queue item model, statuses, claim-loss error, audited overrides, attempt/disposition records, provider contract, and SQLite implementation. | `SqliteQueue` creates/migrates and mutates SQLite queue state. Every claim receives an opaque `claim_token`; claimed-worker mutations require the current token. Its `fail()` returns the durable `retry_scheduled` or `failed` attempt disposition; custom providers may return `None` when they cannot attest it. `list_attempts()` exposes one final outcome per post-v4 claim without fabricating history for older rows. |
-| `QueueRunSummary`, `run_queue_loop` | Process claimed queue items through user factories and `Engine`. Fatal `MemoryError`, `KeyboardInterrupt`, and `SystemExit` signals propagate after deterministic cleanup. | `processed` and `failed` remain compatibility aggregates. Use `retry_scheduled`, `terminal_failed`, `lease_lost`, and `transition_unknown` for disposition truth; unknown is never inferred from a requested retry flag. Mutates queue and transaction SQLite databases; renews leases; checkpoints transactions when `transaction_db_path` is configured. Durable queue checkpoints require `SqliteQueue` and atomically validate its claim token plus transaction revision. Every post-claim exit stops and joins its lease heartbeat. |
+| `QueueRunSummary`, `run_queue_loop` | Process claimed queue items through user factories and `Engine`. Fatal `MemoryError`, `KeyboardInterrupt`, and `SystemExit` signals propagate after deterministic cleanup. | `processed` and `failed` remain compatibility aggregates. Use `retry_scheduled`, `terminal_failed`, `lease_lost`, and `transition_unknown` for disposition truth; unknown is never inferred from a requested retry flag. Mutates queue and transaction SQLite databases; renews leases; checkpoints transactions when `transaction_db_path` is configured. With `SqliteQueue`, durable checkpoints atomically validate its claim token plus transaction revision in one commit; with a custom `QueueProvider` the runner saves locally, binds through the provider, and lease-checks before each step starts — see [Custom Queue Providers with Local Checkpoints](durability.md#custom-queue-providers-with-local-checkpoints). Every post-claim exit stops and joins its lease heartbeat. |
 
 `QueueItem.available_at: datetime | None` exposes the persisted next eligible UTC
 instant; `None` means no outstanding delay. The field is appended after existing
@@ -355,11 +355,26 @@ Stored deadlines must use canonical UTC text with six fractional digits. A
 selected noncanonical deadline raises `ValueError` before claiming or
 quarantining that item; the queue never repairs it by erasing the deadline.
 
-With `transaction_db_path`, the SQLite runner creates the initial pending
-snapshot and queue binding in one commit, before executing steps. The new ID
-must be a nonblank string and unused, including by revision-zero records. An ID
-collision raises an execution validation failure and terminally fails the item without overwriting
-the existing record. Initialization bypasses `SqliteQueue.bind_transaction()`
+With `transaction_db_path` and `SqliteQueue`, the runner creates the initial
+pending snapshot and queue binding in one commit, before executing steps; that
+single commit for save and binding applies to `SqliteQueue` (including
+subclasses) only. With a custom `QueueProvider`, the runner saves the pending
+snapshot to the local transaction database first and then calls
+`bind_transaction` — two commits — and makes one lease check before the
+transaction-starts checkpoint and before each step-starts checkpoint. See
+[Custom Queue Providers with Local Checkpoints](durability.md#custom-queue-providers-with-local-checkpoints)
+for the provider obligations and failure outcomes.
+
+The transaction id rule is the same shape in both modes: for an unbound item
+(empty `transaction_id`), the built transaction's id must be a nonblank string
+that is not in the local database yet, including by revision-zero records. An
+ID collision raises an execution validation failure and terminally fails the
+item without overwriting the existing record, and in custom-provider mode
+without any `bind_transaction` call. For a bound item, the runner ignores the
+built transaction's id and resumes the transaction named by
+`transaction_id`; if that transaction is not in the local database, no step
+runs and the item fails without retry with its binding unchanged. With
+`SqliteQueue`, initialization bypasses `SqliteQueue.bind_transaction()`
 overrides; direct provider binding calls retain their behavior. Use the factory,
 step code or `after_item` for application observation at those lifecycle points;
 there is no transactional binding callback. No schema migration or
