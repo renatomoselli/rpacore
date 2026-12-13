@@ -16,12 +16,13 @@ from rpacore._schema_structure import (
     _reference_structure,
     missing_schema_objects,
 )
-from rpacore._sqlite import connect_sqlite
+from rpacore._sqlite import QUEUE_SCHEMA_VERSION, connect_sqlite
+from rpacore.doctor import collect_doctor_result
 from tests.test_queue_retry import legacy_database
 
 
 ENUMERATION_ANCHORS = {
-    "queue": {"queue_items.claim_token", "queue_items.available_at", "queue_poison_events"},
+    "queue": {"queue_items.claim_token", "queue_items.available_at", "queue_items.fresh_attempt", "queue_poison_events"},
     "transactions": {"transaction_artifacts", "transactions.definition_identity"},
 }
 
@@ -141,3 +142,35 @@ def test_reference_build_failure_is_runtime_error_and_not_cached(
             assert missing_schema_objects(connection, component) is False
     finally:
         _reference_structure.cache_clear()
+
+
+@pytest.mark.parametrize("_rq_id", [0], ids=["RQ-39"])
+def test_doctor_fails_v6_queue_missing_fresh_attempt(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, _rq_id: int
+) -> None:
+    db_path = tmp_path / "queue.db"
+    # A v5-shaped database (all v5 objects, no fresh_attempt) marked as v6.
+    legacy_database(db_path, 5)
+    with closing(sqlite3.connect(db_path)) as connection, connection:
+        connection.execute(
+            "UPDATE rpacore_schema_versions SET version = 6 WHERE component = 'queue'"
+        )
+        assert "fresh_attempt" not in {
+            row[0]
+            for row in connection.execute("SELECT name FROM pragma_table_info('queue_items')")
+        }
+        assert missing_schema_objects(connection, "queue") is True
+    before = {p: p.read_bytes() for p in tmp_path.rglob("*") if p.is_file()}
+    monkeypatch.chdir(tmp_path)
+
+    result = collect_doctor_result(queue_db_path=str(db_path))
+
+    assert result.exit_code == 1
+    checks = {check.id: check for check in result.checks}
+    assert checks["queue.schema"].status == "fail"
+    assert checks["queue.schema"].details == {
+        "version": QUEUE_SCHEMA_VERSION,
+        "reason": "missing_schema_objects",
+    }
+    assert checks["queue.health"].status == "not_applicable"
+    assert {p: p.read_bytes() for p in tmp_path.rglob("*") if p.is_file()} == before

@@ -248,12 +248,23 @@ def test_all_requeue_paths_delay_and_terminal_paths_clear_due(tmp_path, kind):
     assert queue.get_item(claimed.id).available_at is None
 
 
-@pytest.mark.parametrize("retry", [False, True])
-def test_admin_terminal_failure_clears_existing_deadline(tmp_path, retry):
+@pytest.mark.parametrize(
+    "retry", [False, True], ids=["terminal-failure", "past-budget-raises"]
+)
+def test_admin_terminal_failure_outcome(tmp_path, retry):
     queue = queue_at(tmp_path, max_retries=1)
     queue.add(QueueItem(id="terminal", reference="terminal", payload={}))
     fail(queue, queue.next_item("worker"))
     assert queue.get_item("terminal").available_at is not None
+    if retry:
+        # Past the budget (retry_count 1 + 1 > max_retries 1): raise, write nothing.
+        before = queue.get_item("terminal")
+        with pytest.raises(ValueError, match="requeue"):
+            queue.force_fail("terminal", reason="stop retrying", retry=True)
+        assert queue.get_item("terminal") == before
+        assert queue.get_item("terminal").retry_count == 1
+        assert queue.list_admin_events() == []
+        return
     queue.force_fail("terminal", reason="stop retrying", retry=retry)
     item = queue.get_item("terminal")
     assert item.status is QueueStatus.FAILED and item.retry_count == 2

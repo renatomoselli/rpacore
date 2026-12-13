@@ -961,7 +961,13 @@ class SqliteQueue:
                 new_status = requested_status
                 if requested_status == QueueStatus.FAILED:
                     retry_count += 1
-                    if retry and retry_count <= self.max_retries:
+                    if retry:
+                        if retry_count > self.max_retries:
+                            raise ValueError(
+                                f"Queue item {item_id!r} retry budget is exhausted "
+                                f"({retry_count} of {self.max_retries}); "
+                                "use requeue to give it a fresh attempt"
+                            )
                         new_status = QueueStatus.PENDING
                 due = retry_available_at(now, retry_count, self.retry_delay, self.retry_backoff) if new_status == QueueStatus.PENDING else None
                 conn.execute(
