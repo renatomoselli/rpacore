@@ -129,7 +129,10 @@ def _case_first_delivery(provider: QueueProvider) -> None:
 
 def _case_exclusive_claim(provider: QueueProvider) -> None:
     _claim_first(provider, 1, _WORKER_A)
-    if provider.next_item(_WORKER_B) is not None:
+    if (
+        provider.next_item(_WORKER_A) is not None
+        or provider.next_item(_WORKER_B) is not None
+    ):
         raise _Violation("next_item returned an item that is still claimed")
 
 
@@ -344,12 +347,31 @@ def _case_stale_fail(provider: QueueProvider) -> None:
             ) from None
 
 
+def _require_claim_ended(
+    provider: QueueProvider, item_id: str, claimed_by: str, claim_token: str, after: str
+) -> None:
+    try:
+        provider.renew_lease(item_id, claimed_by=claimed_by, claim_token=claim_token)
+    except QueueLeaseLostError:
+        return
+    except MemoryError:
+        raise
+    except Exception as exc:
+        detail = (
+            f"renew_lease after {after} raised {type(exc).__name__}: "
+            f"{' '.join(str(exc).split())}"
+        )
+        raise _Violation(detail) from None
+    raise _Violation(f"item still renewable after {after} (claim not ended)")
+
+
 def _case_settle_complete(provider: QueueProvider) -> None:
     item = _claim_first(provider, 1, _WORKER_A)
     item_id, claimed_by, claim_token = item.id, item.claimed_by, item.claim_token
     provider.complete(item_id, claimed_by=claimed_by, claim_token=claim_token)
     if provider.next_item(_WORKER_A) is not None:
         raise _Violation("next_item returned an item after complete settled it")
+    _require_claim_ended(provider, item_id, claimed_by, claim_token, "complete")
 
 
 def _case_settle_fail_no_retry(provider: QueueProvider) -> None:
@@ -364,6 +386,7 @@ def _case_settle_fail_no_retry(provider: QueueProvider) -> None:
         )
     if provider.next_item(_WORKER_A) is not None:
         raise _Violation("next_item returned an item after fail(retry=False) settled it")
+    _require_claim_ended(provider, item_id, claimed_by, claim_token, "fail(retry=False)")
 
 
 def _case_settle_fail_retry(provider: QueueProvider) -> None:
@@ -457,6 +480,32 @@ def _case_due_probe_claimed_item(provider: QueueProvider) -> None:
     )
 
 
+def _case_due_probe_claimed_and_pending(provider: QueueProvider) -> None:
+    _claim_first(provider, 1, _WORKER_A)
+    pending = QueueItem(
+        reference="rpacore-conformance-2", payload={"conformance": 2}
+    )
+    pending_id = pending.id
+    provider.add(pending)
+    result = _due_probe(provider)
+    if result is not True:
+        raise _Violation(
+            f"has_due_item returned {result!r} with one item claimed and "
+            "another awaiting delivery, expected True"
+        )
+    delivered = provider.next_item(_WORKER_A)
+    if delivered is None:
+        raise _Violation(
+            "next_item returned None after has_due_item with one item claimed "
+            "and another awaiting delivery"
+        )
+    if getattr(delivered, "id", None) != pending_id:
+        raise _Violation(
+            "next_item delivered a different item after has_due_item with one "
+            "item claimed and another awaiting delivery"
+        )
+
+
 def _case_due_probe_delayed_item(provider: QueueProvider) -> None:
     provider.add(
         QueueItem(
@@ -521,6 +570,12 @@ _CASES: tuple[_Case, ...] = (
     _Case("due-probe", "empty queue", _case_due_probe_empty_queue, "has_due_item"),
     _Case("due-probe", "pending item", _case_due_probe_pending_item, "has_due_item"),
     _Case("due-probe", "claimed item", _case_due_probe_claimed_item, "has_due_item"),
+    _Case(
+        "due-probe",
+        "claimed and pending",
+        _case_due_probe_claimed_and_pending,
+        "has_due_item",
+    ),
     _Case("due-probe", "delayed item", _case_due_probe_delayed_item, "has_due_item"),
 )
 

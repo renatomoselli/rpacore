@@ -84,8 +84,8 @@ def test_PCK_01_correct_provider_passes_and_factory_call_count(_pck_case) -> Non
 
     # One call for the `methods` check plus one per case that runs
     # (18 always cases - 8 through binding-per-item, 4 stale-claim-refused,
-    # 3 settle, 3 repeat-settle - plus 4 due-probe; the fake has the probe).
-    assert factory.calls == 1 + 22
+    # 3 settle, 3 repeat-settle - plus 5 due-probe; the fake has the probe).
+    assert factory.calls == 1 + 23
     assert len({id(instance) for instance in factory.instances}) == factory.calls
 
 
@@ -97,13 +97,13 @@ def test_PCK_04_fake_with_probe_passes(_pck_case) -> None:
 
     assert (
         sum(len(instance.calls_for("has_due_item")) for instance in factory.instances)
-        == 4
+        == 5
     )
     # The methods-check instance never probes; each due-probe instance probes once.
     assert factory.instances[0].calls_for("has_due_item") == []
     assert [
-        len(instance.calls_for("has_due_item")) for instance in factory.instances[-4:]
-    ] == [1, 1, 1, 1]
+        len(instance.calls_for("has_due_item")) for instance in factory.instances[-5:]
+    ] == [1, 1, 1, 1, 1]
     probe_call = factory.instances[-1].calls_for("has_due_item")[0]
     assert probe_call.item_id == probe_call.claim_token == probe_call.claimed_by == ""
 
@@ -116,7 +116,7 @@ def test_PCK_04_probe_runs_with_local_checkpoints_false(_pck_case) -> None:
 
     assert (
         sum(len(instance.calls_for("has_due_item")) for instance in factory.instances)
-        == 4
+        == 5
     )
 
 
@@ -364,6 +364,36 @@ class _HandsOutClaimedItemQueue(FakeRemoteQueue):
 def test_PCK_08_claimed_item_handed_out_fails_exclusive_claim(_pck_case) -> None:
     with pytest.raises(AssertionError) as excinfo:
         check_queue_provider(lambda: _HandsOutClaimedItemQueue())
+
+    lines = str(excinfo.value).splitlines()
+    assert lines[0] == "queue provider broke 1 conformance obligation(s):"
+    assert len(lines) == 2
+    assert lines[1].startswith("exclusive-claim:")
+    assert "claimed item" in lines[1]
+
+
+class _HandsClaimedToSameWorkerQueue(FakeRemoteQueue):
+    """With no pending item, hands a claimed item back only to its claiming worker."""
+
+    def next_item(self, worker_id: str = ""):
+        item = super().next_item(worker_id)
+        if item is not None:
+            return item
+        for stored in self.list_items():
+            if (
+                stored.status is QueueStatus.IN_PROGRESS
+                and stored.claimed_by == worker_id
+            ):
+                return stored
+        return None
+
+
+@_requirement("PCK-08-same-worker")
+def test_PCK_08_claimed_item_handed_to_same_worker_fails_exclusive_claim(
+    _pck_case,
+) -> None:
+    with pytest.raises(AssertionError) as excinfo:
+        check_queue_provider(lambda: _HandsClaimedToSameWorkerQueue())
 
     lines = str(excinfo.value).splitlines()
     assert lines[0] == "queue provider broke 1 conformance obligation(s):"
@@ -1125,6 +1155,58 @@ def test_PCK_14_bad_settle_fails_settle_only(queue_cls, label) -> None:
     assert label in lines[1]
 
 
+class _CompleteNoopQueue(FakeRemoteQueue):
+    """`complete` validates the current claim, then returns without settling."""
+
+    def complete(self, item_id, *, claimed_by, claim_token):
+        if _is_current_claim(self, item_id, claimed_by, claim_token):
+            return None
+        return super().complete(
+            item_id, claimed_by=claimed_by, claim_token=claim_token
+        )
+
+
+@_requirement("PCK-14-complete-noop")
+def test_PCK_14_complete_noop_fails_settle_complete_only(_pck_case) -> None:
+    with pytest.raises(AssertionError) as excinfo:
+        check_queue_provider(lambda: _CompleteNoopQueue())
+
+    lines = str(excinfo.value).splitlines()
+    assert lines[0] == "queue provider broke 1 conformance obligation(s):"
+    assert len(lines) == 2
+    assert lines[1].startswith("settle:")
+    assert "complete" in lines[1]
+    assert "still renewable after complete" in lines[1]
+    assert "fail(retry=False)" not in lines[1]
+    assert "fail(retry=True)" not in lines[1]
+
+
+class _FailNoRetryNoopQueue(FakeRemoteQueue):
+    """`fail(retry=False)` on the current claim returns FAILED without settling."""
+
+    def fail(self, item_id, *, retry=True, claimed_by, claim_token):
+        if not retry and _is_current_claim(self, item_id, claimed_by, claim_token):
+            return QueueAttemptOutcome.FAILED
+        return super().fail(
+            item_id, retry=retry, claimed_by=claimed_by, claim_token=claim_token
+        )
+
+
+@_requirement("PCK-14-fail-no-retry-noop")
+def test_PCK_14_fail_no_retry_noop_fails_settle_fail_only(_pck_case) -> None:
+    with pytest.raises(AssertionError) as excinfo:
+        check_queue_provider(lambda: _FailNoRetryNoopQueue())
+
+    lines = str(excinfo.value).splitlines()
+    assert lines[0] == "queue provider broke 1 conformance obligation(s):"
+    assert len(lines) == 2
+    assert lines[1].startswith("settle:")
+    assert "fail(retry=False)" in lines[1]
+    assert "still renewable after fail(retry=False)" in lines[1]
+    assert "complete:" not in lines[1]
+    assert "fail(retry=True)" not in lines[1]
+
+
 @_requirement("PCK-14-fail-returns-none")
 def test_PCK_14_fail_returning_none_passes(_pck_case) -> None:
     assert check_queue_provider(lambda: _FailReturnsNoneQueue()) is None
@@ -1518,6 +1600,30 @@ def test_PCK_18_probe_always_false_fails_due_probe(_pck_case) -> None:
         str(excinfo.value),
         ("pending item", "delayed item"),
         ("empty queue", "claimed item"),
+    )
+
+
+class _ProbePendingAndNoneClaimedQueue(FakeRemoteQueue):
+    """Probe is True only when something is pending and nothing is claimed."""
+
+    def has_due_item(self):
+        items = self.list_items()
+        return any(
+            item.status is QueueStatus.PENDING for item in items
+        ) and not any(item.status is QueueStatus.IN_PROGRESS for item in items)
+
+
+@_requirement("PCK-18-mixed-state")
+def test_PCK_18_probe_false_with_claimed_and_pending_fails_due_probe(
+    _pck_case,
+) -> None:
+    with pytest.raises(AssertionError) as excinfo:
+        check_queue_provider(lambda: _ProbePendingAndNoneClaimedQueue())
+
+    _assert_due_probe_only(
+        str(excinfo.value),
+        ("claimed and pending",),
+        ("empty queue", "pending item", "claimed item", "delayed item"),
     )
 
 
