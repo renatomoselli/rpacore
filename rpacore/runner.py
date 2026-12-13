@@ -14,6 +14,14 @@ from typing import Callable
 from rpacore._clock import _Clock, _SYSTEM_CLOCK
 from rpacore._definition import validate_definition_identity
 from rpacore._json_state import JsonStateError, validate_json_object
+from rpacore._lease import (
+    _LeaseHeartbeat,
+    _LeaseRenewalError,
+    _lease_checked_checkpoint,
+    _lease_first_checkpoint,
+    _lease_only_checkpoint,
+    _renewal_failure,
+)
 from rpacore._queue_checkpoint import (
     _save_local_transaction_fenced,
     _save_queue_transaction_fenced,
@@ -79,24 +87,6 @@ class _CheckpointError(RuntimeError):
 
 class _DurableTransactionBindingError(RuntimeError):
     """Raised when a persisted queue transaction binding cannot be honored."""
-
-
-class _LeaseRenewalError(RuntimeError):
-    """Raised when the runner cannot renew a queue lease for an unknown reason."""
-
-
-@dataclass
-class _LeaseHeartbeat:
-    """Runner-owned heartbeat state for one claimed queue item."""
-
-    stop_event: threading.Event
-    thread: threading.Thread
-    operation_lock: threading.RLock = field(default_factory=threading.RLock)
-    error: BaseException | None = None
-
-    def raise_if_failed(self) -> None:
-        if self.error is not None:
-            raise self.error
 
 
 @dataclass
@@ -530,19 +520,34 @@ def _run_claimed_item_with_context(
         )
         if transaction_db_path is None or transaction.status is not Status.SUCCESSFUL:
             if transaction_db_path is not None:
-                checkpoint = _lease_checked_checkpoint(
-                    heartbeat,
-                    _strict_transaction_checkpoint(
-                        db_path=transaction_db_path,
-                        queue_db_path=_fencing_queue_db_path(queue),
-                        item=item,
-                        initial_revision=transaction_revision,
-                        worker_id=worker_id,
-                        log=log,
-                        summary=summary,
-                        clock=_clock_for_queue(queue),
-                    ),
+                queue_db_path = _fencing_queue_db_path(queue)
+                strict_checkpoint = _strict_transaction_checkpoint(
+                    db_path=transaction_db_path,
+                    queue_db_path=queue_db_path,
+                    item=item,
+                    initial_revision=transaction_revision,
+                    worker_id=worker_id,
+                    log=log,
+                    summary=summary,
+                    clock=_clock_for_queue(queue),
                 )
+                if queue_db_path is not None:
+                    checkpoint = _lease_checked_checkpoint(heartbeat, strict_checkpoint)
+                else:
+
+                    def renew_claim_lease() -> Exception | None:
+                        return _renew_lease_with_retries(
+                            queue,
+                            item.id,
+                            claimed_by=item.claimed_by,
+                            claim_token=item.claim_token,
+                            log=log,
+                            worker_id=worker_id,
+                        )
+
+                    checkpoint = _lease_first_checkpoint(
+                        heartbeat, renew_claim_lease, strict_checkpoint, item_id=item.id
+                    )
             else:
                 checkpoint = _lease_only_checkpoint(heartbeat)
             engine.run(ctx, checkpoint=checkpoint)
@@ -700,22 +705,6 @@ def _run_claimed_item_with_context(
     return True
 
 
-def _lease_checked_checkpoint(
-    heartbeat: _LeaseHeartbeat,
-    checkpoint: Callable[[Transaction], None],
-) -> Callable[[Transaction], None]:
-    """Return a checkpoint that fails before persistence after lease loss."""
-
-    def checked_checkpoint(transaction: Transaction) -> None:
-        heartbeat.raise_if_failed()
-        with heartbeat.operation_lock:
-            heartbeat.raise_if_failed()
-            checkpoint(transaction)
-        heartbeat.raise_if_failed()
-
-    return checked_checkpoint
-
-
 def _log_resource_scope(
     log: logging.Logger,
     event: str,
@@ -731,15 +720,6 @@ def _log_resource_scope(
             "resource_names": sorted(resources),
         },
     )
-
-
-def _lease_only_checkpoint(heartbeat: _LeaseHeartbeat) -> Callable[[Transaction], None]:
-    """Return a checkpoint that only enforces lease loss boundaries."""
-
-    def checkpoint(transaction: Transaction) -> None:
-        heartbeat.raise_if_failed()
-
-    return checkpoint
 
 
 def _start_lease_heartbeat(
@@ -774,12 +754,7 @@ def _start_lease_heartbeat(
                 heartbeat.error = error
                 return
             if error is not None:
-                if isinstance(error, (QueueLeaseLostError, MemoryError)):
-                    heartbeat.error = error
-                else:
-                    heartbeat.error = _LeaseRenewalError(
-                        f"Queue item {item.id!r} lease renewal failed: {error}"
-                    )
+                heartbeat.error = _renewal_failure(item.id, error)
                 return
 
     heartbeat.thread = threading.Thread(

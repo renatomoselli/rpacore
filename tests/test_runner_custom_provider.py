@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import copy
 import sqlite3
 import threading
 import time
@@ -13,7 +14,7 @@ from rpacore._queue_checkpoint import _save_local_transaction_fenced
 from rpacore.context import ProcessContext
 from rpacore.credentials import EnvCredentialProvider
 from rpacore.engine import Engine
-from rpacore.exceptions import ExecutionValidationError
+from rpacore.exceptions import ExecutionValidationError, SystemException
 from rpacore.persistence import list_transactions, load_transaction, save_transaction
 from rpacore.queue import QueueItem, QueueLeaseLostError, QueueStatus, SqliteQueue
 from rpacore.runner import run_queue_loop
@@ -1032,4 +1033,525 @@ def test_LCKP_19_death_inside_step_effect_count_after_resume(tmp_path, after_eff
     ]
     assert len(interrupted) == 1
     assert interrupted[0].step_name == "step-2"
+    _assert_no_overlap(queue)
+
+
+class _MainThreadRenewQueue(FakeRemoteQueue):
+    """Refuse the Nth main-thread renewal; heartbeat renewals delegate."""
+
+    def __init__(self, items, *, refuse_on_main_renew=None, refuse_error=None, **kwargs):
+        super().__init__(items, **kwargs)
+        self.main_renewals = 0
+        self.refused_error: Exception | None = None
+        self._refuse_on_main_renew = refuse_on_main_renew
+        self._refuse_error = refuse_error
+
+    def renew_lease(self, item_id, *, claimed_by, claim_token):
+        if threading.current_thread() is threading.main_thread():
+            self.main_renewals += 1
+            if (
+                self._refuse_on_main_renew is not None
+                and self.main_renewals == self._refuse_on_main_renew
+            ):
+                if self._refuse_error is not None:
+                    self.refused_error = self._refuse_error()
+                else:
+                    self.refused_error = QueueLeaseLostError(
+                        f"Queue item {item_id!r} lease refused on the main thread"
+                    )
+                raise self.refused_error
+        return super().renew_lease(
+            item_id, claimed_by=claimed_by, claim_token=claim_token
+        )
+
+
+class _StaleHandoutQueue(FakeRemoteQueue):
+    """Hand out one superseded claim copy on the next ``next_item`` call."""
+
+    def __init__(self, items, **kwargs):
+        super().__init__(items, **kwargs)
+        self.stale_item: QueueItem | None = None
+
+    def next_item(self, worker_id: str = ""):
+        if self.stale_item is not None:
+            item = self.stale_item
+            self.stale_item = None
+            return copy.deepcopy(item)
+        return super().next_item(worker_id)
+
+
+def _main_thread_renew_calls(queue: FakeRemoteQueue) -> list:
+    return [
+        call for call in queue.calls_for("renew_lease")
+        if call.thread_name == "MainThread"
+    ]
+
+
+def test_LCKP_09_three_steps_make_four_main_thread_lease_checks(tmp_path, monkeypatch) -> None:
+    captured: list = []
+    real_start = runner_module._start_lease_heartbeat
+
+    def capture_start(*args, **kwargs):
+        heartbeat = real_start(*args, **kwargs)
+        captured.append(heartbeat)
+        return heartbeat
+
+    monkeypatch.setattr(runner_module, "_start_lease_heartbeat", capture_start)
+
+    effects: list[str] = []
+    queue = FakeRemoteQueue([_item("lease-checks")])
+    summary = _run(
+        queue,
+        _build(effects, step_names=("step-1", "step-2", "step-3")),
+        tmp_path / "transactions.db",
+    )
+
+    assert summary.completed == 1
+    assert effects == ["step-1", "step-2", "step-3"]
+    assert len(captured) == 1
+    assert captured[0].thread.name == "rpacore-lease-lease-checks"
+    assert threading.main_thread().name == "MainThread"
+    assert len(_main_thread_renew_calls(queue)) == 4
+    for call in queue.calls_for("renew_lease"):
+        if call.thread_name != "MainThread":
+            assert call.thread_name == captured[0].thread.name
+    _assert_no_overlap(queue)
+
+
+def test_LCKP_09_engine_retry_pass_adds_one_lease_check_per_rerun_step(tmp_path) -> None:
+    attempts: dict[str, int] = {}
+    effects: list[str] = []
+
+    class _FlakySystemStep(Step):
+        def execute(self, ctx: ProcessContext) -> None:
+            attempts[self.name] = attempts.get(self.name, 0) + 1
+            if self.name == "step-2" and attempts[self.name] == 1:
+                raise SystemException("transient step-2 failure", action=self.name)
+            effects.append(self.name)
+            ctx.state[self.name] = "done"
+
+    def build(item: QueueItem) -> Transaction:
+        return Transaction(
+            reference=item.reference,
+            steps=[
+                _FlakySystemStep(name, index)
+                for index, name in enumerate(("step-1", "step-2", "step-3"), 1)
+            ],
+            definition_identity=_IDENTITY,
+        )
+
+    queue = FakeRemoteQueue([_item("lease-retry")])
+    summary = run_queue_loop(
+        queue=queue,
+        engine=Engine(max_retries=1),
+        build_transaction=build,
+        config={},
+        credentials=_CREDS,
+        worker_id="worker-1",
+        transaction_db_path=str(tmp_path / "transactions.db"),
+    )
+
+    assert summary.completed == 1
+    assert attempts == {"step-1": 1, "step-2": 2, "step-3": 1}
+    assert effects == ["step-1", "step-2", "step-3"]
+    # transaction_started + first pass step_started x2 + retry pass step_started
+    # for the re-run step + first step_started for step-3.
+    assert len(_main_thread_renew_calls(queue)) == 5
+    _assert_no_overlap(queue)
+
+
+def test_LCKP_09_resumed_item_with_one_step_left_makes_two_main_thread_checks(tmp_path) -> None:
+    db_path = tmp_path / "transactions.db"
+    effects: list[str] = []
+    attempts: dict[str, int] = {}
+    queue = FakeRemoteQueue([_item("lease-resumed")])
+    build = _build(
+        effects,
+        attempts=attempts,
+        dying_name="step-3",
+        step_names=("step-1", "step-2", "step-3"),
+    )
+
+    with pytest.raises(KeyboardInterrupt):
+        _run(queue, build, db_path)
+
+    assert effects == ["step-1", "step-2"]
+    queue.expire_claim("lease-resumed")
+    queue.clear_calls()
+    summary = _run(queue, build, db_path)
+
+    assert summary.completed == 1
+    assert effects == ["step-1", "step-2", "step-3"]
+    assert len(_main_thread_renew_calls(queue)) == 2
+    _assert_no_overlap(queue)
+
+
+@pytest.mark.parametrize(
+    "refuse_where",
+    [
+        pytest.param("bind", id="[LCKP-10-bind]"),
+        pytest.param(1, id="[LCKP-10-transaction-started]"),
+        pytest.param(2, id="[LCKP-10-first-step-started]"),
+        pytest.param(4, id="[LCKP-10-later-step-started]"),
+    ],
+)
+def test_LCKP_10_lease_refused_starts_no_step_and_leaves_checkpoint_unsaved(
+    tmp_path, refuse_where
+) -> None:
+    db_path = tmp_path / "transactions.db"
+    effects: list[str] = []
+    queue = _MainThreadRenewQueue(
+        [_item("lease-refused"), _item("second-unclaimed")],
+        refuse_on_main_renew=refuse_where if isinstance(refuse_where, int) else None,
+    )
+    if refuse_where == "bind":
+        queue.fail_next(
+            "bind_transaction",
+            QueueLeaseLostError("claim replaced at bind"),
+            applied=False,
+        )
+    after_items: list = []
+
+    summary = _run(
+        queue,
+        _build(effects, step_names=("step-1", "step-2", "step-3")),
+        db_path,
+        after_item=lambda item, tx, err: after_items.append((item, tx, err)),
+    )
+
+    assert summary.processed == 1
+    assert summary.failed == 1
+    assert summary.lease_lost == 1
+    assert summary.completed == 0
+    assert after_items == []
+    assert queue.call_count("complete") == 0
+    assert queue.call_count("fail") == 0
+    assert queue.call_count("next_item") == 1
+    second = queue.get_item("second-unclaimed")
+    assert second is not None
+    assert second.status is QueueStatus.PENDING
+    assert second.claim_token == ""
+    assert second.claimed_by == ""
+    stored = queue.get_item("lease-refused")
+    assert stored is not None
+    assert stored.status is QueueStatus.IN_PROGRESS
+
+    records = list_transactions(str(db_path), readonly=True)
+    assert len(records) == 1
+    loaded = load_transaction(records[0].id, str(db_path), readonly=True)
+    events = [entry.event for entry in loaded.history]
+    if refuse_where == "bind":
+        assert queue.main_renewals == 0
+        assert stored.transaction_id == ""
+        assert effects == []
+        assert loaded.status is Status.PENDING
+        assert events == []
+    elif refuse_where == 1:
+        assert queue.main_renewals == 1
+        assert stored.transaction_id == loaded.id
+        assert effects == []
+        assert events == []
+    elif refuse_where == 2:
+        assert queue.main_renewals == 2
+        assert effects == []
+        assert events == [HistoryEvent.TRANSACTION_STARTED]
+    else:
+        assert queue.main_renewals == 4
+        assert effects == ["step-1", "step-2"]
+        assert events == [
+            HistoryEvent.TRANSACTION_STARTED,
+            HistoryEvent.STEP_STARTED,
+            HistoryEvent.STEP_SUCCEEDED,
+            HistoryEvent.STEP_STARTED,
+            HistoryEvent.STEP_SUCCEEDED,
+        ]
+        assert [entry.step_name for entry in loaded.history[-2:]] == ["step-2", "step-2"]
+    assert HistoryEvent.TRANSACTION_COMPLETED not in events
+    _assert_no_overlap(queue)
+
+
+@pytest.mark.parametrize(
+    "bind_error",
+    [
+        pytest.param(RuntimeError("bind transport down"), id="[LCKP-11-bind-runtime]"),
+        pytest.param(
+            ExecutionValidationError("bind invalid"),
+            id="[LCKP-11-bind-validation-error]",
+        ),
+    ],
+)
+def test_LCKP_11_bind_ordinary_exception_fails_with_retry(tmp_path, bind_error) -> None:
+    db_path = tmp_path / "transactions.db"
+    effects: list[str] = []
+    queue = FakeRemoteQueue([_item("bind-failure")], max_retries=0)
+    queue.fail_next("bind_transaction", bind_error, applied=False)
+    after_items: list = []
+
+    summary = _run(
+        queue,
+        _build(effects),
+        db_path,
+        after_item=lambda item, tx, err: after_items.append((item, tx, err)),
+    )
+
+    assert effects == []
+    assert summary.processed == 1
+    assert summary.failed == 1
+    assert summary.terminal_failed == 1
+    assert summary.retry_scheduled == 0
+    assert summary.persistence_errors == 0
+    assert summary.lease_lost == 0
+    fail_calls = queue.calls_for("fail")
+    assert len(fail_calls) == 1
+    assert fail_calls[0].retry is True
+    assert queue.call_count("complete") == 0
+    assert len(after_items) == 1
+    assert after_items[0][2] is not None
+    assert after_items[0][2].__cause__ is bind_error
+    stored = queue.get_item("bind-failure")
+    assert stored is not None
+    assert stored.status is QueueStatus.FAILED
+    assert stored.transaction_id == ""
+    _assert_no_overlap(queue)
+
+
+def test_LCKP_11_lease_check_ordinary_exception_fails_with_retry(tmp_path) -> None:
+    db_path = tmp_path / "transactions.db"
+    effects: list[str] = []
+    created: list[RuntimeError] = []
+
+    def make_error() -> RuntimeError:
+        error = RuntimeError("renew transport down")
+        created.append(error)
+        return error
+
+    queue = _MainThreadRenewQueue(
+        [_item("lease-check-failure")],
+        max_retries=0,
+        refuse_on_main_renew=1,
+        refuse_error=make_error,
+    )
+    after_items: list = []
+
+    summary = _run(
+        queue,
+        _build(effects),
+        db_path,
+        after_item=lambda item, tx, err: after_items.append((item, tx, err)),
+    )
+
+    assert effects == []
+    assert queue.main_renewals == 1
+    assert summary.processed == 1
+    assert summary.failed == 1
+    assert summary.terminal_failed == 1
+    assert summary.persistence_errors == 0
+    assert summary.lease_lost == 0
+    fail_calls = queue.calls_for("fail")
+    assert len(fail_calls) == 1
+    assert fail_calls[0].retry is True
+    assert queue.call_count("complete") == 0
+    assert len(after_items) == 1
+    error = after_items[0][2]
+    assert isinstance(error, runner_module._LeaseRenewalError)
+    assert error.__cause__ is created[0]
+    records = list_transactions(str(db_path), readonly=True)
+    assert len(records) == 1
+    loaded = load_transaction(records[0].id, str(db_path), readonly=True)
+    assert [entry.event for entry in loaded.history] == []
+    stored = queue.get_item("lease-check-failure")
+    assert stored is not None
+    assert stored.status is QueueStatus.FAILED
+    _assert_no_overlap(queue)
+
+
+def test_LCKP_10_death_at_lease_check_propagates_without_transition(tmp_path) -> None:
+    db_path = tmp_path / "transactions.db"
+    effects: list[str] = []
+    queue = _MainThreadRenewQueue(
+        [_item("death-at-check")],
+        refuse_on_main_renew=1,
+        refuse_error=KeyboardInterrupt,
+    )
+
+    with pytest.raises(KeyboardInterrupt):
+        _run(queue, _build(effects), db_path)
+
+    assert effects == []
+    assert queue.call_count("complete") == 0
+    assert queue.call_count("fail") == 0
+    records = list_transactions(str(db_path), readonly=True)
+    assert len(records) == 1
+    loaded = load_transaction(records[0].id, str(db_path), readonly=True)
+    assert [entry.event for entry in loaded.history] == []
+    _assert_no_overlap(queue)
+
+
+def test_LCKP_10_memory_error_at_lease_check_propagates_unwrapped(tmp_path) -> None:
+    db_path = tmp_path / "transactions.db"
+    effects: list[str] = []
+    queue = _MainThreadRenewQueue(
+        [_item("memory-error-at-check")],
+        refuse_on_main_renew=1,
+        refuse_error=MemoryError,
+    )
+
+    with pytest.raises(MemoryError) as excinfo:
+        _run(queue, _build(effects), db_path)
+
+    assert excinfo.value is queue.refused_error
+    assert effects == []
+    assert queue.call_count("complete") == 0
+    assert queue.call_count("fail") == 0
+    records = list_transactions(str(db_path), readonly=True)
+    assert len(records) == 1
+    loaded = load_transaction(records[0].id, str(db_path), readonly=True)
+    assert [entry.event for entry in loaded.history] == []
+    _assert_no_overlap(queue)
+
+
+def test_LCKP_11_ordinary_error_at_step_started_fails_with_retry(tmp_path) -> None:
+    db_path = tmp_path / "transactions.db"
+    effects: list[str] = []
+    created: list[RuntimeError] = []
+
+    def make_error() -> RuntimeError:
+        error = RuntimeError("renew transport down")
+        created.append(error)
+        return error
+
+    queue = _MainThreadRenewQueue(
+        [_item("step-started-check-failure")],
+        max_retries=0,
+        refuse_on_main_renew=2,
+        refuse_error=make_error,
+    )
+    after_items: list = []
+
+    summary = _run(
+        queue,
+        _build(effects),
+        db_path,
+        after_item=lambda item, tx, err: after_items.append((item, tx, err)),
+    )
+
+    assert effects == []
+    assert summary.failed == 1
+    assert summary.terminal_failed == 1
+    fail_calls = queue.calls_for("fail")
+    assert len(fail_calls) == 1
+    assert fail_calls[0].retry is True
+    assert queue.call_count("complete") == 0
+    assert len(after_items) == 1
+    error = after_items[0][2]
+    assert isinstance(error, runner_module._LeaseRenewalError)
+    assert error.__cause__ is created[0]
+    records = list_transactions(str(db_path), readonly=True)
+    assert len(records) == 1
+    loaded = load_transaction(records[0].id, str(db_path), readonly=True)
+    assert [entry.event for entry in loaded.history] == [
+        HistoryEvent.TRANSACTION_STARTED
+    ]
+    _assert_no_overlap(queue)
+
+
+def test_LCKP_14_stale_worker_resume_leaves_owner_progress_unchanged(tmp_path) -> None:
+    db_path = tmp_path / "transactions.db"
+    effects: list[str] = []
+    attempts: dict[str, int] = {}
+    holder: dict = {}
+    queue = _StaleHandoutQueue([_item("stale-resume")])
+
+    class _OwnerStep2(Step):
+        def execute(self, ctx: ProcessContext) -> None:
+            attempts[self.name] = attempts.get(self.name, 0) + 1
+            if attempts[self.name] == 1:
+                raise KeyboardInterrupt
+            if "stale_summary" not in holder:
+                before = serialize_transaction(
+                    load_transaction(ctx.transaction.id, str(db_path), readonly=True)
+                )
+                queue.stale_item = holder["stale_template"]
+                stale_after_items: list = []
+                stale_summary = _run(
+                    queue,
+                    build,
+                    db_path,
+                    after_item=lambda item, tx, err: stale_after_items.append((item, tx, err)),
+                )
+                after = serialize_transaction(
+                    load_transaction(ctx.transaction.id, str(db_path), readonly=True)
+                )
+                holder.update(
+                    stale_summary=stale_summary,
+                    stale_after_items=stale_after_items,
+                    before_stale=before,
+                    after_stale=after,
+                )
+            effects.append(self.name)
+            ctx.state[self.name] = "done"
+
+    def build(item: QueueItem) -> Transaction:
+        return Transaction(
+            reference=item.reference,
+            steps=[
+                _EffectStep("step-1", 1, effects),
+                _OwnerStep2("step-2", 2),
+                _EffectStep("step-3", 3, effects),
+            ],
+            definition_identity=_IDENTITY,
+        )
+
+    with pytest.raises(KeyboardInterrupt):
+        _run(queue, build, db_path)
+
+    assert effects == ["step-1"]
+    stored = queue.get_item("stale-resume")
+    assert stored is not None
+    assert stored.status is QueueStatus.IN_PROGRESS
+    transaction_id = stored.transaction_id
+    assert transaction_id
+    # The superseded claim from the dead first worker, bound item included.
+    holder["stale_template"] = stored
+    queue.expire_claim("stale-resume")
+
+    summary = _run(queue, build, db_path)
+
+    stale_summary = holder["stale_summary"]
+    assert stale_summary.processed == 1
+    assert stale_summary.failed == 1
+    assert stale_summary.lease_lost == 1
+    assert stale_summary.completed == 0
+    assert holder["stale_after_items"] == []
+    assert holder["before_stale"] == holder["after_stale"]
+    assert summary.completed == 1
+    assert summary.lease_lost == 0
+    assert attempts == {"step-2": 2}
+    assert effects == ["step-1", "step-2", "step-3"]
+    stored = queue.get_item("stale-resume")
+    assert stored is not None
+    assert stored.status is QueueStatus.SUCCESSFUL
+    assert stored.transaction_id == transaction_id
+    loaded = load_transaction(transaction_id, str(db_path), readonly=True)
+    assert loaded.status is Status.SUCCESSFUL
+    assert loaded.state == {"step-1": "done", "step-2": "done", "step-3": "done"}
+    # Exactly the owner's uninterrupted resumed-run history: the stale
+    # attempt added no entry.
+    assert [entry.event for entry in loaded.history] == [
+        HistoryEvent.TRANSACTION_STARTED,
+        HistoryEvent.STEP_STARTED,
+        HistoryEvent.STEP_SUCCEEDED,
+        HistoryEvent.STEP_STARTED,
+        HistoryEvent.STEP_INTERRUPTED,
+        HistoryEvent.TRANSACTION_RESUMED,
+        HistoryEvent.TRANSACTION_STARTED,
+        HistoryEvent.STEP_STARTED,
+        HistoryEvent.STEP_SUCCEEDED,
+        HistoryEvent.STEP_STARTED,
+        HistoryEvent.STEP_SUCCEEDED,
+        HistoryEvent.TRANSACTION_COMPLETED,
+    ]
+    assert [entry.step_name for entry in loaded.history if entry.event is HistoryEvent.STEP_STARTED] == [
+        "step-1", "step-2", "step-2", "step-3",
+    ]
     _assert_no_overlap(queue)
