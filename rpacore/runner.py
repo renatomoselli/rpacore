@@ -7,6 +7,7 @@ import socket
 import sqlite3
 import sys
 import threading
+from collections.abc import Iterable
 from contextlib import AbstractContextManager
 from dataclasses import dataclass, field
 from typing import Callable
@@ -14,6 +15,7 @@ from typing import Callable
 from rpacore._clock import _Clock, _SYSTEM_CLOCK
 from rpacore._definition import validate_definition_identity
 from rpacore._json_state import JsonStateError, validate_json_object
+from rpacore._kernel import _engine_run_kwargs, _validate_transition_args
 from rpacore._lease import (
     _LeaseHeartbeat,
     _LeaseRenewalError,
@@ -56,6 +58,7 @@ from rpacore.recovery import _prepare_resumed_transaction
 from rpacore.report import generate_report
 from rpacore.status import Status
 from rpacore.transaction import HistoryEvent, Transaction
+from rpacore.transition import ExecutionTransition
 
 
 _PERSISTENCE_SAVE_ATTEMPTS = 3
@@ -129,6 +132,8 @@ def run_queue_loop(
     transaction_db_path: str | None = None,
     resource_scope: AbstractContextManager[dict[str, object] | None] | None = None,
     on_finish: Callable[[QueueRunSummary], None] | None = None,
+    transition_sink: Callable[[ExecutionTransition], None] | None = None,
+    transition_state_fields: Iterable[str] = (),
 ) -> QueueRunSummary:
     """Drain a queue by running each item through the engine.
 
@@ -211,6 +216,12 @@ def run_queue_loop(
                            propagate after already-decided queue outcomes.
         on_finish:         Optional callback fired exactly once after the loop exits.
                            Receives the final summary. Exceptions are logged and swallowed.
+        transition_sink:   Optional callable receiving each execution transition
+                           fact synchronously in the worker thread.
+        transition_state_fields:
+                           Iterable of transaction state keys copied into each
+                           fact's checkpoint_state; requires transition_sink
+                           and is materialized once for the whole run.
 
     Returns:
         QueueRunSummary with counts of processed, completed, and failed items.
@@ -223,6 +234,9 @@ def run_queue_loop(
     run_error: BaseException | None = None
 
     try:
+        fields_tuple = _validate_transition_args(
+            transition_sink, transition_state_fields
+        )
         if transaction_db_path is not None:
             _require_checkpoint_provider(queue)
             try:
@@ -257,6 +271,8 @@ def run_queue_loop(
                 transaction_db_path=transaction_db_path,
                 shared_resources=shared_resources,
                 summary=summary,
+                transition_sink=transition_sink,
+                transition_state_fields=fields_tuple,
             )
 
         scope_resources = resource_scope.__enter__()
@@ -281,6 +297,8 @@ def run_queue_loop(
                 transaction_db_path=transaction_db_path,
                 shared_resources=shared_resources,
                 summary=summary,
+                transition_sink=transition_sink,
+                transition_state_fields=fields_tuple,
             )
         except BaseException as error:
             exc_info = sys.exc_info()
@@ -367,6 +385,8 @@ def _run_items(
     transaction_db_path: str | None,
     shared_resources: dict[str, object],
     summary: QueueRunSummary,
+    transition_sink: Callable[[ExecutionTransition], None] | None,
+    transition_state_fields: tuple[str, ...],
 ) -> QueueRunSummary:
     """Process queue items after lifecycle startup has completed."""
     while True:
@@ -397,6 +417,8 @@ def _run_items(
                 shared_resources=shared_resources,
                 summary=summary,
                 heartbeat=heartbeat,
+                transition_sink=transition_sink,
+                transition_state_fields=transition_state_fields,
             )
         finally:
             _stop_lease_heartbeat_preserving_error(heartbeat)
@@ -460,6 +482,8 @@ def _run_claimed_item(
     shared_resources: dict[str, object],
     summary: QueueRunSummary,
     heartbeat: _LeaseHeartbeat,
+    transition_sink: Callable[[ExecutionTransition], None] | None,
+    transition_state_fields: tuple[str, ...],
 ) -> bool:
     """Process one claimed item; return whether the queue loop should continue."""
     with bind_log_context(
@@ -483,6 +507,8 @@ def _run_claimed_item(
             shared_resources=shared_resources,
             summary=summary,
             heartbeat=heartbeat,
+            transition_sink=transition_sink,
+            transition_state_fields=transition_state_fields,
         )
 
 
@@ -503,6 +529,8 @@ def _run_claimed_item_with_context(
     shared_resources: dict[str, object],
     summary: QueueRunSummary,
     heartbeat: _LeaseHeartbeat,
+    transition_sink: Callable[[ExecutionTransition], None] | None,
+    transition_state_fields: tuple[str, ...],
 ) -> bool:
     """Process one claimed item with queue correlation bound."""
     transaction: Transaction | None = None
@@ -542,7 +570,12 @@ def _run_claimed_item_with_context(
                 log=log,
                 summary=summary,
             )
-            engine.run(ctx, checkpoint=checkpoint)
+            engine.run(
+                ctx,
+                **_engine_run_kwargs(
+                    checkpoint, transition_sink, transition_state_fields
+                ),
+            )
         heartbeat.raise_if_failed()
         validate_json_object(ctx.transaction.state, path="transaction.state")
         originally_intended_complete = ctx.transaction.status == Status.SUCCESSFUL

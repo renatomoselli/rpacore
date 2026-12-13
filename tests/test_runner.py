@@ -3332,6 +3332,8 @@ class TestQueueLeaseHeartbeat:
             shared_resources={},
             summary=summary,
             heartbeat=heartbeat,
+            transition_sink=None,
+            transition_state_fields=(),
         )
 
         assert len(renewal_threads) == 1

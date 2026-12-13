@@ -739,3 +739,51 @@ class TestExecuteTransactionSink:
         )
 
         assert seen == [(type(boom), boom)]
+
+    @pytest.mark.parametrize(
+        "kind",
+        [
+            pytest.param("list", id="SINK-11-list"),
+            pytest.param("tuple", id="SINK-11-tuple"),
+            pytest.param("generator", id="SINK-11-generator"),
+        ],
+    )
+    def test_state_fields_accept_any_iterable(self, kind: str) -> None:
+        facts: list[ExecutionTransition] = []
+        transaction = _transaction(_SuccessStep("step", 1))
+        transaction.state["seed"] = "present"
+        # shortcut: one-shot generator built here so a second iteration would be empty
+        fields = {
+            "list": ["seed", "done"],
+            "tuple": ("seed", "done"),
+            "generator": (field for field in ("seed", "done")),
+        }[kind]
+
+        execute_transaction(
+            transaction,
+            transition_sink=facts.append,
+            transition_state_fields=fields,
+        )
+
+        assert transaction.status is Status.SUCCESSFUL
+        assert facts
+        for fact in facts:
+            assert set(fact.checkpoint_state) <= {"seed", "done"}
+            if "seed" in fact.checkpoint_state:
+                assert fact.checkpoint_state["seed"] == "present"
+            if "done" in fact.checkpoint_state:
+                assert fact.checkpoint_state["done"] is True
+        assert facts[-1].checkpoint_state == {"seed": "present", "done": True}
+
+    @pytest.mark.parametrize("case", [pytest.param("old-signature", id="SINK-15")])
+    def test_old_signature_engine_works_without_sink(self, case: str) -> None:
+        class _OldSignatureEngine(Engine):
+            def run(self, ctx, *, checkpoint=None) -> None:  # type: ignore[override]
+                super().run(ctx, checkpoint=checkpoint)
+
+        transaction = _transaction(_SuccessStep("step", 1))
+
+        execute_transaction(transaction, engine=_OldSignatureEngine())
+
+        assert transaction.status is Status.SUCCESSFUL
+        assert transaction.state == {"done": True}
