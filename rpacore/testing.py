@@ -34,6 +34,22 @@ class _Violation(Exception):
         self.label = label
 
 
+_CallResult = TypeVar("_CallResult")
+
+
+def _call_must_succeed(description: str, call: Callable[[], _CallResult]) -> _CallResult:
+    try:
+        return call()
+    except MemoryError:
+        raise
+    except Exception as exc:
+        detail = (
+            f"{description} raised {type(exc).__name__}: "
+            f"{' '.join(str(exc).split())}"
+        )
+        raise _Violation(detail) from None
+
+
 def _claim_first(provider: QueueProvider, n: int, worker: str) -> QueueItem:
     item = QueueItem(reference=f"rpacore-conformance-{n}", payload={"conformance": n})
     expected_id = item.id
@@ -78,10 +94,11 @@ def _redeliver(
     provider: QueueProvider, item: QueueItem
 ) -> tuple[QueueItem, QueueAttemptOutcome | None]:
     expected_id = item.id
+    worker = item.claimed_by
     outcome = provider.fail(
         item.id, retry=True, claimed_by=item.claimed_by, claim_token=item.claim_token
     )
-    delivered = provider.next_item(item.claimed_by)
+    delivered = provider.next_item(worker)
     if delivered is None:
         raise _Violation(
             "next_item returned None after fail(retry=True); "
@@ -118,15 +135,12 @@ def _case_exclusive_claim(provider: QueueProvider) -> None:
 
 def _case_renew_current(provider: QueueProvider) -> None:
     item = _claim_first(provider, 1, _WORKER_A)
-    try:
-        provider.renew_lease(
+    _call_must_succeed(
+        "renew_lease",
+        lambda: provider.renew_lease(
             item.id, claimed_by=item.claimed_by, claim_token=item.claim_token
-        )
-    except MemoryError:
-        raise
-    except Exception as exc:
-        detail = f"renew_lease raised {type(exc).__name__}: {' '.join(str(exc).split())}"
-        raise _Violation(detail) from None
+        ),
+    )
 
 
 def _case_new_claim_token(provider: QueueProvider) -> None:
@@ -234,22 +248,29 @@ def _superseded_claim(provider: QueueProvider) -> _SupersededClaim | None:
     )
 
 
+def _require_stale_refusal(description: str, call: Callable[[], object]) -> None:
+    try:
+        call()
+    except QueueLeaseLostError:
+        return
+    raise _Violation(
+        f"{description} returned without raising QueueLeaseLostError "
+        "for a superseded claim"
+    )
+
+
 def _case_stale_bind_transaction(provider: QueueProvider) -> None:
     setup = _superseded_claim(provider)
     if setup is None:
         return
-    try:
-        provider.bind_transaction(
+    _require_stale_refusal(
+        "bind_transaction",
+        lambda: provider.bind_transaction(
             setup.first_id,
             uuid.uuid4().hex,
             claimed_by=setup.first_claimed_by,
             claim_token=setup.first_token,
-        )
-    except QueueLeaseLostError:
-        return
-    raise _Violation(
-        "bind_transaction returned without raising QueueLeaseLostError "
-        "for a superseded claim"
+        ),
     )
 
 
@@ -257,17 +278,13 @@ def _case_stale_renew_lease(provider: QueueProvider) -> None:
     setup = _superseded_claim(provider)
     if setup is None:
         return
-    try:
-        provider.renew_lease(
+    _require_stale_refusal(
+        "renew_lease",
+        lambda: provider.renew_lease(
             setup.first_id,
             claimed_by=setup.first_claimed_by,
             claim_token=setup.first_token,
-        )
-    except QueueLeaseLostError:
-        return
-    raise _Violation(
-        "renew_lease returned without raising QueueLeaseLostError "
-        "for a superseded claim"
+        ),
     )
 
 
@@ -275,17 +292,13 @@ def _case_stale_complete(provider: QueueProvider) -> None:
     setup = _superseded_claim(provider)
     if setup is None:
         return
-    try:
-        provider.complete(
+    _require_stale_refusal(
+        "complete",
+        lambda: provider.complete(
             setup.first_id,
             claimed_by=setup.first_claimed_by,
             claim_token=setup.first_token,
-        )
-    except QueueLeaseLostError:
-        return
-    raise _Violation(
-        "complete returned without raising QueueLeaseLostError "
-        "for a superseded claim"
+        ),
     )
 
 
@@ -362,31 +375,15 @@ def _case_settle_fail_retry(provider: QueueProvider) -> None:
         )
 
 
-_SettleResult = TypeVar("_SettleResult")
-
-
-def _second_settle(call: Callable[[], _SettleResult], description: str) -> _SettleResult:
-    try:
-        return call()
-    except MemoryError:
-        raise
-    except Exception as exc:
-        detail = (
-            f"{description} raised {type(exc).__name__}: "
-            f"{' '.join(str(exc).split())}"
-        )
-        raise _Violation(detail) from None
-
-
 def _case_repeat_complete(provider: QueueProvider) -> None:
     item = _claim_first(provider, 1, _WORKER_A)
     item_id, claimed_by, claim_token = item.id, item.claimed_by, item.claim_token
     provider.complete(item_id, claimed_by=claimed_by, claim_token=claim_token)
-    _second_settle(
+    _call_must_succeed(
+        "second complete",
         lambda: provider.complete(
             item_id, claimed_by=claimed_by, claim_token=claim_token
         ),
-        "second complete",
     )
 
 
@@ -396,11 +393,11 @@ def _repeat_fail(provider: QueueProvider, retry: bool) -> None:
     first_outcome = provider.fail(
         item_id, retry=retry, claimed_by=claimed_by, claim_token=claim_token
     )
-    second_outcome = _second_settle(
+    second_outcome = _call_must_succeed(
+        f"second fail(retry={retry})",
         lambda: provider.fail(
             item_id, retry=retry, claimed_by=claimed_by, claim_token=claim_token
         ),
-        f"second fail(retry={retry})",
     )
     if second_outcome != first_outcome:
         raise _Violation(
@@ -452,15 +449,12 @@ def _case_due_probe_claimed_item(provider: QueueProvider) -> None:
             f"has_due_item returned {result!r} while the only item is "
             "claimed, expected False"
         )
-    try:
-        provider.renew_lease(
+    _call_must_succeed(
+        "renew_lease",
+        lambda: provider.renew_lease(
             item.id, claimed_by=item.claimed_by, claim_token=item.claim_token
-        )
-    except MemoryError:
-        raise
-    except Exception as exc:
-        detail = f"renew_lease raised {type(exc).__name__}: {' '.join(str(exc).split())}"
-        raise _Violation(detail) from None
+        ),
+    )
 
 
 def _case_due_probe_delayed_item(provider: QueueProvider) -> None:

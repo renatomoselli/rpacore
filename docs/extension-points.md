@@ -44,8 +44,9 @@ A delayed item that `next_item` would not yet deliver therefore does not
 count. The probe is read-only: it must not claim an item, change any claim
 token, or change any lease. It returns a `bool`.
 
-The probe is optional. Providers without it keep working, and nothing in
-rpacore calls it yet.
+The probe is optional. Providers without it keep working, and `run_queue_loop`
+does not call it yet; the conformance kit calls it only to check it when
+present.
 
 ### Checking a provider with the conformance kit
 

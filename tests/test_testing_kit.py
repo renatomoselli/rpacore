@@ -518,6 +518,44 @@ def test_PCK_09_same_object_redelivery_with_new_token_passes(_pck_case) -> None:
     assert check_queue_provider(lambda: _SameObjectRedeliveryQueue()) is None
 
 
+class _SameObjectWorkerQueue(FakeRemoteQueue):
+    """Same-object redelivery that clears ``claimed_by`` in `fail` and is
+    worker-sensitive: an empty worker id gets an empty ``transaction_id``."""
+
+    def __init__(self, *args, **kwargs) -> None:
+        super().__init__(*args, **kwargs)
+        self._delivered_by_id: dict[str, QueueItem] = {}
+
+    def fail(self, item_id, *, retry=True, claimed_by, claim_token):
+        outcome = super().fail(
+            item_id, retry=retry, claimed_by=claimed_by, claim_token=claim_token
+        )
+        cached = self._delivered_by_id.get(item_id)
+        if cached is not None:
+            cached.claimed_by = ""
+        return outcome
+
+    def next_item(self, worker_id: str = ""):
+        item = super().next_item(worker_id)
+        if item is None:
+            return None
+        cached = self._delivered_by_id.get(item.id)
+        if cached is None:
+            self._delivered_by_id[item.id] = item
+            return item
+        cached.claim_token = item.claim_token
+        cached.transaction_id = item.transaction_id
+        cached.claimed_by = item.claimed_by
+        if not worker_id:
+            cached.transaction_id = ""
+        return cached
+
+
+@_requirement("PCK-11-same-object-worker")
+def test_PCK_11_same_object_worker_passes(_pck_case) -> None:
+    assert check_queue_provider(lambda: _SameObjectWorkerQueue()) is None
+
+
 class _BindStoresNothingQueue(FakeRemoteQueue):
     """`bind_transaction` stores nothing for a current claim."""
 
