@@ -12,7 +12,7 @@ import pytest
 
 from rpacore import ExecutionTransition
 from rpacore._json_state import JsonStateError
-from rpacore._kernel import _TransitionEmitter
+from rpacore._kernel import _TransitionEmitter, _TransitionSinkError
 from rpacore.context import ProcessContext
 from rpacore.engine import Engine
 from rpacore.exceptions import (
@@ -79,6 +79,15 @@ def _transaction(*steps: Step) -> Transaction:
         definition_identity="tests.transition/v1",
         metadata={"metadata_only": "not-a-transition"},
     )
+
+
+def _assert_no_sink_wrapper(exc: BaseException) -> None:
+    current: BaseException | None = exc
+    seen: set[int] = set()
+    while current is not None and id(current) not in seen:
+        seen.add(id(current))
+        assert not isinstance(current, _TransitionSinkError)
+        current = current.__context__
 
 
 def _normalized(transitions: list[ExecutionTransition]) -> list[dict[str, object]]:
@@ -165,7 +174,7 @@ def test_transition_is_minimized_allowlisted_and_detached_from_mutable_state() -
         terminal.event = "mutated"  # type: ignore[misc]
 
 
-def test_system_failure_recommends_retry_without_claiming_coordinator_truth() -> None:
+def test_system_failure_recommends_retry_without_claiming_queue_outcome() -> None:
     transitions: list[ExecutionTransition] = []
     tx = _transaction(_SystemFailureStep("fail", 1))
     Engine(max_retries=0).run(_ctx(tx), transition_sink=transitions.append)
@@ -794,3 +803,99 @@ class TestResumeFacts:
         ]
         assert older.sequence not in [fact.sequence for fact in facts[:2]]
         assert facts[2].event == HistoryEvent.TRANSACTION_STARTED.value
+
+    @pytest.mark.parametrize(
+        "case", [pytest.param("duplicate-step-name", id="SINK-05")]
+    )
+    def test_resume_facts_precede_validation_failure_completion(
+        self, tmp_path: Path, case: str
+    ) -> None:
+        resumed = _resumed_transaction(
+            tmp_path,
+            (Status.SUCCESSFUL, Status.IN_PROGRESS),
+            transaction_status=Status.IN_PROGRESS,
+            retry_count=2,
+        )
+        block = list(resumed.history[-2:])
+        resumed.steps[1].name = resumed.steps[0].name
+
+        facts: list[ExecutionTransition] = []
+        with pytest.raises(ExecutionValidationError):
+            Engine().run(_ctx(resumed), transition_sink=facts.append)
+
+        assert [fact.event for fact in facts] == [
+            HistoryEvent.STEP_INTERRUPTED.value,
+            HistoryEvent.TRANSACTION_RESUMED.value,
+            HistoryEvent.TRANSACTION_COMPLETED.value,
+        ]
+        assert [fact.sequence for fact in facts[:2]] == [
+            entry.sequence for entry in block
+        ]
+        assert facts[-1].outcome_category == OutcomeCategory.VALIDATION_FAILED.value
+
+    @pytest.mark.parametrize(
+        "case", [pytest.param("save-reload-resume-again", id="SINK-06")]
+    )
+    def test_resume_after_save_reload_emits_first_resume_block(
+        self, tmp_path: Path, case: str
+    ) -> None:
+        first = _resumed_transaction(
+            tmp_path,
+            (Status.SUCCESSFUL, Status.IN_PROGRESS),
+            transaction_status=Status.IN_PROGRESS,
+            retry_count=2,
+        )
+        first_block = list(first.history[-2:])
+        database = tmp_path / "transactions.db"
+        save_transaction(first, str(database))
+        fresh_steps = [
+            _SetStateStep(step.name, step.execution_order) for step in first.steps
+        ]
+        second = resume_transaction(
+            first.id,
+            fresh_steps,
+            db_path=str(database),
+            definition_identity=first.definition_identity,
+        )
+
+        assert list(second.history) == list(first.history)
+
+        facts: list[ExecutionTransition] = []
+        Engine().run(_ctx(second), transition_sink=facts.append)
+
+        assert [fact.event for fact in facts[:2]] == [
+            entry.event.value for entry in first_block
+        ]
+        assert [fact.sequence for fact in facts[:2]] == [
+            entry.sequence for entry in first_block
+        ]
+        assert [fact.occurred_at for fact in facts[:2]] == [
+            entry.timestamp.isoformat() for entry in first_block
+        ]
+        assert facts[2].event == HistoryEvent.TRANSACTION_STARTED.value
+
+    @pytest.mark.parametrize(
+        "case", [pytest.param("raise-on-first-resume-fact", id="SINK-07")]
+    )
+    def test_sink_failure_on_resume_fact_leaves_transaction_unchanged(
+        self, tmp_path: Path, case: str
+    ) -> None:
+        resumed = _resumed_transaction(
+            tmp_path,
+            (Status.SUCCESSFUL, Status.IN_PROGRESS),
+            transaction_status=Status.IN_PROGRESS,
+            retry_count=2,
+        )
+        before_history = list(resumed.history)
+        boom = RuntimeError("sink failed on resume fact")
+
+        def sink(fact: ExecutionTransition) -> None:
+            raise boom
+
+        with pytest.raises(RuntimeError) as excinfo:
+            Engine().run(_ctx(resumed), transition_sink=sink)
+
+        assert excinfo.value is boom
+        _assert_no_sink_wrapper(excinfo.value)
+        assert resumed.status is Status.PENDING
+        assert resumed.history == before_history

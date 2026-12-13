@@ -26,6 +26,7 @@ from rpacore import (
     execute_transaction,
     load_transaction,
 )
+from rpacore._kernel import _TransitionSinkError
 
 
 class _SuccessStep(Step):
@@ -58,6 +59,15 @@ def _transaction(*steps: Step) -> Transaction:
         steps=list(steps),
         definition_identity="tests.execution/v1",
     )
+
+
+def _assert_no_sink_wrapper(exc: BaseException) -> None:
+    current: BaseException | None = exc
+    seen: set[int] = set()
+    while current is not None and id(current) not in seen:
+        seen.add(id(current))
+        assert not isinstance(current, _TransitionSinkError)
+        current = current.__context__
 
 
 @contextmanager
@@ -532,3 +542,200 @@ class TestExecuteTransactionSink:
         assert [entry.sequence for entry in loaded.history] == [
             entry.sequence for entry in transaction.history
         ]
+
+    @pytest.mark.parametrize(
+        "case", [pytest.param("step-started", id="SINK-12")]
+    )
+    def test_sink_error_on_step_started_skips_persisting_save(
+        self, tmp_path: Path, case: str
+    ) -> None:
+        db_path = tmp_path / "rpacore.db"
+        transaction = _transaction(_SuccessStep("step1", 1))
+        boom = RuntimeError("sink failed on step_started")
+
+        def sink(fact: ExecutionTransition) -> None:
+            if fact.event == HistoryEvent.STEP_STARTED.value:
+                raise boom
+
+        with pytest.raises(RuntimeError) as excinfo:
+            execute_transaction(
+                transaction,
+                transaction_db_path=db_path,
+                transition_sink=sink,
+            )
+
+        assert excinfo.value is boom
+        _assert_no_sink_wrapper(excinfo.value)
+        loaded = load_transaction(transaction.id, str(db_path))
+        assert HistoryEvent.STEP_STARTED not in [
+            entry.event for entry in loaded.history
+        ]
+        assert [entry.event for entry in loaded.history] == [
+            HistoryEvent.TRANSACTION_STARTED
+        ]
+
+    @pytest.mark.parametrize(
+        ("kwargs", "error_type"),
+        [
+            pytest.param(
+                {"transition_sink": object()},
+                TypeError,
+                id="SINK-13-non-callable-sink",
+            ),
+            pytest.param(
+                {"transition_state_fields": ("done",)},
+                ValueError,
+                id="SINK-13-fields-without-sink",
+            ),
+        ],
+    )
+    def test_invalid_sink_arguments_fail_before_scope_or_mutation(
+        self, kwargs: dict[str, object], error_type: type[Exception]
+    ) -> None:
+        events: list[str] = []
+
+        class _RecordingScope:
+            def __enter__(self) -> dict[str, object]:
+                events.append("enter")
+                return {}
+
+            def __exit__(
+                self,
+                exc_type: type[BaseException] | None,
+                exc: BaseException | None,
+                tb: object,
+            ) -> bool:
+                events.append("exit")
+                return False
+
+        transaction = _transaction(_SuccessStep("step", 1))
+
+        with pytest.raises(error_type):
+            execute_transaction(
+                transaction, resource_scope=_RecordingScope(), **kwargs  # type: ignore[arg-type]
+            )
+
+        assert events == []
+        assert transaction.status is Status.PENDING
+        assert transaction.history == []
+
+    @pytest.mark.parametrize(
+        "case",
+        [
+            pytest.param("suppressing-scope", id="SINK-14-suppressing-scope"),
+            pytest.param("failing-exit", id="SINK-14-failing-exit"),
+        ],
+    )
+    def test_sink_error_is_unsuppressible_by_resource_scope(self, case: str) -> None:
+        boom = RuntimeError("sink failed")
+        cleanup = RuntimeError("cleanup failed")
+        seen: list[tuple[type[BaseException] | None, BaseException | None, object, bool]] = []
+
+        class _Scope:
+            def __enter__(self) -> dict[str, object]:
+                return {}
+
+            def __exit__(
+                self,
+                exc_type: type[BaseException] | None,
+                exc: BaseException | None,
+                tb: object,
+            ) -> bool:
+                seen.append(
+                    (exc_type, exc, tb, tb is (exc.__traceback__ if exc else None))
+                )
+                if case == "failing-exit":
+                    raise cleanup
+                return True
+
+        def sink(fact: ExecutionTransition) -> None:
+            raise boom
+
+        transaction = _transaction(_SuccessStep("step", 1))
+        if case == "failing-exit":
+            with pytest.raises(RuntimeError, match="cleanup failed") as excinfo:
+                execute_transaction(
+                    transaction,
+                    resource_scope=_Scope(),
+                    transition_sink=sink,
+                )
+            assert excinfo.value is cleanup
+            assert excinfo.value.__cause__ is boom
+            assert not isinstance(excinfo.value.__cause__, _TransitionSinkError)
+            _assert_no_sink_wrapper(excinfo.value)
+        else:
+            with pytest.raises(RuntimeError, match="sink failed") as excinfo:
+                execute_transaction(
+                    transaction,
+                    resource_scope=_Scope(),
+                    transition_sink=sink,
+                )
+            assert excinfo.value is boom
+            _assert_no_sink_wrapper(excinfo.value)
+
+        assert len(seen) == 1
+        exc_type, exc, tb, tb_is_exc_tb = seen[0]
+        assert exc_type is type(boom)
+        assert exc is boom
+        assert tb is not None
+        assert tb_is_exc_tb
+
+    @pytest.mark.parametrize(
+        "case", [pytest.param("contextmanager-reraise", id="SINK-14")]
+    )
+    def test_sink_error_reraised_by_contextmanager_scope(self, case: str) -> None:
+        boom = ValueError("sink failed")
+
+        @contextmanager
+        def scope() -> Iterator[dict[str, object]]:
+            try:
+                yield {}
+            finally:
+                pass
+
+        def sink(fact: ExecutionTransition) -> None:
+            raise boom
+
+        transaction = _transaction(_SuccessStep("step", 1))
+        with pytest.raises(ValueError, match="sink failed") as excinfo:
+            execute_transaction(
+                transaction,
+                resource_scope=scope(),
+                transition_sink=sink,
+            )
+
+        assert excinfo.value is boom
+        assert excinfo.value.__cause__ is None
+        _assert_no_sink_wrapper(excinfo.value)
+
+    @pytest.mark.parametrize(
+        "case", [pytest.param("memory-error-carve-out", id="SINK-14")]
+    )
+    def test_sink_memory_error_keeps_existing_scope_rule(self, case: str) -> None:
+        boom = MemoryError("sink out of memory")
+        seen: list[tuple[type[BaseException] | None, BaseException | None]] = []
+
+        class _Scope:
+            def __enter__(self) -> dict[str, object]:
+                return {}
+
+            def __exit__(
+                self,
+                exc_type: type[BaseException] | None,
+                exc: BaseException | None,
+                tb: object,
+            ) -> bool:
+                seen.append((exc_type, exc))
+                return True
+
+        def sink(fact: ExecutionTransition) -> None:
+            raise boom
+
+        transaction = _transaction(_SuccessStep("step", 1))
+        execute_transaction(
+            transaction,
+            resource_scope=_Scope(),
+            transition_sink=sink,
+        )
+
+        assert seen == [(type(boom), boom)]
