@@ -67,10 +67,14 @@ it validates the transaction and before any other fact of the run. Resume
 facts replay entries that may already be durable, so they are not ordered
 behind a checkpoint in that run, and emitting them appends no history entry.
 If validation then fails, the sink receives those resume facts before the
-`transaction_completed` fact; that fact has no checkpoint in that run.
-Continuity across attempts needs the same sink, or the same store behind it,
-on every attempt: a sink first attached at a redelivery starts at that run's
-resume facts and does not receive earlier facts.
+`transaction_completed` fact. Resume facts always carry an empty
+`checkpoint_state`, even when `transition_state_fields` selects keys present
+in the state. Continuity across attempts needs the same sink, or the same
+store behind it, on every attempt: a sink first attached at a redelivery
+starts at that run's resume facts and does not receive earlier facts. In
+`run_queue_loop`, validation that rejects a built transaction before
+`Engine.run` — wiring or definition-identity/binding checks during resume
+preparation — emits no facts, resume or otherwise.
 
 The sink is synchronous: if it raises, the exception propagates, user
 execution stops before the next enforceable effect boundary, and the

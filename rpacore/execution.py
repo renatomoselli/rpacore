@@ -15,6 +15,7 @@ from rpacore._definition import validate_definition_identity
 from rpacore._kernel import (
     _TransitionSinkError,
     _engine_run_kwargs,
+    _sink_exc_info,
     _validate_transition_args,
 )
 from rpacore._sqlite_retry import is_transient_sqlite_lock, sqlite_retry_delay
@@ -118,9 +119,7 @@ def execute_transaction(
             resource_scope.__exit__(None, None, None)
     if sink_error is not None and resource_scope is not None:
         try:
-            resource_scope.__exit__(
-                type(sink_error), sink_error, sink_error.__traceback__
-            )
+            resource_scope.__exit__(*_sink_exc_info(sink_error))
         except BaseException as cleanup_exc:
             cleanup_error = cleanup_exc
     if cleanup_error is not None and cleanup_error is not sink_error:

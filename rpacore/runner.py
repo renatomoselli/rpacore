@@ -10,13 +10,17 @@ import threading
 from collections.abc import Iterable
 from contextlib import AbstractContextManager
 from dataclasses import dataclass, field
-from types import TracebackType
 from typing import Callable
 
 from rpacore._clock import _Clock, _SYSTEM_CLOCK
 from rpacore._definition import validate_definition_identity
 from rpacore._json_state import JsonStateError, validate_json_object
-from rpacore._kernel import _TransitionSinkError, _engine_run_kwargs, _validate_transition_args
+from rpacore._kernel import (
+    _TransitionSinkError,
+    _engine_run_kwargs,
+    _sink_exc_info,
+    _validate_transition_args,
+)
 from rpacore._lease import (
     _LeaseHeartbeat,
     _LeaseRenewalError,
@@ -221,7 +225,8 @@ def run_queue_loop(
                            fact synchronously in the worker thread.
         transition_state_fields:
                            Iterable of transaction state keys copied into each
-                           fact's checkpoint_state; requires transition_sink
+                           fact's checkpoint_state (resume facts carry an
+                           empty checkpoint_state); requires transition_sink
                            and is materialized once for the whole run.
 
     Returns:
@@ -278,6 +283,7 @@ def run_queue_loop(
             )
 
         scope_resources = resource_scope.__enter__()
+        deferred_sink: Exception | None = None
         try:
             if scope_resources is not None:
                 if not isinstance(scope_resources, dict):
@@ -304,34 +310,34 @@ def run_queue_loop(
             )
         except BaseException as error:
             exc_info = sys.exc_info()
-            note_target: BaseException | None = None
-            exit_info: tuple[
-                type[BaseException] | None,
-                BaseException | None,
-                TracebackType | None,
-            ] = exc_info
             if isinstance(error, _TransitionSinkError):
-                note_target = error.original
-                exit_info = (
-                    type(note_target),
-                    note_target,
-                    note_target.__traceback__,
-                )
+                # Defer __exit__ until after this handler so a cleanup
+                # failure (or a scope re-raising the sink exception) is
+                # not born with the wrapper as its context.
+                deferred_sink = error.original
             elif isinstance(error, _FATAL_SIGNALS):
-                note_target = error
-            if note_target is not None:
                 try:
-                    resource_scope.__exit__(*exit_info)
+                    resource_scope.__exit__(*exc_info)
                 except BaseException as cleanup_error:
-                    _add_cleanup_failure_note(
-                        note_target, "resource_scope", cleanup_error
-                    )
+                    if cleanup_error is not error:
+                        _add_cleanup_failure_note(
+                            error, "resource_scope", cleanup_error
+                        )
                 raise
-            if not resource_scope.__exit__(*exc_info):
+            elif not resource_scope.__exit__(*exc_info):
                 raise
             result = summary
         else:
             resource_scope.__exit__(None, None, None)
+        if deferred_sink is not None:
+            try:
+                resource_scope.__exit__(*_sink_exc_info(deferred_sink))
+            except BaseException as cleanup_error:
+                if cleanup_error is not deferred_sink:
+                    _add_cleanup_failure_note(
+                        deferred_sink, "resource_scope", cleanup_error
+                    )
+            raise _TransitionSinkError(deferred_sink)
         _log_resource_scope(log, "resource_scope_released", worker_id, shared_resources)
         return result
     except _TransitionSinkError as exc:
@@ -377,9 +383,11 @@ def run_queue_loop(
                 exc_info=(type(run_error), run_error, run_error.__traceback__)
                 if run_error is not None else None,
             )
-        # Raise after the except clause so the wrapper is not its context.
-        if sink_error_to_raise is not None:
+        # Raise after the except clause so the wrapper is not its context,
+        # unless a fatal signal is already propagating (e.g. from on_finish).
+        if sink_error_to_raise is not None and sys.exception() is None:
             raise sink_error_to_raise
+    return summary
 
 
 def _add_cleanup_failure_note(
@@ -717,64 +725,96 @@ def _run_claimed_item_with_context(
             result = True
 
     if result is None:
-        if sink_error is not None:
-            retry = True
-        elif isinstance(outcome_error, _CheckpointError):
-            retry = outcome_error.retry
-        elif isinstance(outcome_error, _DurableTransactionBindingError):
-            retry = False
-        elif isinstance(outcome_error, _LeaseRenewalError):
-            retry = True
-        elif isinstance(outcome_error, (ExecutionValidationError, JsonStateError)):
-            retry = False
-        else:
-            retry = (
-                retry_business_failures
-                or outcome_error is not None
-                or not _transaction_has_only_business_failures(transaction)
-            )
-        with heartbeat.operation_lock:
-            transition_outcome, transition_error = _fail_queue_item_with_retries(
-                queue,
-                item,
-                retry=retry,
-                worker_id=worker_id,
-                log=log,
-            )
-        if isinstance(transition_error, QueueLeaseLostError):
-            summary.failed += 1
-            summary.lease_lost += 1
-            _log_lease_lost(log, item, worker_id, transition_error)
-            result = False
-        elif transition_error is not None:
-            if sink_error is not None:
-                log.error(
-                    "Queue fail transition failed after sink error",
-                    extra={"event": "queue_item_transition_error", "queue_item_id": item.id, "queue_reference": item.reference, "worker_id": worker_id},
-                    exc_info=(type(transition_error), transition_error, transition_error.__traceback__),
-                )
-                _add_cleanup_failure_note(sink_error, "queue.fail", transition_error)
-                result = False
-            else:
-                raise transition_error
-        else:
-            summary.failed += 1
-            if transition_outcome is QueueAttemptOutcome.RETRY_SCHEDULED:
-                summary.retry_scheduled += 1
-            elif transition_outcome is QueueAttemptOutcome.FAILED:
-                summary.terminal_failed += 1
-            else:
-                summary.transition_unknown += 1
-            if not error and not callback_failed and ctx is not None:
-                log.warning(
-                    "Queue item failed (transaction status: %s)",
-                    ctx.transaction.status,
-                    extra={"event": "queue_item_fail", "queue_item_id": item.id, "queue_reference": item.reference, "worker_id": worker_id},
-                )
-            result = True
+        result = _fail_claimed_item_disposition(
+            queue,
+            item,
+            worker_id=worker_id,
+            log=log,
+            summary=summary,
+            heartbeat=heartbeat,
+            transaction=transaction,
+            ctx=ctx,
+            error=error,
+            outcome_error=outcome_error,
+            callback_failed=callback_failed,
+            sink_error=sink_error,
+            retry_business_failures=retry_business_failures,
+        )
     if sink_error is not None:
         raise _TransitionSinkError(sink_error)
     return result if result is not None else False
+
+
+def _fail_claimed_item_disposition(
+    queue: QueueProvider,
+    item: QueueItem,
+    *,
+    worker_id: str,
+    log: logging.Logger,
+    summary: QueueRunSummary,
+    heartbeat: _LeaseHeartbeat,
+    transaction: Transaction | None,
+    ctx: ProcessContext | None,
+    error: Exception | None,
+    outcome_error: Exception | None,
+    callback_failed: bool,
+    sink_error: Exception | None,
+    retry_business_failures: bool,
+) -> bool:
+    """Fail the claimed item for retry or terminally; return whether to continue."""
+    if sink_error is not None:
+        retry = True
+    elif isinstance(outcome_error, _CheckpointError):
+        retry = outcome_error.retry
+    elif isinstance(outcome_error, _DurableTransactionBindingError):
+        retry = False
+    elif isinstance(outcome_error, _LeaseRenewalError):
+        retry = True
+    elif isinstance(outcome_error, (ExecutionValidationError, JsonStateError)):
+        retry = False
+    else:
+        retry = (
+            retry_business_failures
+            or outcome_error is not None
+            or not _transaction_has_only_business_failures(transaction)
+        )
+    with heartbeat.operation_lock:
+        transition_outcome, transition_error = _fail_queue_item_with_retries(
+            queue,
+            item,
+            retry=retry,
+            worker_id=worker_id,
+            log=log,
+        )
+    if isinstance(transition_error, QueueLeaseLostError):
+        summary.failed += 1
+        summary.lease_lost += 1
+        _log_lease_lost(log, item, worker_id, transition_error)
+        return False
+    if transition_error is not None:
+        if sink_error is not None:
+            log.error(
+                "Queue fail transition failed after sink error",
+                extra={"event": "queue_item_transition_error", "queue_item_id": item.id, "queue_reference": item.reference, "worker_id": worker_id},
+                exc_info=(type(transition_error), transition_error, transition_error.__traceback__),
+            )
+            _add_cleanup_failure_note(sink_error, "queue.fail", transition_error)
+            return False
+        raise transition_error
+    summary.failed += 1
+    if transition_outcome is QueueAttemptOutcome.RETRY_SCHEDULED:
+        summary.retry_scheduled += 1
+    elif transition_outcome is QueueAttemptOutcome.FAILED:
+        summary.terminal_failed += 1
+    else:
+        summary.transition_unknown += 1
+    if not error and not callback_failed and ctx is not None:
+        log.warning(
+            "Queue item failed (transaction status: %s)",
+            ctx.transaction.status,
+            extra={"event": "queue_item_fail", "queue_item_id": item.id, "queue_reference": item.reference, "worker_id": worker_id},
+        )
+    return True
 
 
 def _claimed_item_checkpoint(

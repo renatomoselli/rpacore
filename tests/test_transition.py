@@ -12,7 +12,7 @@ import pytest
 
 from rpacore import ExecutionTransition
 from rpacore._json_state import JsonStateError
-from rpacore._kernel import _TransitionEmitter, _TransitionSinkError
+from rpacore._kernel import _TransitionEmitter
 from rpacore.context import ProcessContext
 from rpacore.engine import Engine
 from rpacore.exceptions import (
@@ -26,6 +26,7 @@ from rpacore.recovery import resume_transaction
 from rpacore.step import Step
 from rpacore.status import Status
 from rpacore.transaction import HistoryEvent, Transaction
+from tests.sink_helpers import assert_no_sink_wrapper as _assert_no_sink_wrapper
 
 
 _RECORD_FIELDS = {
@@ -79,15 +80,6 @@ def _transaction(*steps: Step) -> Transaction:
         definition_identity="tests.transition/v1",
         metadata={"metadata_only": "not-a-transition"},
     )
-
-
-def _assert_no_sink_wrapper(exc: BaseException) -> None:
-    current: BaseException | None = exc
-    seen: set[int] = set()
-    while current is not None and id(current) not in seen:
-        seen.add(id(current))
-        assert not isinstance(current, _TransitionSinkError)
-        current = current.__context__
 
 
 def _normalized(transitions: list[ExecutionTransition]) -> list[dict[str, object]]:

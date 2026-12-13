@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 from collections.abc import Callable, Iterable
+from types import TracebackType
 from typing import TypedDict
 
 from rpacore.outcome import OutcomeCategory
@@ -19,11 +20,18 @@ _TransitionSink = Callable[[ExecutionTransition], None]
 
 
 class _TransitionSinkError(Exception):
-    """Tag a runner sink failure so the runner can recognize its origin."""
+    """Tag a workflow sink failure so the runner can recognize its origin."""
 
     def __init__(self, original: Exception) -> None:
         super().__init__(original)
         self.original = original
+
+
+def _sink_exc_info(
+    original: Exception,
+) -> tuple[type[Exception], Exception, TracebackType | None]:
+    """Return the ``__exit__`` argument triple for a sink exception."""
+    return (type(original), original, original.__traceback__)
 
 
 class _EngineRunKwargs(TypedDict, total=False):

@@ -27,6 +27,8 @@ from rpacore import (
     load_transaction,
 )
 from rpacore._kernel import _TransitionSinkError
+from tests.sink_helpers import OldSignatureEngine
+from tests.sink_helpers import assert_no_sink_wrapper as _assert_no_sink_wrapper
 
 
 class _SuccessStep(Step):
@@ -59,15 +61,6 @@ def _transaction(*steps: Step) -> Transaction:
         steps=list(steps),
         definition_identity="tests.execution/v1",
     )
-
-
-def _assert_no_sink_wrapper(exc: BaseException) -> None:
-    current: BaseException | None = exc
-    seen: set[int] = set()
-    while current is not None and id(current) not in seen:
-        seen.add(id(current))
-        assert not isinstance(current, _TransitionSinkError)
-        current = current.__context__
 
 
 @contextmanager
@@ -777,13 +770,9 @@ class TestExecuteTransactionSink:
 
     @pytest.mark.parametrize("case", [pytest.param("old-signature", id="SINK-15")])
     def test_old_signature_engine_works_without_sink(self, case: str) -> None:
-        class _OldSignatureEngine(Engine):
-            def run(self, ctx, *, checkpoint=None) -> None:  # type: ignore[override]
-                super().run(ctx, checkpoint=checkpoint)
-
         transaction = _transaction(_SuccessStep("step", 1))
 
-        execute_transaction(transaction, engine=_OldSignatureEngine())
+        execute_transaction(transaction, engine=OldSignatureEngine())
 
         assert transaction.status is Status.SUCCESSFUL
         assert transaction.state == {"done": True}

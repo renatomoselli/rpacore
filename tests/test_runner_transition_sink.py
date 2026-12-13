@@ -14,7 +14,6 @@ import pytest
 
 import rpacore.runner as runner_module
 from rpacore._json_state import JsonStateError
-from rpacore._kernel import _TransitionSinkError
 from rpacore.context import ProcessContext
 from rpacore.credentials import EnvCredentialProvider
 from rpacore.engine import Engine
@@ -32,6 +31,8 @@ from rpacore.step import Step
 from rpacore.transaction import HistoryEvent, Transaction
 from rpacore.transition import ExecutionTransition
 from tests.fake_remote_queue import FakeRemoteQueue
+from tests.sink_helpers import OldSignatureEngine
+from tests.sink_helpers import assert_no_sink_wrapper as _assert_no_sink_wrapper
 
 
 _IDENTITY = "tests.runner-transition-sink/v1"
@@ -54,18 +55,6 @@ def _build_success(item: QueueItem) -> Transaction:
         steps=[_SuccessStep("step", 1)],
         definition_identity=_IDENTITY,
     )
-
-
-def _assert_no_sink_wrapper(exc: BaseException) -> None:
-    seen: set[int] = set()
-    stack: list[BaseException | None] = [exc]
-    while stack:
-        current = stack.pop()
-        if current is None or id(current) in seen:
-            continue
-        seen.add(id(current))
-        assert not isinstance(current, _TransitionSinkError)
-        stack.extend([current.__context__, current.__cause__])
 
 
 def _sqlite_queue(tmp_path: Path, items: list[QueueItem], *, max_retries: int = 1) -> SqliteQueue:
@@ -184,14 +173,10 @@ def test_sink_forwarded_through_resource_scope_branch(
 
 @pytest.mark.parametrize("case", [pytest.param("old", id="SINK-15")])
 def test_old_signature_engine_without_sink_through_queue(tmp_path: Path, case: str) -> None:
-    class _OldSignatureEngine(Engine):
-        def run(self, ctx, *, checkpoint=None) -> None:  # type: ignore[override]
-            super().run(ctx, checkpoint=checkpoint)
-
     queue = _sqlite_queue(tmp_path, [_item("old-signature")])
     summary = run_queue_loop(
         queue=queue,
-        engine=_OldSignatureEngine(),
+        engine=OldSignatureEngine(),
         build_transaction=_build_success,
         config={},
         credentials=_CREDS,
@@ -878,4 +863,77 @@ def test_heartbeat_stop_failure_noted_on_sink_error(
         "lease heartbeat cleanup also raised RuntimeError: "
         "heartbeat stop unavailable"
     ]
+    _assert_no_sink_wrapper(excinfo.value)
+
+
+@pytest.mark.parametrize(
+    "fatal",
+    [
+        pytest.param(KeyboardInterrupt(), id="SINK-23-on-finish-keyboard-interrupt"),
+        pytest.param(MemoryError("finish"), id="SINK-23-on-finish-memory-error"),
+    ],
+)
+def test_fatal_on_finish_signal_supersedes_pending_sink_error(
+    tmp_path: Path, fatal: BaseException
+) -> None:
+    queue = _sqlite_queue(tmp_path, [_item("fatal-finish")], max_retries=1)
+    boom = RuntimeError("sink failed")
+    summaries: list[QueueRunSummary] = []
+
+    def sink(fact: ExecutionTransition) -> None:
+        raise boom
+
+    def on_finish(summary: QueueRunSummary) -> None:
+        summaries.append(summary)
+        raise fatal
+
+    with pytest.raises(type(fatal)) as excinfo:
+        run_queue_loop(
+            queue=queue,
+            engine=Engine(),
+            build_transaction=_build_success,
+            config={},
+            credentials=_CREDS,
+            worker_id="worker-1",
+            on_finish=on_finish,
+            transition_sink=sink,
+        )
+
+    assert excinfo.value is fatal
+    assert len(summaries) == 1
+
+
+@pytest.mark.parametrize(
+    "case", [pytest.param("scope-reraise", id="SINK-25-scope-reraise")]
+)
+def test_scope_reraising_sink_exception_gets_no_cleanup_note(
+    tmp_path: Path, case: str
+) -> None:
+    queue = _sqlite_queue(tmp_path, [_item("scope-reraise-item")], max_retries=1)
+    boom = RuntimeError("sink failed")
+
+    class _ReraiseScope:
+        def __enter__(self) -> dict[str, object]:
+            return {}
+
+        def __exit__(self, exc_type, exc, tb) -> bool:
+            raise exc
+
+    def sink(fact: ExecutionTransition) -> None:
+        raise boom
+
+    with pytest.raises(RuntimeError, match="sink failed") as excinfo:
+        run_queue_loop(
+            queue=queue,
+            engine=Engine(),
+            build_transaction=_build_success,
+            config={},
+            credentials=_CREDS,
+            worker_id="worker-1",
+            resource_scope=_ReraiseScope(),
+            transition_sink=sink,
+        )
+
+    assert excinfo.value is boom
+    assert getattr(excinfo.value, "__notes__", []) == []
     _assert_no_sink_wrapper(excinfo.value)
