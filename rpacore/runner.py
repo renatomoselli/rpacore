@@ -1191,6 +1191,18 @@ def _transaction_for_queue_item(
     operation_lock: threading.RLock,
 ) -> tuple[Transaction, int]:
     if transaction_db_path is None:
+        if bool(getattr(item, "fresh_attempt", False)):
+            log.warning(
+                "Fresh attempt flag ignored because no transaction database is configured",
+                extra={
+                    "event": "queue_fresh_attempt_ignored",
+                    "queue_item_id": item.id,
+                    "queue_reference": item.reference,
+                    "transaction_id": item.transaction_id,
+                    "reason": "no transaction_db_path",
+                    "worker_id": worker_id,
+                },
+            )
         transaction = build_transaction(item)
         _seed_transaction_state_from_payload(transaction, item, worker_id=worker_id, log=log)
         transaction.validate_for_execution()
