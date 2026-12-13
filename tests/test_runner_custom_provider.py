@@ -37,19 +37,33 @@ class _EffectStep(Step):
         *,
         events: list | None = None,
         delay: float = 0.0,
+        attempts: dict[str, int] | None = None,
+        die_on_first_attempt: bool = False,
+        die_after_effect: bool = False,
     ) -> None:
         super().__init__(name, order)
         self._effects = effects
         self._events = events
         self._delay = delay
+        self._attempts = attempts
+        self._die_on_first_attempt = die_on_first_attempt
+        self._die_after_effect = die_after_effect
 
     def execute(self, ctx: ProcessContext) -> None:
         if self._delay:
             time.sleep(self._delay)
+        dies = False
+        if self._attempts is not None:
+            self._attempts[self.name] = self._attempts.get(self.name, 0) + 1
+            dies = self._die_on_first_attempt and self._attempts[self.name] == 1
+        if dies and not self._die_after_effect:
+            raise KeyboardInterrupt
         self._effects.append(self.name)
         if self._events is not None:
             self._events.append(("step", self.name))
         ctx.state[self.name] = "done"
+        if dies and self._die_after_effect:
+            raise KeyboardInterrupt
 
 
 def _item(reference: str, *, transaction_id: str = "") -> QueueItem:
@@ -69,6 +83,9 @@ def _build(
     transaction_id: str | None = None,
     step_names: tuple[str, ...] = ("step-1",),
     delay: float = 0.0,
+    attempts: dict[str, int] | None = None,
+    dying_name: str | None = None,
+    after_effect: bool = False,
 ):
     def build(item: QueueItem) -> Transaction:
         if builds is not None:
@@ -76,7 +93,16 @@ def _build(
         return Transaction(
             reference=item.reference,
             steps=[
-                _EffectStep(name, index, effects, events=events, delay=delay)
+                _EffectStep(
+                    name,
+                    index,
+                    effects,
+                    events=events,
+                    delay=delay,
+                    attempts=attempts if name == dying_name else None,
+                    die_on_first_attempt=name == dying_name,
+                    die_after_effect=after_effect if name == dying_name else False,
+                )
                 for index, name in enumerate(step_names, 1)
             ],
             definition_identity=_IDENTITY,
@@ -667,3 +693,343 @@ def test_fake_remote_queue_renew_delay_judges_on_arrival_and_detects_overlap() -
         queue.renew_lease(
             "delayed", claimed_by="worker-a", claim_token=claimed.claim_token
         )
+
+
+def test_LCKP_04_death_inside_step_resumes_same_transaction(tmp_path) -> None:
+    db_path = tmp_path / "transactions.db"
+    effects: list[str] = []
+    attempts: dict[str, int] = {}
+    queue = FakeRemoteQueue([_item("resume-inside-step")])
+    build = _build(
+        effects,
+        attempts=attempts,
+        dying_name="step-2",
+        step_names=("step-1", "step-2", "step-3"),
+    )
+
+    with pytest.raises(KeyboardInterrupt):
+        _run(queue, build, db_path)
+
+    assert effects == ["step-1"]
+    stored = queue.get_item("resume-inside-step")
+    assert stored is not None
+    assert stored.status is QueueStatus.IN_PROGRESS
+    transaction_id = stored.transaction_id
+    assert transaction_id
+    first = load_transaction(transaction_id, str(db_path), readonly=True)
+    assert first.status is Status.IN_PROGRESS
+    assert [entry.event for entry in first.history] == [
+        HistoryEvent.TRANSACTION_STARTED,
+        HistoryEvent.STEP_STARTED,
+        HistoryEvent.STEP_SUCCEEDED,
+        HistoryEvent.STEP_STARTED,
+    ]
+    assert first.history[-1].step_name == "step-2"
+
+    queue.expire_claim("resume-inside-step")
+    summary = _run(queue, build, db_path)
+
+    assert summary.completed == 1
+    assert attempts == {"step-2": 2}
+    assert effects == ["step-1", "step-2", "step-3"]
+    stored = queue.get_item("resume-inside-step")
+    assert stored is not None
+    assert stored.status is QueueStatus.SUCCESSFUL
+    assert stored.transaction_id == transaction_id
+    loaded = load_transaction(transaction_id, str(db_path), readonly=True)
+    assert loaded.status is Status.SUCCESSFUL
+    interrupted = [
+        index
+        for index, entry in enumerate(loaded.history)
+        if entry.event is HistoryEvent.STEP_INTERRUPTED
+    ]
+    assert len(interrupted) == 1
+    assert loaded.history[interrupted[0]].step_name == "step-2"
+    restarts = [
+        index
+        for index, entry in enumerate(loaded.history)
+        if entry.event is HistoryEvent.STEP_STARTED and entry.step_name == "step-2"
+    ]
+    assert len(restarts) == 2
+    assert interrupted[0] < restarts[1]
+    assert loaded.state == {"step-1": "done", "step-2": "done", "step-3": "done"}
+    resumed = [
+        index
+        for index, entry in enumerate(loaded.history)
+        if entry.event is HistoryEvent.TRANSACTION_RESUMED
+    ]
+    assert len(resumed) == 1
+    assert interrupted[0] < resumed[0] < restarts[1]
+    _assert_no_overlap(queue)
+
+
+def test_LCKP_05_successful_bound_transaction_completes_without_steps(tmp_path) -> None:
+    db_path = tmp_path / "transactions.db"
+    effects: list[str] = []
+    queue = FakeRemoteQueue([_item("die-before-complete")])
+    build = _build(effects, step_names=("step-1", "step-2", "step-3"))
+    queue.fail_next("complete", KeyboardInterrupt, applied=False)
+
+    with pytest.raises(KeyboardInterrupt):
+        _run(queue, build, db_path)
+
+    assert effects == ["step-1", "step-2", "step-3"]
+    stored = queue.get_item("die-before-complete")
+    assert stored is not None
+    assert stored.status is QueueStatus.IN_PROGRESS
+    transaction_id = stored.transaction_id
+    assert transaction_id
+    saved = load_transaction(transaction_id, str(db_path), readonly=True)
+    assert saved.status is Status.SUCCESSFUL
+    before = serialize_transaction(saved)
+
+    queue.expire_claim("die-before-complete")
+    summary = _run(queue, build, db_path)
+
+    assert summary.processed == 1
+    assert summary.completed == 1
+    assert summary.failed == 0
+    assert effects == ["step-1", "step-2", "step-3"]
+    assert queue.call_count("complete") == 2
+    stored = queue.get_item("die-before-complete")
+    assert stored is not None
+    assert stored.status is QueueStatus.SUCCESSFUL
+    assert stored.transaction_id == transaction_id
+    after = serialize_transaction(
+        load_transaction(transaction_id, str(db_path), readonly=True)
+    )
+    assert after == before
+    _assert_no_overlap(queue)
+
+
+def test_LCKP_06_missing_bound_transaction_fails_without_retry(tmp_path) -> None:
+    db_path = tmp_path / "transactions.db"
+    effects: list[str] = []
+    queue = FakeRemoteQueue(
+        [_item("missing-bound", transaction_id="missing-tx")]
+    )
+
+    summary = _run(queue, _build(effects), db_path)
+
+    assert effects == []
+    assert list_transactions(str(db_path), readonly=True) == []
+    assert queue.call_count("complete") == 0
+    assert queue.call_count("bind_transaction") == 0
+    fail_calls = queue.calls_for("fail")
+    assert len(fail_calls) == 1
+    assert fail_calls[0].retry is False
+    assert summary.failed == 1
+    assert summary.terminal_failed == 1
+    stored = queue.get_item("missing-bound")
+    assert stored is not None
+    assert stored.status is QueueStatus.FAILED
+    assert stored.transaction_id == "missing-tx"
+    _assert_no_overlap(queue)
+
+
+def test_LCKP_07_cleared_binding_restarts_with_new_transaction(tmp_path) -> None:
+    db_path = tmp_path / "transactions.db"
+    effects: list[str] = []
+    attempts: dict[str, int] = {}
+    queue = FakeRemoteQueue([_item("restart-after-clear")])
+    build = _build(
+        effects,
+        attempts=attempts,
+        dying_name="step-2",
+        step_names=("step-1", "step-2", "step-3"),
+    )
+
+    with pytest.raises(KeyboardInterrupt):
+        _run(queue, build, db_path)
+
+    assert effects == ["step-1"]
+    stored = queue.get_item("restart-after-clear")
+    assert stored is not None
+    first_id = stored.transaction_id
+    assert first_id
+    before = serialize_transaction(
+        load_transaction(first_id, str(db_path), readonly=True)
+    )
+
+    queue.expire_claim("restart-after-clear")
+    queue.clear_binding("restart-after-clear")
+    summary = _run(queue, build, db_path)
+
+    assert summary.completed == 1
+    assert attempts == {"step-2": 2}
+    assert effects == ["step-1", "step-1", "step-2", "step-3"]
+    stored = queue.get_item("restart-after-clear")
+    assert stored is not None
+    assert stored.status is QueueStatus.SUCCESSFUL
+    assert stored.transaction_id != first_id
+    after = serialize_transaction(
+        load_transaction(first_id, str(db_path), readonly=True)
+    )
+    assert after == before
+    _assert_no_overlap(queue)
+
+
+def test_LCKP_16_death_before_bind_leaves_pending_and_restarts(tmp_path) -> None:
+    db_path = tmp_path / "transactions.db"
+    effects: list[str] = []
+    queue = FakeRemoteQueue([_item("die-before-bind")])
+    queue.fail_next("bind_transaction", KeyboardInterrupt(), applied=False)
+    build = _build(effects, step_names=("step-1", "step-2"))
+
+    with pytest.raises(KeyboardInterrupt):
+        _run(queue, build, db_path)
+
+    assert effects == []
+    assert queue.call_count("complete") == 0
+    assert queue.call_count("fail") == 0
+    assert queue.call_count("bind_transaction") == 1
+    unbound_id = list_transactions(str(db_path), readonly=True)[0].id
+    stored = queue.get_item("die-before-bind")
+    assert stored is not None
+    assert stored.status is QueueStatus.IN_PROGRESS
+    assert stored.transaction_id == ""
+    unbound = load_transaction(unbound_id, str(db_path), readonly=True)
+    assert unbound.status is Status.PENDING
+    assert unbound.history == []
+    before = serialize_transaction(unbound)
+
+    queue.expire_claim("die-before-bind")
+    summary = _run(queue, build, db_path)
+
+    assert summary.completed == 1
+    assert effects == ["step-1", "step-2"]
+    stored = queue.get_item("die-before-bind")
+    assert stored is not None
+    assert stored.status is QueueStatus.SUCCESSFUL
+    assert stored.transaction_id != unbound_id
+    after = serialize_transaction(
+        load_transaction(unbound_id, str(db_path), readonly=True)
+    )
+    assert after == before
+    _assert_no_overlap(queue)
+
+
+def test_LCKP_18_lost_bind_response_redelivers_bound_and_runs_once(tmp_path) -> None:
+    db_path = tmp_path / "transactions.db"
+    effects: list[str] = []
+    queue = FakeRemoteQueue([_item("lost-bind-response")])
+    queue.fail_next(
+        "bind_transaction", RuntimeError("lost response"), applied=True
+    )
+
+    summary = _run(
+        queue,
+        _build(effects, step_names=("step-1", "step-2", "step-3")),
+        db_path,
+    )
+
+    assert summary.processed == 2
+    assert summary.completed == 1
+    assert summary.retry_scheduled == 1
+    fail_calls = queue.calls_for("fail")
+    assert len(fail_calls) == 1
+    assert fail_calls[0].retry is True
+    assert effects == ["step-1", "step-2", "step-3"]
+    assert queue.call_count("bind_transaction") == 1
+    stored_records = list_transactions(str(db_path), readonly=True)
+    assert len(stored_records) == 1
+    stored = queue.get_item("lost-bind-response")
+    assert stored is not None
+    assert stored.status is QueueStatus.SUCCESSFUL
+    assert stored.transaction_id
+    assert stored_records[0].id == stored.transaction_id
+    loaded = load_transaction(
+        stored.transaction_id, str(db_path), readonly=True
+    )
+    assert loaded.status is Status.SUCCESSFUL
+    assert HistoryEvent.STEP_INTERRUPTED not in [
+        entry.event for entry in loaded.history
+    ]
+    _assert_no_overlap(queue)
+
+
+def test_LCKP_18_death_after_bind_stored_resumes_bound_once(tmp_path) -> None:
+    db_path = tmp_path / "transactions.db"
+    effects: list[str] = []
+    queue = FakeRemoteQueue([_item("die-after-bind")])
+    queue.fail_next("bind_transaction", KeyboardInterrupt(), applied=True)
+    build = _build(effects, step_names=("step-1", "step-2", "step-3"))
+
+    with pytest.raises(KeyboardInterrupt):
+        _run(queue, build, db_path)
+
+    assert effects == []
+    assert queue.call_count("complete") == 0
+    assert queue.call_count("fail") == 0
+    assert queue.call_count("bind_transaction") == 1
+    stored = queue.get_item("die-after-bind")
+    assert stored is not None
+    bound_id = stored.transaction_id
+    assert bound_id
+    assert stored is not None
+    assert stored.status is QueueStatus.IN_PROGRESS
+    assert stored.transaction_id == bound_id
+    pending = load_transaction(bound_id, str(db_path), readonly=True)
+    assert pending.status is Status.PENDING
+    assert pending.history == []
+
+    queue.expire_claim("die-after-bind")
+    summary = _run(queue, build, db_path)
+
+    assert summary.completed == 1
+    assert effects == ["step-1", "step-2", "step-3"]
+    stored = queue.get_item("die-after-bind")
+    assert stored is not None
+    assert stored.status is QueueStatus.SUCCESSFUL
+    assert stored.transaction_id == bound_id
+    loaded = load_transaction(bound_id, str(db_path), readonly=True)
+    assert loaded.status is Status.SUCCESSFUL
+    assert HistoryEvent.STEP_INTERRUPTED not in [
+        entry.event for entry in loaded.history
+    ]
+    _assert_no_overlap(queue)
+
+
+@pytest.mark.parametrize(
+    "after_effect",
+    [False, True],
+    ids=["[LCKP-19-before-effect]", "[LCKP-19-after-effect]"],
+)
+def test_LCKP_19_death_inside_step_effect_count_after_resume(tmp_path, after_effect) -> None:
+    db_path = tmp_path / "transactions.db"
+    effects: list[str] = []
+    attempts: dict[str, int] = {}
+    queue = FakeRemoteQueue([_item("effect-window")])
+    build = _build(
+        effects,
+        attempts=attempts,
+        dying_name="step-2",
+        after_effect=after_effect,
+        step_names=("step-1", "step-2"),
+    )
+
+    with pytest.raises(KeyboardInterrupt):
+        _run(queue, build, db_path)
+
+    queue.expire_claim("effect-window")
+    summary = _run(queue, build, db_path)
+
+    assert summary.completed == 1
+    assert attempts == {"step-2": 2}
+    assert effects.count("step-2") == (2 if after_effect else 1)
+    assert effects == (
+        ["step-1", "step-2", "step-2"] if after_effect else ["step-1", "step-2"]
+    )
+    stored = queue.get_item("effect-window")
+    assert stored is not None
+    assert stored.transaction_id
+    loaded = load_transaction(
+        stored.transaction_id, str(db_path), readonly=True
+    )
+    interrupted = [
+        entry for entry in loaded.history
+        if entry.event is HistoryEvent.STEP_INTERRUPTED
+    ]
+    assert len(interrupted) == 1
+    assert interrupted[0].step_name == "step-2"
+    _assert_no_overlap(queue)
