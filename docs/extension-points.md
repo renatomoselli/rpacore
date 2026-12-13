@@ -81,7 +81,9 @@ After an item has been claimed again, a repeated settle is read differently.
 A superseded `fail()` may raise `QueueLeaseLostError` or return the outcome
 the first claim settled with, and it must not end the current claim.
 `bind_transaction`, `renew_lease`, and `complete` called with a superseded
-claim must raise `QueueLeaseLostError`.
+claim must raise `QueueLeaseLostError`. Likewise, once `complete()` or
+`fail(retry=False)` settles an item, that claim is no longer current, so the
+kit expects `renew_lease` with it to raise `QueueLeaseLostError`.
 
 ## `CredentialProvider`
 

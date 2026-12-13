@@ -30,6 +30,22 @@ def _requirement(case_id: str):
     return pytest.mark.parametrize("_pck_case", [pytest.param(None, id=f"[{case_id}]")])
 
 
+def _kit_failure(make_provider, **kwargs) -> str:
+    """Run the kit, which must fail, and return its message."""
+    with pytest.raises(AssertionError) as excinfo:
+        check_queue_provider(make_provider, **kwargs)
+    return str(excinfo.value)
+
+
+def _single_obligation_line(message: str, obligation: str) -> str:
+    """Assert ``message`` reports only ``obligation`` and return that line."""
+    lines = message.splitlines()
+    assert lines[0] == "queue provider broke 1 conformance obligation(s):"
+    assert len(lines) == 2
+    assert lines[1].startswith(f"{obligation}:")
+    return lines[1]
+
+
 class _RecordingFactory:
     def __init__(self, make):
         self._make = make
@@ -156,10 +172,7 @@ class _TwoObligationDefectsQueue(FakeRemoteQueue):
 
 @_requirement("PCK-02")
 def test_PCK_02_two_defects_reported_in_case_order_with_count(_pck_case) -> None:
-    with pytest.raises(AssertionError) as excinfo:
-        check_queue_provider(lambda: _NoProbeQueue(_TwoObligationDefectsQueue()))
-
-    lines = str(excinfo.value).splitlines()
+    lines = _kit_failure(lambda: _NoProbeQueue(_TwoObligationDefectsQueue())).splitlines()
 
     assert lines[0] == "queue provider broke 2 conformance obligation(s):"
     assert len(lines) == 3
@@ -194,15 +207,10 @@ class _NoRenewLeaseOrFailQueue(FakeRemoteQueue):
 def test_PCK_05_missing_methods_fail_methods_only(queue_cls, missing) -> None:
     factory = _RecordingFactory(lambda: queue_cls())
 
-    with pytest.raises(AssertionError) as excinfo:
-        check_queue_provider(factory)
-
-    lines = str(excinfo.value).splitlines()
-    assert lines[0] == "queue provider broke 1 conformance obligation(s):"
-    assert len(lines) == 2
-    assert lines[1].startswith("methods:")
+    message = _kit_failure(factory)
+    line = _single_obligation_line(message, "methods")
     for name in missing:
-        assert name in lines[1]
+        assert name in line
     assert factory.calls == 1
 
 
@@ -228,13 +236,9 @@ class _ReturnsItemOnEmptyQueue(FakeRemoteQueue):
 
 @_requirement("PCK-07-empty-queue")
 def test_PCK_07_item_on_empty_queue_fails_claim(_pck_case) -> None:
-    with pytest.raises(AssertionError) as excinfo:
-        check_queue_provider(lambda: _ReturnsItemOnEmptyQueue())
-
-    lines = str(excinfo.value).splitlines()
-    assert len(lines) == 2
-    assert lines[1].startswith("claim:")
-    assert "empty queue" in lines[1]
+    message = _kit_failure(lambda: _ReturnsItemOnEmptyQueue())
+    line = _single_obligation_line(message, "claim")
+    assert "empty queue" in line
 
 
 class _WrongPayloadQueue(FakeRemoteQueue):
@@ -318,14 +322,10 @@ class _SameObjectPayloadQueue(FakeRemoteQueue):
     ],
 )
 def test_PCK_07_bad_first_delivery_fails_claim(queue_cls) -> None:
-    with pytest.raises(AssertionError) as excinfo:
-        check_queue_provider(lambda: queue_cls())
-
-    message = str(excinfo.value)
-    lines = message.splitlines()
-    assert lines[1].startswith("claim:")
-    assert "first delivery" in lines[1]
-    assert "empty queue" not in message
+    message = _kit_failure(lambda: queue_cls())
+    line = _single_obligation_line(message, "claim")
+    assert "first delivery" in line
+    assert "empty queue" not in line
 
 
 class _NeverDeliversQueue(FakeRemoteQueue):
@@ -335,14 +335,10 @@ class _NeverDeliversQueue(FakeRemoteQueue):
 
 @_requirement("PCK-07-never-delivers")
 def test_PCK_07_never_delivers_gives_only_claim_line(_pck_case) -> None:
-    with pytest.raises(AssertionError) as excinfo:
-        check_queue_provider(lambda: _NeverDeliversQueue())
-
-    lines = str(excinfo.value).splitlines()
-    assert lines[0] == "queue provider broke 1 conformance obligation(s):"
-    assert len(lines) == 2
-    assert lines[1].startswith("claim:")
-    assert "first delivery" in lines[1]
+    message = _kit_failure(lambda: _NeverDeliversQueue())
+    line = _single_obligation_line(message, "claim")
+    # Every case that claims meets the same missing delivery; it is reported once.
+    assert line == "claim: first delivery: next_item returned None for a pending item"
 
 
 class _HandsOutClaimedItemQueue(FakeRemoteQueue):
@@ -362,14 +358,9 @@ class _HandsOutClaimedItemQueue(FakeRemoteQueue):
 
 @_requirement("PCK-08")
 def test_PCK_08_claimed_item_handed_out_fails_exclusive_claim(_pck_case) -> None:
-    with pytest.raises(AssertionError) as excinfo:
-        check_queue_provider(lambda: _HandsOutClaimedItemQueue())
-
-    lines = str(excinfo.value).splitlines()
-    assert lines[0] == "queue provider broke 1 conformance obligation(s):"
-    assert len(lines) == 2
-    assert lines[1].startswith("exclusive-claim:")
-    assert "claimed item" in lines[1]
+    message = _kit_failure(lambda: _HandsOutClaimedItemQueue())
+    line = _single_obligation_line(message, "exclusive-claim")
+    assert "claimed item" in line
 
 
 class _HandsClaimedToSameWorkerQueue(FakeRemoteQueue):
@@ -392,14 +383,9 @@ class _HandsClaimedToSameWorkerQueue(FakeRemoteQueue):
 def test_PCK_08_claimed_item_handed_to_same_worker_fails_exclusive_claim(
     _pck_case,
 ) -> None:
-    with pytest.raises(AssertionError) as excinfo:
-        check_queue_provider(lambda: _HandsClaimedToSameWorkerQueue())
-
-    lines = str(excinfo.value).splitlines()
-    assert lines[0] == "queue provider broke 1 conformance obligation(s):"
-    assert len(lines) == 2
-    assert lines[1].startswith("exclusive-claim:")
-    assert "claimed item" in lines[1]
+    message = _kit_failure(lambda: _HandsClaimedToSameWorkerQueue())
+    line = _single_obligation_line(message, "exclusive-claim")
+    assert "claimed item" in line
 
 
 class _RenewLeaseLostQueue(FakeRemoteQueue):
@@ -415,15 +401,10 @@ class _RenewLeaseLostQueue(FakeRemoteQueue):
 
 @_requirement("PCK-10")
 def test_PCK_10_renew_lease_on_current_claim_fails_renew_current(_pck_case) -> None:
-    with pytest.raises(AssertionError) as excinfo:
-        check_queue_provider(lambda: _NoProbeQueue(_RenewLeaseLostQueue()))
-
-    lines = str(excinfo.value).splitlines()
-    assert lines[0] == "queue provider broke 1 conformance obligation(s):"
-    assert len(lines) == 2
-    assert lines[1].startswith("renew-current:")
-    assert "current claim" in lines[1]
-    assert "QueueLeaseLostError" in lines[1]
+    message = _kit_failure(lambda: _NoProbeQueue(_RenewLeaseLostQueue()))
+    line = _single_obligation_line(message, "renew-current")
+    assert "current claim" in line
+    assert "QueueLeaseLostError" in line
 
 
 class _RenewRaisesRuntimeErrorQueue(FakeRemoteQueue):
@@ -439,17 +420,12 @@ class _RenewRaisesRuntimeErrorQueue(FakeRemoteQueue):
 
 @_requirement("PCK-10-runtime-error")
 def test_PCK_10_renew_runtime_error_named_not_unexpected(_pck_case) -> None:
-    with pytest.raises(AssertionError) as excinfo:
-        check_queue_provider(lambda: _NoProbeQueue(_RenewRaisesRuntimeErrorQueue()))
-
-    lines = str(excinfo.value).splitlines()
-    assert lines[0] == "queue provider broke 1 conformance obligation(s):"
-    assert len(lines) == 2
-    assert lines[1].startswith("renew-current:")
-    assert "current claim" in lines[1]
-    assert "renew_lease raised RuntimeError" in lines[1]
-    assert "boom with lines" in lines[1]
-    assert "unexpected" not in lines[1]
+    message = _kit_failure(lambda: _NoProbeQueue(_RenewRaisesRuntimeErrorQueue()))
+    line = _single_obligation_line(message, "renew-current")
+    assert "current claim" in line
+    assert "renew_lease raised RuntimeError" in line
+    assert "boom with lines" in line
+    assert "unexpected" not in line
 
 
 class _ReusedClaimTokenQueue(FakeRemoteQueue):
@@ -469,14 +445,9 @@ class _ReusedClaimTokenQueue(FakeRemoteQueue):
 
 @_requirement("PCK-09")
 def test_PCK_09_reused_token_on_redelivery_fails_new_claim_token(_pck_case) -> None:
-    with pytest.raises(AssertionError) as excinfo:
-        check_queue_provider(lambda: _ReusedClaimTokenQueue())
-
-    lines = str(excinfo.value).splitlines()
-    assert lines[0] == "queue provider broke 1 conformance obligation(s):"
-    assert len(lines) == 2
-    assert lines[1].startswith("new-claim-token:")
-    assert "redelivery" in lines[1]
+    message = _kit_failure(lambda: _ReusedClaimTokenQueue())
+    line = _single_obligation_line(message, "new-claim-token")
+    assert "redelivery" in line
 
 
 class _EmptyTokenOnRedeliveryQueue(FakeRemoteQueue):
@@ -491,14 +462,9 @@ class _EmptyTokenOnRedeliveryQueue(FakeRemoteQueue):
 
 @_requirement("PCK-09-redelivery-empty-token")
 def test_PCK_09_empty_token_on_redelivery_fails_new_claim_token(_pck_case) -> None:
-    with pytest.raises(AssertionError) as excinfo:
-        check_queue_provider(lambda: _EmptyTokenOnRedeliveryQueue())
-
-    lines = str(excinfo.value).splitlines()
-    assert lines[0] == "queue provider broke 1 conformance obligation(s):"
-    assert len(lines) == 2
-    assert lines[1].startswith("new-claim-token:")
-    assert "redelivery" in lines[1]
+    message = _kit_failure(lambda: _EmptyTokenOnRedeliveryQueue())
+    line = _single_obligation_line(message, "new-claim-token")
+    assert "redelivery" in line
 
 
 class _NonStringTokenOnRedeliveryQueue(FakeRemoteQueue):
@@ -513,14 +479,9 @@ class _NonStringTokenOnRedeliveryQueue(FakeRemoteQueue):
 
 @_requirement("PCK-09-redelivery-nonstring-token")
 def test_PCK_09_nonstring_token_on_redelivery_fails_new_claim_token(_pck_case) -> None:
-    with pytest.raises(AssertionError) as excinfo:
-        check_queue_provider(lambda: _NonStringTokenOnRedeliveryQueue())
-
-    lines = str(excinfo.value).splitlines()
-    assert lines[0] == "queue provider broke 1 conformance obligation(s):"
-    assert len(lines) == 2
-    assert lines[1].startswith("new-claim-token:")
-    assert "redelivery" in lines[1]
+    message = _kit_failure(lambda: _NonStringTokenOnRedeliveryQueue())
+    line = _single_obligation_line(message, "new-claim-token")
+    assert "redelivery" in line
 
 
 class _SameObjectRedeliveryQueue(FakeRemoteQueue):
@@ -645,18 +606,12 @@ class _FirstBindingKeptQueue(FakeRemoteQueue):
     ],
 )
 def test_PCK_11_bad_binding_fails_binding_kept_only(queue_cls, present, absent) -> None:
-    with pytest.raises(AssertionError) as excinfo:
-        check_queue_provider(lambda: queue_cls())
-
-    message = str(excinfo.value)
-    lines = message.splitlines()
-    assert lines[0] == "queue provider broke 1 conformance obligation(s):"
-    assert len(lines) == 2
-    assert lines[1].startswith("binding-kept:")
+    message = _kit_failure(lambda: queue_cls())
+    line = _single_obligation_line(message, "binding-kept")
     for label in present:
-        assert label in lines[1]
+        assert label in line
     for label in absent:
-        assert label not in lines[1]
+        assert label not in line
     assert "binding-per-item:" not in message
 
 
@@ -683,15 +638,9 @@ class _MostRecentBindingQueue(FakeRemoteQueue):
 
 @_requirement("PCK-12")
 def test_PCK_12_other_items_binding_fails_binding_per_item(_pck_case) -> None:
-    with pytest.raises(AssertionError) as excinfo:
-        check_queue_provider(lambda: _MostRecentBindingQueue())
-
-    message = str(excinfo.value)
-    lines = message.splitlines()
-    assert lines[0] == "queue provider broke 1 conformance obligation(s):"
-    assert len(lines) == 2
-    assert lines[1].startswith("binding-per-item:")
-    assert "two items" in lines[1]
+    message = _kit_failure(lambda: _MostRecentBindingQueue())
+    line = _single_obligation_line(message, "binding-per-item")
+    assert "two items" in line
     assert "binding-kept:" not in message
 
 
@@ -735,15 +684,9 @@ class _SecondItemGetsFirstBindingQueue(_SecondItemBindingQueue):
 
 @_requirement("PCK-12-second-item")
 def test_PCK_12_second_item_with_first_binding_fails_binding_per_item(_pck_case) -> None:
-    with pytest.raises(AssertionError) as excinfo:
-        check_queue_provider(lambda: _SecondItemGetsFirstBindingQueue())
-
-    message = str(excinfo.value)
-    lines = message.splitlines()
-    assert lines[0] == "queue provider broke 1 conformance obligation(s):"
-    assert len(lines) == 2
-    assert lines[1].startswith("binding-per-item:")
-    assert "two items" in lines[1]
+    message = _kit_failure(lambda: _SecondItemGetsFirstBindingQueue())
+    line = _single_obligation_line(message, "binding-per-item")
+    assert "two items" in line
     assert "binding-kept:" not in message
 
 
@@ -756,15 +699,9 @@ class _SecondItemLosesBindingQueue(_SecondItemBindingQueue):
 
 @_requirement("PCK-11-second-item")
 def test_PCK_11_second_item_without_binding_fails_binding_kept(_pck_case) -> None:
-    with pytest.raises(AssertionError) as excinfo:
-        check_queue_provider(lambda: _SecondItemLosesBindingQueue())
-
-    message = str(excinfo.value)
-    lines = message.splitlines()
-    assert lines[0] == "queue provider broke 1 conformance obligation(s):"
-    assert len(lines) == 2
-    assert lines[1].startswith("binding-kept:")
-    assert "two items" in lines[1]
+    message = _kit_failure(lambda: _SecondItemLosesBindingQueue())
+    line = _single_obligation_line(message, "binding-kept")
+    assert "two items" in line
     assert "binding-per-item:" not in message
 
 
@@ -792,14 +729,9 @@ class _DifferentItemAfterFailQueue(FakeRemoteQueue):
 
 @_requirement("PCK-14-different-item")
 def test_PCK_14_different_item_after_fail_fails_settle(_pck_case) -> None:
-    with pytest.raises(AssertionError) as excinfo:
-        check_queue_provider(lambda: _DifferentItemAfterFailQueue())
-
-    lines = str(excinfo.value).splitlines()
-    assert lines[0] == "queue provider broke 1 conformance obligation(s):"
-    assert len(lines) == 2
-    assert lines[1].startswith("settle:")
-    assert "fail(retry=True)" in lines[1]
+    message = _kit_failure(lambda: _DifferentItemAfterFailQueue())
+    line = _single_obligation_line(message, "settle")
+    assert "fail(retry=True)" in line
 
 
 class _BindRaisesRuntimeErrorQueue(_HandsOutClaimedItemQueue):
@@ -821,10 +753,7 @@ class _BindRaisesRuntimeErrorQueue(_HandsOutClaimedItemQueue):
 
 @_requirement("PCK-06-runtime-error")
 def test_PCK_06_unexpected_bind_error_reported_and_checks_continue(_pck_case) -> None:
-    with pytest.raises(AssertionError) as excinfo:
-        check_queue_provider(lambda: _BindRaisesRuntimeErrorQueue())
-
-    message = str(excinfo.value)
+    message = _kit_failure(lambda: _BindRaisesRuntimeErrorQueue())
     lines = message.splitlines()
 
     # Header plus one line per obligation; the multi-line message stayed on its line.
@@ -915,21 +844,16 @@ def test_PCK_03_sqlite_queue_passes_without_local_checkpoints(_pck_case, tmp_pat
 
     assert check_queue_provider(factory, local_checkpoints=False) is None
 
-    with pytest.raises(AssertionError) as excinfo:
-        check_queue_provider(factory)
-
-    lines = str(excinfo.value).splitlines()
-    assert lines[0] == "queue provider broke 1 conformance obligation(s):"
-    assert len(lines) == 2
-    assert lines[1].startswith("repeat-settle:")
+    message = _kit_failure(factory)
+    line = _single_obligation_line(message, "repeat-settle")
     for label in ("complete", "fail(retry=False)", "fail(retry=True)"):
-        assert label in lines[1]
+        assert label in line
     assert (
-        lines[1].index("complete")
-        < lines[1].index("fail(retry=False)")
-        < lines[1].index("fail(retry=True)")
+        line.index("complete")
+        < line.index("fail(retry=False)")
+        < line.index("fail(retry=True)")
     )
-    assert "QueueLeaseLostError" in lines[1]
+    assert "QueueLeaseLostError" in line
 
 
 class _AcceptsIssuedTokenMixin:
@@ -1007,14 +931,9 @@ class _StaleFailAcceptedQueue(_AcceptsIssuedTokenMixin, FakeRemoteQueue):
     ],
 )
 def test_PCK_13_superseded_token_accepted_fails_stale_claim_refused(queue_cls, method) -> None:
-    with pytest.raises(AssertionError) as excinfo:
-        check_queue_provider(lambda: queue_cls())
-
-    lines = str(excinfo.value).splitlines()
-    assert lines[0] == "queue provider broke 1 conformance obligation(s):"
-    assert len(lines) == 2
-    assert lines[1].startswith("stale-claim-refused:")
-    assert method in lines[1]
+    message = _kit_failure(lambda: queue_cls())
+    line = _single_obligation_line(message, "stale-claim-refused")
+    assert method in line
 
 
 class _RememberedSettledOutcomeQueue(FakeRemoteQueue):
@@ -1145,14 +1064,9 @@ class _FailReturnsNoneQueue(FakeRemoteQueue):
     ],
 )
 def test_PCK_14_bad_settle_fails_settle_only(queue_cls, label) -> None:
-    with pytest.raises(AssertionError) as excinfo:
-        check_queue_provider(lambda: queue_cls())
-
-    lines = str(excinfo.value).splitlines()
-    assert lines[0] == "queue provider broke 1 conformance obligation(s):"
-    assert len(lines) == 2
-    assert lines[1].startswith("settle:")
-    assert label in lines[1]
+    message = _kit_failure(lambda: queue_cls())
+    line = _single_obligation_line(message, "settle")
+    assert label in line
 
 
 class _CompleteNoopQueue(FakeRemoteQueue):
@@ -1168,17 +1082,12 @@ class _CompleteNoopQueue(FakeRemoteQueue):
 
 @_requirement("PCK-14-complete-noop")
 def test_PCK_14_complete_noop_fails_settle_complete_only(_pck_case) -> None:
-    with pytest.raises(AssertionError) as excinfo:
-        check_queue_provider(lambda: _CompleteNoopQueue())
-
-    lines = str(excinfo.value).splitlines()
-    assert lines[0] == "queue provider broke 1 conformance obligation(s):"
-    assert len(lines) == 2
-    assert lines[1].startswith("settle:")
-    assert "complete" in lines[1]
-    assert "still renewable after complete" in lines[1]
-    assert "fail(retry=False)" not in lines[1]
-    assert "fail(retry=True)" not in lines[1]
+    message = _kit_failure(lambda: _CompleteNoopQueue())
+    line = _single_obligation_line(message, "settle")
+    assert "complete" in line
+    assert "still renewable after complete" in line
+    assert "fail(retry=False)" not in line
+    assert "fail(retry=True)" not in line
 
 
 class _FailNoRetryNoopQueue(FakeRemoteQueue):
@@ -1194,17 +1103,12 @@ class _FailNoRetryNoopQueue(FakeRemoteQueue):
 
 @_requirement("PCK-14-fail-no-retry-noop")
 def test_PCK_14_fail_no_retry_noop_fails_settle_fail_only(_pck_case) -> None:
-    with pytest.raises(AssertionError) as excinfo:
-        check_queue_provider(lambda: _FailNoRetryNoopQueue())
-
-    lines = str(excinfo.value).splitlines()
-    assert lines[0] == "queue provider broke 1 conformance obligation(s):"
-    assert len(lines) == 2
-    assert lines[1].startswith("settle:")
-    assert "fail(retry=False)" in lines[1]
-    assert "still renewable after fail(retry=False)" in lines[1]
-    assert "complete:" not in lines[1]
-    assert "fail(retry=True)" not in lines[1]
+    message = _kit_failure(lambda: _FailNoRetryNoopQueue())
+    line = _single_obligation_line(message, "settle")
+    assert "fail(retry=False)" in line
+    assert "still renewable after fail(retry=False)" in line
+    assert "complete:" not in line
+    assert "fail(retry=True)" not in line
 
 
 @_requirement("PCK-14-fail-returns-none")
@@ -1241,15 +1145,10 @@ class _RepeatSettleRefusedQueue(FakeRemoteQueue):
 
 @_requirement("PCK-15-repeat-refused")
 def test_PCK_15_repeat_settle_refused_fails_repeat_settle_only(_pck_case) -> None:
-    with pytest.raises(AssertionError) as excinfo:
-        check_queue_provider(lambda: _RepeatSettleRefusedQueue())
-
-    lines = str(excinfo.value).splitlines()
-    assert lines[0] == "queue provider broke 1 conformance obligation(s):"
-    assert len(lines) == 2
-    assert lines[1].startswith("repeat-settle:")
+    message = _kit_failure(lambda: _RepeatSettleRefusedQueue())
+    line = _single_obligation_line(message, "repeat-settle")
     for label in ("complete", "fail(retry=False)", "fail(retry=True)"):
-        assert label in lines[1]
+        assert label in line
 
     assert (
         check_queue_provider(
@@ -1295,16 +1194,11 @@ class _StaleFailReturnsDifferentOutcomeQueue(FakeRemoteQueue):
 
 @_requirement("PCK-13-fail-outcome-mismatch")
 def test_PCK_13_superseded_fail_outcome_mismatch_fails_stale_only(_pck_case) -> None:
-    with pytest.raises(AssertionError) as excinfo:
-        check_queue_provider(lambda: _StaleFailReturnsDifferentOutcomeQueue())
-
-    lines = str(excinfo.value).splitlines()
-    assert lines[0] == "queue provider broke 1 conformance obligation(s):"
-    assert len(lines) == 2
-    assert lines[1].startswith("stale-claim-refused:")
-    assert "fail:" in lines[1]
-    assert "other than the first claim's settled outcome" in lines[1]
-    assert "ended the current claim" not in lines[1]
+    message = _kit_failure(lambda: _StaleFailReturnsDifferentOutcomeQueue())
+    line = _single_obligation_line(message, "stale-claim-refused")
+    assert "fail:" in line
+    assert "other than the first claim's settled outcome" in line
+    assert "ended the current claim" not in line
 
 
 class _StaleFailEndsClaimThenRaisesQueue(FakeRemoteQueue):
@@ -1334,15 +1228,10 @@ class _StaleFailEndsClaimThenRaisesQueue(FakeRemoteQueue):
 
 @_requirement("PCK-13-fail-ends-claim-then-raises")
 def test_PCK_13_superseded_fail_ending_claim_fails_stale_only(_pck_case) -> None:
-    with pytest.raises(AssertionError) as excinfo:
-        check_queue_provider(lambda: _StaleFailEndsClaimThenRaisesQueue())
-
-    lines = str(excinfo.value).splitlines()
-    assert lines[0] == "queue provider broke 1 conformance obligation(s):"
-    assert len(lines) == 2
-    assert lines[1].startswith("stale-claim-refused:")
-    assert "fail:" in lines[1]
-    assert "ended the current claim" in lines[1]
+    message = _kit_failure(lambda: _StaleFailEndsClaimThenRaisesQueue())
+    line = _single_obligation_line(message, "stale-claim-refused")
+    assert "fail:" in line
+    assert "ended the current claim" in line
 
 
 class _StoredTokenRepeatsOnRedeliveryQueue(FakeRemoteQueue):
@@ -1365,15 +1254,9 @@ class _StoredTokenRepeatsOnRedeliveryQueue(FakeRemoteQueue):
 
 @_requirement("PCK-09-stored-token-repeats")
 def test_PCK_09_stored_token_repeating_fails_new_claim_token_only(_pck_case) -> None:
-    with pytest.raises(AssertionError) as excinfo:
-        check_queue_provider(lambda: _StoredTokenRepeatsOnRedeliveryQueue())
-
-    message = str(excinfo.value)
-    lines = message.splitlines()
-    assert lines[0] == "queue provider broke 1 conformance obligation(s):"
-    assert len(lines) == 2
-    assert lines[1].startswith("new-claim-token:")
-    assert "redelivery" in lines[1]
+    message = _kit_failure(lambda: _StoredTokenRepeatsOnRedeliveryQueue())
+    line = _single_obligation_line(message, "new-claim-token")
+    assert "redelivery" in line
     assert "stale-claim-refused:" not in message
 
 
@@ -1439,10 +1322,7 @@ class _InvalidTokenStaleAcceptedQueue(FakeRemoteQueue):
 
 @_requirement("PCK-13-invalid-token-stale")
 def test_PCK_13_invalid_redelivered_token_still_checked_for_stale(_pck_case) -> None:
-    with pytest.raises(AssertionError) as excinfo:
-        check_queue_provider(lambda: _InvalidTokenStaleAcceptedQueue())
-
-    lines = str(excinfo.value).splitlines()
+    lines = _kit_failure(lambda: _InvalidTokenStaleAcceptedQueue()).splitlines()
     assert lines[0] == "queue provider broke 2 conformance obligation(s):"
     assert len(lines) == 3
     assert lines[1].startswith("new-claim-token:")
@@ -1481,16 +1361,11 @@ class _RepeatFailDifferentOutcomeQueue(FakeRemoteQueue):
 
 @_requirement("PCK-15-fail-different-outcome")
 def test_PCK_15_repeat_fail_different_outcome_fails_repeat_settle(_pck_case) -> None:
-    with pytest.raises(AssertionError) as excinfo:
-        check_queue_provider(lambda: _RepeatFailDifferentOutcomeQueue())
-
-    lines = str(excinfo.value).splitlines()
-    assert lines[0] == "queue provider broke 1 conformance obligation(s):"
-    assert len(lines) == 2
-    assert lines[1].startswith("repeat-settle:")
-    assert "fail(retry=False)" in lines[1]
-    assert "fail(retry=True)" in lines[1]
-    assert "complete:" not in lines[1]
+    message = _kit_failure(lambda: _RepeatFailDifferentOutcomeQueue())
+    line = _single_obligation_line(message, "repeat-settle")
+    assert "fail(retry=False)" in line
+    assert "fail(retry=True)" in line
+    assert "complete:" not in line
 
 
 class _SecondCompleteRuntimeErrorQueue(FakeRemoteQueue):
@@ -1523,33 +1398,24 @@ def test_PCK_15_second_complete_memory_error_propagates(_pck_case) -> None:
 
 @_requirement("PCK-15-second-settle-multiline")
 def test_PCK_15_second_complete_multiline_error_stays_on_one_line(_pck_case) -> None:
-    with pytest.raises(AssertionError) as excinfo:
-        check_queue_provider(lambda: _SecondCompleteRuntimeErrorQueue())
-
-    message = str(excinfo.value)
-    lines = message.splitlines()
-    assert lines[0] == "queue provider broke 1 conformance obligation(s):"
-    assert len(lines) == 2
-    assert lines[1].startswith("repeat-settle:")
-    assert "complete" in lines[1]
-    assert "RuntimeError" in lines[1]
-    assert "boom with lines more" in lines[1]
+    message = _kit_failure(lambda: _SecondCompleteRuntimeErrorQueue())
+    line = _single_obligation_line(message, "repeat-settle")
+    assert "complete" in line
+    assert "RuntimeError" in line
+    assert "boom with lines more" in line
     assert "boom\nwith lines" not in message
 
 
 def _assert_due_probe_only(message, present, absent) -> None:
     """One `due-probe` line: `present` labels in order, `absent` labels nowhere on it."""
-    lines = message.splitlines()
-    assert lines[0] == "queue provider broke 1 conformance obligation(s):"
-    assert len(lines) == 2
-    assert lines[1].startswith("due-probe:")
+    line = _single_obligation_line(message, "due-probe")
     positions = []
     for label in present:
-        assert label in lines[1]
-        positions.append(lines[1].index(label))
+        assert label in line
+        positions.append(line.index(label))
     assert positions == sorted(positions)
     for label in absent:
-        assert label not in lines[1]
+        assert label not in line
 
 
 class _ProbeClaimsItemQueue(FakeRemoteQueue):
@@ -1559,12 +1425,9 @@ class _ProbeClaimsItemQueue(FakeRemoteQueue):
 
 @_requirement("PCK-18-claims-item")
 def test_PCK_18_probe_claiming_item_fails_due_probe(_pck_case) -> None:
-    with pytest.raises(AssertionError) as excinfo:
-        check_queue_provider(lambda: _ProbeClaimsItemQueue())
-
     _assert_due_probe_only(
-        str(excinfo.value),
-        ("pending item", "delayed item"),
+        _kit_failure(lambda: _ProbeClaimsItemQueue()),
+        ("pending item", "claimed and pending", "delayed item"),
         ("empty queue", "claimed item"),
     )
 
@@ -1576,11 +1439,8 @@ class _ProbeAlwaysTrueQueue(FakeRemoteQueue):
 
 @_requirement("PCK-18-always-true")
 def test_PCK_18_probe_always_true_fails_due_probe(_pck_case) -> None:
-    with pytest.raises(AssertionError) as excinfo:
-        check_queue_provider(lambda: _ProbeAlwaysTrueQueue())
-
     _assert_due_probe_only(
-        str(excinfo.value),
+        _kit_failure(lambda: _ProbeAlwaysTrueQueue()),
         ("empty queue", "claimed item"),
         ("pending item", "delayed item"),
     )
@@ -1593,12 +1453,9 @@ class _ProbeAlwaysFalseQueue(FakeRemoteQueue):
 
 @_requirement("PCK-18-always-false")
 def test_PCK_18_probe_always_false_fails_due_probe(_pck_case) -> None:
-    with pytest.raises(AssertionError) as excinfo:
-        check_queue_provider(lambda: _ProbeAlwaysFalseQueue())
-
     _assert_due_probe_only(
-        str(excinfo.value),
-        ("pending item", "delayed item"),
+        _kit_failure(lambda: _ProbeAlwaysFalseQueue()),
+        ("pending item", "claimed and pending", "delayed item"),
         ("empty queue", "claimed item"),
     )
 
@@ -1617,11 +1474,8 @@ class _ProbePendingAndNoneClaimedQueue(FakeRemoteQueue):
 def test_PCK_18_probe_false_with_claimed_and_pending_fails_due_probe(
     _pck_case,
 ) -> None:
-    with pytest.raises(AssertionError) as excinfo:
-        check_queue_provider(lambda: _ProbePendingAndNoneClaimedQueue())
-
     _assert_due_probe_only(
-        str(excinfo.value),
+        _kit_failure(lambda: _ProbePendingAndNoneClaimedQueue()),
         ("claimed and pending",),
         ("empty queue", "pending item", "claimed item", "delayed item"),
     )
@@ -1634,12 +1488,15 @@ class _ProbeReturnsIntQueue(FakeRemoteQueue):
 
 @_requirement("PCK-18-non-bool")
 def test_PCK_18_probe_returning_non_bool_fails_due_probe(_pck_case) -> None:
-    with pytest.raises(AssertionError) as excinfo:
-        check_queue_provider(lambda: _ProbeReturnsIntQueue())
-
     _assert_due_probe_only(
-        str(excinfo.value),
-        ("empty queue", "pending item", "claimed item", "delayed item"),
+        _kit_failure(lambda: _ProbeReturnsIntQueue()),
+        (
+            "empty queue",
+            "pending item",
+            "claimed item",
+            "claimed and pending",
+            "delayed item",
+        ),
         (),
     )
 
@@ -1678,11 +1535,8 @@ class _DelayedItemProbeTrueQueue(_AvailableAtHonoringQueue):
 def test_PCK_18_probe_true_for_undelivered_delayed_item_fails_due_probe(
     _pck_case,
 ) -> None:
-    with pytest.raises(AssertionError) as excinfo:
-        check_queue_provider(lambda: _DelayedItemProbeTrueQueue())
-
     _assert_due_probe_only(
-        str(excinfo.value),
+        _kit_failure(lambda: _DelayedItemProbeTrueQueue()),
         ("delayed item",),
         ("empty queue", "pending item", "claimed item"),
     )
@@ -1699,11 +1553,8 @@ class _ProbeInvalidatesClaimQueue(FakeRemoteQueue):
 
 @_requirement("PCK-18-claim-invalidated")
 def test_PCK_18_probe_invalidating_claim_fails_due_probe(_pck_case) -> None:
-    with pytest.raises(AssertionError) as excinfo:
-        check_queue_provider(lambda: _ProbeInvalidatesClaimQueue())
-
     _assert_due_probe_only(
-        str(excinfo.value),
+        _kit_failure(lambda: _ProbeInvalidatesClaimQueue()),
         ("claimed item",),
         ("empty queue", "pending item", "delayed item"),
     )
@@ -1716,13 +1567,16 @@ class _ProbeRaisesRuntimeErrorQueue(FakeRemoteQueue):
 
 @_requirement("PCK-18-raising-probe")
 def test_PCK_18_raising_probe_fails_all_due_probe_cases(_pck_case) -> None:
-    with pytest.raises(AssertionError) as excinfo:
-        check_queue_provider(lambda: _ProbeRaisesRuntimeErrorQueue())
-
-    message = str(excinfo.value)
+    message = _kit_failure(lambda: _ProbeRaisesRuntimeErrorQueue())
     _assert_due_probe_only(
         message,
-        ("empty queue", "pending item", "claimed item", "delayed item"),
+        (
+            "empty queue",
+            "pending item",
+            "claimed item",
+            "claimed and pending",
+            "delayed item",
+        ),
         (),
     )
     assert "RuntimeError" in message
@@ -1775,15 +1629,9 @@ def test_PCK_18_due_probe_skipped_after_empty_queue_claim_failure(
 ) -> None:
     factory = _RecordingFactory(lambda: _PhantomOnEmptyProbeTrueQueue())
 
-    with pytest.raises(AssertionError) as excinfo:
-        check_queue_provider(factory)
-
-    message = str(excinfo.value)
-    lines = message.splitlines()
-    assert lines[0] == "queue provider broke 1 conformance obligation(s):"
-    assert len(lines) == 2
-    assert lines[1].startswith("claim:")
-    assert "empty queue" in lines[1]
+    message = _kit_failure(factory)
+    line = _single_obligation_line(message, "claim")
+    assert "empty queue" in line
     assert "due-probe:" not in message
     assert (
         sum(len(instance.calls_for("has_due_item")) for instance in factory.instances)

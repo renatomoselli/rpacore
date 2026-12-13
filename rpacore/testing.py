@@ -6,7 +6,7 @@ import uuid
 from collections.abc import Callable
 from dataclasses import dataclass
 from datetime import datetime, timezone
-from typing import NamedTuple, TypeVar
+from typing import Literal, NamedTuple, TypeVar
 
 from rpacore.queue import (
     QueueAttemptOutcome,
@@ -34,86 +34,106 @@ class _Violation(Exception):
         self.label = label
 
 
+class _Claim(NamedTuple):
+    """A delivered claim, copied so a provider that mutates its item cannot change it."""
+
+    item_id: str
+    claimed_by: str
+    claim_token: str
+
+
+def _describe_error(exc: BaseException) -> str:
+    """``<Type>: <message>``, with whitespace collapsed so it stays on one line."""
+    return f"{type(exc).__name__}: {' '.join(str(exc).split())}"
+
+
 _CallResult = TypeVar("_CallResult")
 
 
-def _call_must_succeed(description: str, call: Callable[[], _CallResult]) -> _CallResult:
+def _call_must_succeed(
+    description: str, call: Callable[[], _CallResult]
+) -> _CallResult:
     try:
         return call()
     except MemoryError:
         raise
     except Exception as exc:
-        detail = (
-            f"{description} raised {type(exc).__name__}: "
-            f"{' '.join(str(exc).split())}"
-        )
-        raise _Violation(detail) from None
+        raise _Violation(f"{description} raised {_describe_error(exc)}") from None
 
 
-def _claim_first(provider: QueueProvider, n: int, worker: str) -> QueueItem:
-    item = QueueItem(reference=f"rpacore-conformance-{n}", payload={"conformance": n})
-    expected_id = item.id
-    expected_reference = item.reference
-    expected_payload = dict(item.payload)
+def _require_lease_lost(call: Callable[[], object], violation: str) -> None:
+    """Pass when ``call`` raises ``QueueLeaseLostError``; any return is ``violation``."""
+    try:
+        call()
+    except QueueLeaseLostError:
+        return
+    raise _Violation(violation)
+
+
+def _new_item(n: int, available_at: datetime | None = None) -> QueueItem:
+    return QueueItem(
+        reference=f"rpacore-conformance-{n}",
+        payload={"conformance": n},
+        available_at=available_at,
+    )
+
+
+def _claim_first(provider: QueueProvider, n: int, worker: str) -> _Claim:
+    """Add item ``n`` and claim it; a bad delivery is a ``claim`` violation."""
+
+    def broken(detail: str) -> _Violation:
+        return _Violation(detail, obligation="claim", label="first delivery")
+
+    item = _new_item(n)
+    expected = (item.id, item.reference, dict(item.payload))
     provider.add(item)
     delivered = provider.next_item(worker)
     if delivered is None:
-        raise _Violation(
-            "next_item returned None for a pending item",
-            obligation="claim",
-            label="first delivery",
-        )
-    if (
-        getattr(delivered, "id", None) != expected_id
-        or getattr(delivered, "reference", None) != expected_reference
-        or getattr(delivered, "payload", None) != expected_payload
-    ):
-        raise _Violation(
+        raise broken("next_item returned None for a pending item")
+    actual = (
+        getattr(delivered, "id", None),
+        getattr(delivered, "reference", None),
+        getattr(delivered, "payload", None),
+    )
+    if actual != expected:
+        raise broken(
             "next_item delivered a different item than the one added "
-            "(id, reference or payload differs)",
-            obligation="claim",
-            label="first delivery",
+            "(id, reference or payload differs)"
         )
     token = getattr(delivered, "claim_token", None)
     if not isinstance(token, str) or not token:
-        raise _Violation(
-            "first delivery claim_token is not a non-empty str",
-            obligation="claim",
-            label="first delivery",
-        )
+        raise broken("first delivery claim_token is not a non-empty str")
     if getattr(delivered, "transaction_id", ""):
-        raise _Violation(
-            "first delivery transaction_id is non-empty",
-            obligation="claim",
-            label="first delivery",
-        )
-    return delivered
+        raise broken("first delivery transaction_id is non-empty")
+    return _Claim(delivered.id, delivered.claimed_by, token)
 
 
 def _redeliver(
-    provider: QueueProvider, item: QueueItem
+    provider: QueueProvider, claim: _Claim
 ) -> tuple[QueueItem, QueueAttemptOutcome | None]:
-    expected_id = item.id
-    worker = item.claimed_by
+    """``fail(retry=True)`` the claim, then claim the item again with the same worker.
+
+    A missing or different delivery is a ``settle`` violation, since a correct
+    provider with a retry delay also lands here.
+    """
     outcome = provider.fail(
-        item.id, retry=True, claimed_by=item.claimed_by, claim_token=item.claim_token
+        claim.item_id,
+        retry=True,
+        claimed_by=claim.claimed_by,
+        claim_token=claim.claim_token,
     )
-    delivered = provider.next_item(worker)
+    delivered = provider.next_item(claim.claimed_by)
     if delivered is None:
-        raise _Violation(
-            "next_item returned None after fail(retry=True); "
-            "the factory's provider must redeliver at once",
-            obligation="settle",
-            label="fail(retry=True)",
-        )
-    if getattr(delivered, "id", None) != expected_id:
-        raise _Violation(
-            "next_item returned a different item after fail(retry=True); "
-            "the factory's provider must redeliver at once",
-            obligation="settle",
-            label="fail(retry=True)",
-        )
-    return delivered, outcome
+        problem = "next_item returned None after fail(retry=True)"
+    elif getattr(delivered, "id", None) != claim.item_id:
+        problem = "next_item returned a different item after fail(retry=True)"
+    else:
+        return delivered, outcome
+    raise _Violation(
+        f"{problem}; the factory's provider must redeliver at once",
+        obligation="settle",
+        label="fail(retry=True)",
+    )
 
 
 def _case_empty_queue(provider: QueueProvider) -> None:
@@ -128,6 +148,8 @@ def _case_first_delivery(provider: QueueProvider) -> None:
 
 
 def _case_exclusive_claim(provider: QueueProvider) -> None:
+    # Both the claiming worker and another one must be refused: several
+    # processes on one host share the default worker id.
     _claim_first(provider, 1, _WORKER_A)
     if (
         provider.next_item(_WORKER_A) is not None
@@ -137,50 +159,49 @@ def _case_exclusive_claim(provider: QueueProvider) -> None:
 
 
 def _case_renew_current(provider: QueueProvider) -> None:
-    item = _claim_first(provider, 1, _WORKER_A)
+    claim = _claim_first(provider, 1, _WORKER_A)
     _call_must_succeed(
         "renew_lease",
         lambda: provider.renew_lease(
-            item.id, claimed_by=item.claimed_by, claim_token=item.claim_token
+            claim.item_id, claimed_by=claim.claimed_by, claim_token=claim.claim_token
         ),
     )
 
 
 def _case_new_claim_token(provider: QueueProvider) -> None:
-    item = _claim_first(provider, 1, _WORKER_A)
-    first_token = item.claim_token
-    delivered, _outcome = _redeliver(provider, item)
+    claim = _claim_first(provider, 1, _WORKER_A)
+    delivered, _outcome = _redeliver(provider, claim)
     token = getattr(delivered, "claim_token", None)
-    if not isinstance(token, str) or not token or token == first_token:
+    if not isinstance(token, str) or not token or token == claim.claim_token:
         raise _Violation(
             "redelivered claim_token is empty or equal to the first claim's token"
         )
 
 
-def _case_binding_kept(provider: QueueProvider) -> None:
-    item = _claim_first(provider, 1, _WORKER_A)
-    bound = uuid.uuid4().hex
+def _bind(provider: QueueProvider, claim: _Claim) -> str:
+    transaction_id = uuid.uuid4().hex
     provider.bind_transaction(
-        item.id, bound, claimed_by=item.claimed_by, claim_token=item.claim_token
+        claim.item_id,
+        transaction_id,
+        claimed_by=claim.claimed_by,
+        claim_token=claim.claim_token,
     )
-    delivered, _outcome = _redeliver(provider, item)
+    return transaction_id
+
+
+def _case_binding_kept(provider: QueueProvider) -> None:
+    claim = _claim_first(provider, 1, _WORKER_A)
+    bound = _bind(provider, claim)
+    delivered, _outcome = _redeliver(provider, claim)
     if getattr(delivered, "transaction_id", None) != bound:
         raise _Violation("redelivered transaction_id is not the bound transaction_id")
 
 
 def _case_binding_replaced(provider: QueueProvider) -> None:
-    item = _claim_first(provider, 1, _WORKER_A)
-    provider.bind_transaction(
-        item.id,
-        uuid.uuid4().hex,
-        claimed_by=item.claimed_by,
-        claim_token=item.claim_token,
-    )
-    replacement = uuid.uuid4().hex
-    provider.bind_transaction(
-        item.id, replacement, claimed_by=item.claimed_by, claim_token=item.claim_token
-    )
-    delivered, _outcome = _redeliver(provider, item)
+    claim = _claim_first(provider, 1, _WORKER_A)
+    _bind(provider, claim)
+    replacement = _bind(provider, claim)
+    delivered, _outcome = _redeliver(provider, claim)
     if getattr(delivered, "transaction_id", None) != replacement:
         raise _Violation(
             "redelivered transaction_id is not the last bound transaction_id"
@@ -188,18 +209,12 @@ def _case_binding_replaced(provider: QueueProvider) -> None:
 
 
 def _case_binding_per_item(provider: QueueProvider) -> None:
-    item_a = _claim_first(provider, 1, _WORKER_A)
-    item_b = _claim_first(provider, 2, _WORKER_B)
-    bound_a = uuid.uuid4().hex
-    bound_b = uuid.uuid4().hex
-    provider.bind_transaction(
-        item_a.id, bound_a, claimed_by=item_a.claimed_by, claim_token=item_a.claim_token
-    )
-    provider.bind_transaction(
-        item_b.id, bound_b, claimed_by=item_b.claimed_by, claim_token=item_b.claim_token
-    )
-    redelivered_a, _outcome = _redeliver(provider, item_a)
-    redelivered_b, _outcome = _redeliver(provider, item_b)
+    claim_a = _claim_first(provider, 1, _WORKER_A)
+    claim_b = _claim_first(provider, 2, _WORKER_B)
+    bound_a = _bind(provider, claim_a)
+    bound_b = _bind(provider, claim_b)
+    redelivered_a, _outcome = _redeliver(provider, claim_a)
+    redelivered_b, _outcome = _redeliver(provider, claim_b)
     for delivered, own, other in (
         (redelivered_a, bound_a, bound_b),
         (redelivered_b, bound_b, bound_a),
@@ -221,44 +236,34 @@ def _case_binding_per_item(provider: QueueProvider) -> None:
 
 
 class _SupersededClaim(NamedTuple):
-    first_id: str
-    first_claimed_by: str
-    first_token: str
-    second_claimed_by: object
-    second_token: object
-    first_outcome: QueueAttemptOutcome | None
+    stale: _Claim
+    stale_outcome: QueueAttemptOutcome | None
+    current_claimed_by: object
+    current_token: object
 
 
 def _superseded_claim(provider: QueueProvider) -> _SupersededClaim | None:
-    item = _claim_first(provider, 1, _WORKER_A)
-    first_id = item.id
-    first_claimed_by = item.claimed_by
-    first_token = item.claim_token
-    second, first_outcome = _redeliver(provider, item)
-    second_claimed_by: object = getattr(second, "claimed_by", None)
-    second_token: object = getattr(second, "claim_token", None)
-    # No superseded claim to judge when the token did not change; the
-    # new-claim-token case already reports that defect.
-    if second_token == first_token:
+    """Claim an item, then redeliver it so the first claim is superseded.
+
+    Returns ``None`` when the redelivery kept the same token: there is no
+    superseded claim to judge, and the new-claim-token case reports that defect.
+    """
+    stale = _claim_first(provider, 1, _WORKER_A)
+    current, stale_outcome = _redeliver(provider, stale)
+    current_token: object = getattr(current, "claim_token", None)
+    if current_token == stale.claim_token:
         return None
     return _SupersededClaim(
-        first_id=first_id,
-        first_claimed_by=first_claimed_by,
-        first_token=first_token,
-        second_claimed_by=second_claimed_by,
-        second_token=second_token,
-        first_outcome=first_outcome,
+        stale=stale,
+        stale_outcome=stale_outcome,
+        current_claimed_by=getattr(current, "claimed_by", None),
+        current_token=current_token,
     )
 
 
-def _require_stale_refusal(description: str, call: Callable[[], object]) -> None:
-    try:
-        call()
-    except QueueLeaseLostError:
-        return
-    raise _Violation(
-        f"{description} returned without raising QueueLeaseLostError "
-        "for a superseded claim"
+def _stale_refused(method: str) -> str:
+    return (
+        f"{method} returned without raising QueueLeaseLostError for a superseded claim"
     )
 
 
@@ -266,14 +271,15 @@ def _case_stale_bind_transaction(provider: QueueProvider) -> None:
     setup = _superseded_claim(provider)
     if setup is None:
         return
-    _require_stale_refusal(
-        "bind_transaction",
+    stale = setup.stale
+    _require_lease_lost(
         lambda: provider.bind_transaction(
-            setup.first_id,
+            stale.item_id,
             uuid.uuid4().hex,
-            claimed_by=setup.first_claimed_by,
-            claim_token=setup.first_token,
+            claimed_by=stale.claimed_by,
+            claim_token=stale.claim_token,
         ),
+        _stale_refused("bind_transaction"),
     )
 
 
@@ -281,117 +287,118 @@ def _case_stale_renew_lease(provider: QueueProvider) -> None:
     setup = _superseded_claim(provider)
     if setup is None:
         return
-    _require_stale_refusal(
-        "renew_lease",
+    stale = setup.stale
+    _require_lease_lost(
         lambda: provider.renew_lease(
-            setup.first_id,
-            claimed_by=setup.first_claimed_by,
-            claim_token=setup.first_token,
+            stale.item_id, claimed_by=stale.claimed_by, claim_token=stale.claim_token
         ),
+        _stale_refused("renew_lease"),
     )
 
 
 def _case_stale_complete(provider: QueueProvider) -> None:
+    # Unlike fail, complete has no repeat allowance here: a returning complete
+    # would tell a stale worker that its retried item succeeded.
     setup = _superseded_claim(provider)
     if setup is None:
         return
-    _require_stale_refusal(
-        "complete",
+    stale = setup.stale
+    _require_lease_lost(
         lambda: provider.complete(
-            setup.first_id,
-            claimed_by=setup.first_claimed_by,
-            claim_token=setup.first_token,
+            stale.item_id, claimed_by=stale.claimed_by, claim_token=stale.claim_token
         ),
+        _stale_refused("complete"),
     )
 
 
 def _case_stale_fail(provider: QueueProvider) -> None:
+    # The first claim was settled by fail(retry=True), so a second fail with it
+    # is a repeat of that settle: it may raise QueueLeaseLostError or return
+    # the stored outcome, but must leave the current claim alone.
     setup = _superseded_claim(provider)
     if setup is None:
         return
+    stale = setup.stale
     try:
         outcome = provider.fail(
-            setup.first_id,
+            stale.item_id,
             retry=True,
-            claimed_by=setup.first_claimed_by,
-            claim_token=setup.first_token,
+            claimed_by=stale.claimed_by,
+            claim_token=stale.claim_token,
         )
     except QueueLeaseLostError:
         pass
     else:
-        if outcome != setup.first_outcome:
+        if outcome != setup.stale_outcome:
             raise _Violation(
                 "fail returned an outcome other than the first claim's "
                 "settled outcome for a superseded claim"
             )
-    # The closing complete needs a usable second claim; when redelivery
+    # The closing complete needs a usable current claim; when redelivery
     # carried an invalid one, new-claim-token already reports that defect.
-    second_claimed_by = setup.second_claimed_by
-    second_token = setup.second_token
-    if (
-        isinstance(second_claimed_by, str)
-        and second_claimed_by
-        and isinstance(second_token, str)
-        and second_token
+    current_claimed_by = setup.current_claimed_by
+    current_token = setup.current_token
+    if not (
+        isinstance(current_claimed_by, str)
+        and current_claimed_by
+        and isinstance(current_token, str)
+        and current_token
     ):
-        try:
-            provider.complete(
-                setup.first_id,
-                claimed_by=second_claimed_by,
-                claim_token=second_token,
-            )
-        except QueueLeaseLostError:
-            raise _Violation(
-                "fail with a superseded claim ended the current claim "
-                "(complete with the current claim raised QueueLeaseLostError)"
-            ) from None
-
-
-def _require_claim_ended(
-    provider: QueueProvider, item_id: str, claimed_by: str, claim_token: str, after: str
-) -> None:
-    try:
-        provider.renew_lease(item_id, claimed_by=claimed_by, claim_token=claim_token)
-    except QueueLeaseLostError:
         return
-    except MemoryError:
-        raise
-    except Exception as exc:
-        detail = (
-            f"renew_lease after {after} raised {type(exc).__name__}: "
-            f"{' '.join(str(exc).split())}"
+    try:
+        provider.complete(
+            stale.item_id, claimed_by=current_claimed_by, claim_token=current_token
         )
-        raise _Violation(detail) from None
-    raise _Violation(f"item still renewable after {after} (claim not ended)")
+    except QueueLeaseLostError:
+        raise _Violation(
+            "fail with a superseded claim ended the current claim "
+            "(complete with the current claim raised QueueLeaseLostError)"
+        ) from None
+
+
+def _require_claim_ended(provider: QueueProvider, claim: _Claim, after: str) -> None:
+    """A settled claim is no longer current, so renewing it must be refused."""
+    _require_lease_lost(
+        lambda: provider.renew_lease(
+            claim.item_id, claimed_by=claim.claimed_by, claim_token=claim.claim_token
+        ),
+        f"item still renewable after {after} (claim not ended)",
+    )
 
 
 def _case_settle_complete(provider: QueueProvider) -> None:
-    item = _claim_first(provider, 1, _WORKER_A)
-    item_id, claimed_by, claim_token = item.id, item.claimed_by, item.claim_token
-    provider.complete(item_id, claimed_by=claimed_by, claim_token=claim_token)
+    claim = _claim_first(provider, 1, _WORKER_A)
+    provider.complete(
+        claim.item_id, claimed_by=claim.claimed_by, claim_token=claim.claim_token
+    )
     if provider.next_item(_WORKER_A) is not None:
         raise _Violation("next_item returned an item after complete settled it")
-    _require_claim_ended(provider, item_id, claimed_by, claim_token, "complete")
+    _require_claim_ended(provider, claim, "complete")
 
 
 def _case_settle_fail_no_retry(provider: QueueProvider) -> None:
-    item = _claim_first(provider, 1, _WORKER_A)
-    item_id, claimed_by, claim_token = item.id, item.claimed_by, item.claim_token
+    claim = _claim_first(provider, 1, _WORKER_A)
     outcome = provider.fail(
-        item_id, retry=False, claimed_by=claimed_by, claim_token=claim_token
+        claim.item_id,
+        retry=False,
+        claimed_by=claim.claimed_by,
+        claim_token=claim.claim_token,
     )
     if outcome not in (QueueAttemptOutcome.FAILED, None):
         raise _Violation(
             "fail(retry=False) returned an outcome other than FAILED or None"
         )
     if provider.next_item(_WORKER_A) is not None:
-        raise _Violation("next_item returned an item after fail(retry=False) settled it")
-    _require_claim_ended(provider, item_id, claimed_by, claim_token, "fail(retry=False)")
+        raise _Violation(
+            "next_item returned an item after fail(retry=False) settled it"
+        )
+    _require_claim_ended(provider, claim, "fail(retry=False)")
 
 
 def _case_settle_fail_retry(provider: QueueProvider) -> None:
-    item = _claim_first(provider, 1, _WORKER_A)
-    _delivered, outcome = _redeliver(provider, item)
+    # None is accepted: a provider may not be able to attest the outcome.
+    claim = _claim_first(provider, 1, _WORKER_A)
+    _delivered, outcome = _redeliver(provider, claim)
     if outcome not in (QueueAttemptOutcome.RETRY_SCHEDULED, None):
         raise _Violation(
             "fail(retry=True) returned an outcome other than RETRY_SCHEDULED or None"
@@ -399,29 +406,30 @@ def _case_settle_fail_retry(provider: QueueProvider) -> None:
 
 
 def _case_repeat_complete(provider: QueueProvider) -> None:
-    item = _claim_first(provider, 1, _WORKER_A)
-    item_id, claimed_by, claim_token = item.id, item.claimed_by, item.claim_token
-    provider.complete(item_id, claimed_by=claimed_by, claim_token=claim_token)
-    _call_must_succeed(
-        "second complete",
-        lambda: provider.complete(
-            item_id, claimed_by=claimed_by, claim_token=claim_token
-        ),
-    )
+    claim = _claim_first(provider, 1, _WORKER_A)
+
+    def complete() -> None:
+        provider.complete(
+            claim.item_id, claimed_by=claim.claimed_by, claim_token=claim.claim_token
+        )
+
+    complete()
+    _call_must_succeed("second complete", complete)
 
 
 def _repeat_fail(provider: QueueProvider, retry: bool) -> None:
-    item = _claim_first(provider, 1, _WORKER_A)
-    item_id, claimed_by, claim_token = item.id, item.claimed_by, item.claim_token
-    first_outcome = provider.fail(
-        item_id, retry=retry, claimed_by=claimed_by, claim_token=claim_token
-    )
-    second_outcome = _call_must_succeed(
-        f"second fail(retry={retry})",
-        lambda: provider.fail(
-            item_id, retry=retry, claimed_by=claimed_by, claim_token=claim_token
-        ),
-    )
+    claim = _claim_first(provider, 1, _WORKER_A)
+
+    def fail() -> QueueAttemptOutcome | None:
+        return provider.fail(
+            claim.item_id,
+            retry=retry,
+            claimed_by=claim.claimed_by,
+            claim_token=claim.claim_token,
+        )
+
+    first_outcome = fail()
+    second_outcome = _call_must_succeed(f"second fail(retry={retry})", fail)
     if second_outcome != first_outcome:
         raise _Violation(
             f"second fail(retry={retry}) returned a different outcome than the first"
@@ -437,6 +445,7 @@ def _case_repeat_fail_retry(provider: QueueProvider) -> None:
 
 
 def _due_probe(provider: QueueProvider) -> object:
+    # has_due_item is optional and not part of the QueueProvider protocol.
     return getattr(provider, "has_due_item")()
 
 
@@ -449,14 +458,14 @@ def _case_due_probe_empty_queue(provider: QueueProvider) -> None:
 
 
 def _case_due_probe_pending_item(provider: QueueProvider) -> None:
-    provider.add(
-        QueueItem(reference="rpacore-conformance-1", payload={"conformance": 1})
-    )
+    provider.add(_new_item(1))
     result = _due_probe(provider)
     if result is not True:
         raise _Violation(
             f"has_due_item returned {result!r} with a pending item, expected True"
         )
+    # Delivery already worked in the claim cases, so None here means the
+    # probe took the item.
     if provider.next_item(_WORKER_A) is None:
         raise _Violation(
             "next_item returned None after has_due_item returned True "
@@ -465,7 +474,7 @@ def _case_due_probe_pending_item(provider: QueueProvider) -> None:
 
 
 def _case_due_probe_claimed_item(provider: QueueProvider) -> None:
-    item = _claim_first(provider, 1, _WORKER_A)
+    claim = _claim_first(provider, 1, _WORKER_A)
     result = _due_probe(provider)
     if result is not False:
         raise _Violation(
@@ -475,16 +484,14 @@ def _case_due_probe_claimed_item(provider: QueueProvider) -> None:
     _call_must_succeed(
         "renew_lease",
         lambda: provider.renew_lease(
-            item.id, claimed_by=item.claimed_by, claim_token=item.claim_token
+            claim.item_id, claimed_by=claim.claimed_by, claim_token=claim.claim_token
         ),
     )
 
 
 def _case_due_probe_claimed_and_pending(provider: QueueProvider) -> None:
     _claim_first(provider, 1, _WORKER_A)
-    pending = QueueItem(
-        reference="rpacore-conformance-2", payload={"conformance": 2}
-    )
+    pending = _new_item(2)
     pending_id = pending.id
     provider.add(pending)
     result = _due_probe(provider)
@@ -507,25 +514,16 @@ def _case_due_probe_claimed_and_pending(provider: QueueProvider) -> None:
 
 
 def _case_due_probe_delayed_item(provider: QueueProvider) -> None:
-    provider.add(
-        QueueItem(
-            reference="rpacore-conformance-1",
-            payload={"conformance": 1},
-            available_at=datetime(2100, 1, 1, tzinfo=timezone.utc),
-        )
-    )
+    # A fixed far-future date, so the kit reads no clock. The probe must agree
+    # with next_item; a provider that ignores available_at in both passes.
+    provider.add(_new_item(1, available_at=datetime(2100, 1, 1, tzinfo=timezone.utc)))
     result = _due_probe(provider)
-    delivered = provider.next_item(_WORKER_A)
-    if delivered is not None:
-        if result is not True:
-            raise _Violation(
-                f"has_due_item returned {result!r} for a delayed item that "
-                "next_item delivered, expected True (probe must agree with next_item)"
-            )
-    elif result is not False:
+    delivered = provider.next_item(_WORKER_A) is not None
+    if result is not delivered:
+        what = "delivered" if delivered else "did not deliver"
         raise _Violation(
             f"has_due_item returned {result!r} for a delayed item that "
-            "next_item did not deliver, expected False "
+            f"next_item {what}, expected {delivered} "
             "(probe must agree with next_item)"
         )
 
@@ -535,7 +533,7 @@ class _Case:
     obligation: str
     label: str
     run: Callable[[QueueProvider], None]
-    needs: str = "always"
+    needs: Literal["always", "local_checkpoints", "has_due_item"] = "always"
 
 
 _CASES: tuple[_Case, ...] = (
@@ -580,6 +578,13 @@ _CASES: tuple[_Case, ...] = (
 )
 
 
+def _failure_message(lines: list[str]) -> str:
+    return (
+        f"queue provider broke {len(lines)} conformance obligation(s):\n"
+        + "\n".join(lines)
+    )
+
+
 def check_queue_provider(
     make_provider: Callable[[], QueueProvider], *, local_checkpoints: bool = True
 ) -> None:
@@ -600,51 +605,46 @@ def check_queue_provider(
     ``make_provider`` itself raises propagate unchanged.
     """
     provider = make_provider()
-    missing = [
-        name for name in _METHODS if not callable(getattr(provider, name, None))
-    ]
+    missing = [name for name in _METHODS if not callable(getattr(provider, name, None))]
     if missing:
         raise AssertionError(
-            "queue provider broke 1 conformance obligation(s):\n"
-            f"methods: missing {', '.join(missing)}"
+            _failure_message([f"methods: missing {', '.join(missing)}"])
         )
     has_due_probe = callable(getattr(provider, "has_due_item", None))
 
-    violations: list[tuple[str, str, str]] = []
+    # obligation -> "<label>: <detail>" entries, in first-failure order.
+    failures: dict[str, list[str]] = {}
     for case in _CASES:
         if case.needs == "local_checkpoints" and not local_checkpoints:
             continue
-        if case.needs == "has_due_item" and (
-            not has_due_probe
-            or any(obligation == "claim" for obligation, _, _ in violations)
-        ):
+        # A provider that does not deliver gives no way to judge its probe;
+        # the claim cases run first.
+        if case.needs == "has_due_item" and (not has_due_probe or "claim" in failures):
             continue
         case_provider = make_provider()
         try:
             case.run(case_provider)
         except _Violation as exc:
-            violations.append(
-                (exc.obligation or case.obligation, exc.label or case.label, exc.detail)
-            )
+            obligation = exc.obligation or case.obligation
+            entry = f"{exc.label or case.label}: {exc.detail}"
         except MemoryError:
             raise
         except Exception as exc:
-            message = " ".join(str(exc).split())
-            detail = f"unexpected {type(exc).__name__}: {message}"
-            violations.append((case.obligation, case.label, detail))
-
-    grouped: dict[str, list[str]] = {}
-    for obligation, label, detail in violations:
-        entry = f"{label}: {detail}"
-        entries = grouped.setdefault(obligation, [])
+            obligation = case.obligation
+            entry = f"{case.label}: unexpected {_describe_error(exc)}"
+        else:
+            continue
+        # Several cases can meet the same missing delivery; report it once.
+        entries = failures.setdefault(obligation, [])
         if entry not in entries:
             entries.append(entry)
-    if not grouped:
-        return None
-    lines = [
-        f"{obligation}: {'; '.join(entries)}" for obligation, entries in grouped.items()
-    ]
-    raise AssertionError(
-        f"queue provider broke {len(lines)} conformance obligation(s):\n"
-        + "\n".join(lines)
-    )
+
+    if failures:
+        raise AssertionError(
+            _failure_message(
+                [
+                    f"{obligation}: {'; '.join(entries)}"
+                    for obligation, entries in failures.items()
+                ]
+            )
+        )
