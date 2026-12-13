@@ -497,7 +497,7 @@ A provider used in this mode must meet all of these:
 | The worker died after `step_started` was saved | Redelivery records `step_interrupted` and runs the step again: one external effect if the worker died before the effect happened, two if it died after. |
 | The first save finds a local transaction with the same id for an unbound item | No step runs, the existing record is left unchanged, no `bind_transaction` call is made, and the runner calls `fail()` with `retry=False`. |
 
-Three boundaries in this table deserve emphasis. First, the worker stopped by
+Four boundaries in this table deserve emphasis. First, the worker stopped by
 a rejected stale-revision save can be the current owner: the stale worker's
 saved step is the newer record, the owner's first save fails, and the owner
 makes a lease-lost stop without a queue transition. Its item returns after
@@ -508,10 +508,10 @@ executes, and a lost claim between that save and execution leaves the same
 record, so the outcome is unknown and the step's effects must be idempotent.
 Third, an error from `complete()` or `fail()` that the provider does not
 absorb ends `run_queue_loop`; the runner does not convert it into a queue
-transition. Until the worker that lost its claim reaches its next lease
-check, two workers can act on one item: the current owner can start its work
-while the stale worker is still inside a step or saving its result, and only
-the next lease check or the revision guard stops the stale worker.
+transition. Fourth, until the worker that lost its claim reaches its next
+lease check, two workers can act on one item: the current owner can start its
+work while the stale worker is still inside a step or saving its result, and
+only the next lease check or the revision guard stops the stale worker.
 
 ### Lease timing
 
@@ -1069,9 +1069,10 @@ failed and the item is retried, unless the failure happened after a terminal
 business-failed step outcome, the work failed validation, or the database
 shows that the save after a finished step did land — in those cases a retry
 would replay work whose outcome is already decided or already saved. A stale
-revision is the separate fencing case described under
-[Custom Queue Providers with Local Checkpoints](#custom-queue-providers-with-local-checkpoints);
-it stops the worker without a queue transition.
+claim or revision is a fencing failure instead: it stops the worker without a
+queue transition (see
+[Custom Queue Providers with Local Checkpoints](#custom-queue-providers-with-local-checkpoints)
+for the custom-provider case).
 
 After any checkpoint failure, treat the in-memory `Transaction` object as a
 diagnostic snapshot of the interrupted run. For durable recovery, reload the

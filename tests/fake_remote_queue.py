@@ -281,7 +281,7 @@ class FakeRemoteQueue:
                     if fail.applied and is_current and entry is not None:
                         self._apply_complete_locked(entry, claim_token)
                     error = fail.error
-                elif settled is not None:
+                elif settled is QueueAttemptOutcome.SUCCESSFUL:
                     pass  # Repeated completion returns the stored outcome.
                 elif not is_current:
                     error = self._lease_lost(item_id, claimed_by)
@@ -311,7 +311,7 @@ class FakeRemoteQueue:
                     if fail.applied and is_current and entry is not None:
                         outcome = self._apply_fail_locked(entry, claim_token, retry)
                     error = fail.error
-                elif settled is not None:
+                elif settled is not None and settled is not QueueAttemptOutcome.SUCCESSFUL:
                     outcome = settled  # Repeated failure returns the stored outcome.
                 elif not is_current:
                     error = self._lease_lost(item_id, claimed_by)

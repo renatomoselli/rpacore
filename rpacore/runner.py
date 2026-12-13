@@ -196,10 +196,11 @@ def run_queue_loop(
                            SqliteQueue only. With any other QueueProvider the
                            runner saves the pending transaction locally, calls
                            bind_transaction, and makes one lease check before
-                           the transaction-starts and each step-starts
-                           checkpoint; see "Custom Queue Providers with Local
-                           Checkpoints" in the durability documentation for the
-                           provider obligations and failure outcomes. For an
+                           the transaction_started checkpoint and before each
+                           step_started checkpoint; see "Custom Queue Providers
+                           with Local Checkpoints" in the durability
+                           documentation for the provider obligations and
+                           failure outcomes. For an
                            unbound item the built transaction id must not
                            already be in the local database (a collision fails
                            the item without retry and without binding); for a
@@ -531,37 +532,16 @@ def _run_claimed_item_with_context(
             credentials=credentials,
         )
         if transaction_db_path is None or transaction.status is not Status.SUCCESSFUL:
-            if transaction_db_path is not None:
-                queue_db_path = _fencing_queue_db_path(queue)
-                strict_checkpoint = _strict_transaction_checkpoint(
-                    db_path=transaction_db_path,
-                    queue_db_path=queue_db_path,
-                    item=item,
-                    initial_revision=transaction_revision,
-                    worker_id=worker_id,
-                    log=log,
-                    summary=summary,
-                    clock=_clock_for_queue(queue),
-                )
-                if queue_db_path is not None:
-                    checkpoint = _lease_checked_checkpoint(heartbeat, strict_checkpoint)
-                else:
-
-                    def renew_claim_lease() -> Exception | None:
-                        return _renew_lease_with_retries(
-                            queue,
-                            item.id,
-                            claimed_by=item.claimed_by,
-                            claim_token=item.claim_token,
-                            log=log,
-                            worker_id=worker_id,
-                        )
-
-                    checkpoint = _lease_first_checkpoint(
-                        heartbeat, renew_claim_lease, strict_checkpoint, item_id=item.id
-                    )
-            else:
-                checkpoint = _lease_only_checkpoint(heartbeat)
+            checkpoint = _claimed_item_checkpoint(
+                queue,
+                item,
+                heartbeat,
+                transaction_db_path=transaction_db_path,
+                transaction_revision=transaction_revision,
+                worker_id=worker_id,
+                log=log,
+                summary=summary,
+            )
             engine.run(ctx, checkpoint=checkpoint)
         heartbeat.raise_if_failed()
         validate_json_object(ctx.transaction.state, path="transaction.state")
@@ -715,6 +695,53 @@ def _run_claimed_item_with_context(
             extra={"event": "queue_item_fail", "queue_item_id": item.id, "queue_reference": item.reference, "worker_id": worker_id},
         )
     return True
+
+
+def _claimed_item_checkpoint(
+    queue: QueueProvider,
+    item: QueueItem,
+    heartbeat: _LeaseHeartbeat,
+    *,
+    transaction_db_path: str | None,
+    transaction_revision: int,
+    worker_id: str,
+    log: logging.Logger,
+    summary: QueueRunSummary,
+) -> Callable[[Transaction], None]:
+    """Return the engine checkpoint for one claimed item.
+
+    Without a transaction database it only enforces lease loss. A
+    ``SqliteQueue`` saves under the heartbeat lock with its claim fenced in the
+    same commit; any other provider confirms its claim before start
+    checkpoints and saves locally.
+    """
+    if transaction_db_path is None:
+        return _lease_only_checkpoint(heartbeat)
+    queue_db_path = _fencing_queue_db_path(queue)
+    save = _strict_transaction_checkpoint(
+        db_path=transaction_db_path,
+        queue_db_path=queue_db_path,
+        item=item,
+        initial_revision=transaction_revision,
+        worker_id=worker_id,
+        log=log,
+        summary=summary,
+        clock=_clock_for_queue(queue),
+    )
+    if queue_db_path is not None:
+        return _lease_checked_checkpoint(heartbeat, save)
+
+    def renew() -> Exception | None:
+        return _renew_lease_with_retries(
+            queue,
+            item.id,
+            claimed_by=item.claimed_by,
+            claim_token=item.claim_token,
+            log=log,
+            worker_id=worker_id,
+        )
+
+    return _lease_first_checkpoint(heartbeat, renew, save, item_id=item.id)
 
 
 def _log_resource_scope(
@@ -1124,22 +1151,34 @@ def _transaction_for_queue_item(
                 error,
                 retry=not isinstance(error, (ExecutionValidationError, JsonStateError)),
             ) from error
+        if revision is None:
+            raise RuntimeError("Initial fenced transaction save returned no revision")
         if fencing_queue_db_path is None:
-            try:
-                queue.bind_transaction(
-                    item.id,
-                    transaction.id,
-                    claimed_by=item.claimed_by,
-                    claim_token=item.claim_token,
-                )
-            except (QueueLeaseLostError, MemoryError):
-                raise
-            except Exception as bind_error:
-                raise _CheckpointError(bind_error, retry=True) from bind_error
-    if revision is None:
-        raise RuntimeError("Initial fenced transaction save returned no revision")
+            _bind_local_transaction(queue, item, transaction.id)
     item.transaction_id = transaction.id
     return transaction, revision
+
+
+def _bind_local_transaction(
+    queue: QueueProvider, item: QueueItem, transaction_id: str
+) -> None:
+    """Ask a custom provider to store the binding of a locally saved transaction.
+
+    Lease loss and ``MemoryError`` propagate unchanged. Any other provider
+    error schedules a retry whatever its class: the local save already
+    succeeded, so the failure is the provider's, not the transaction's.
+    """
+    try:
+        queue.bind_transaction(
+            item.id,
+            transaction_id,
+            claimed_by=item.claimed_by,
+            claim_token=item.claim_token,
+        )
+    except (QueueLeaseLostError, MemoryError):
+        raise
+    except Exception as error:
+        raise _CheckpointError(error, retry=True) from error
 
 
 def _seed_transaction_state_from_payload(

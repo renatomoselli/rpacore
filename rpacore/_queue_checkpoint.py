@@ -34,7 +34,7 @@ def _require_delete_journal_mode(
         )
 
 
-def _check_fenced_save_arguments(
+def _validated_fenced_snapshot(
     transaction: Transaction,
     *,
     queue_item_id: str,
@@ -42,7 +42,7 @@ def _check_fenced_save_arguments(
     expected_revision: int,
     initial: bool,
 ) -> tuple[str, dict[str, str], list[tuple[str, int, str, str, str, str, str]]]:
-    """Validate fenced-save arguments and serialize the snapshot."""
+    """Validate fenced-save arguments and return the serialized snapshot."""
     if not claim_token:
         raise TransactionFenceError(
             f"Queue item {queue_item_id!r} has no claim credential"
@@ -97,7 +97,7 @@ def _save_local_transaction_fenced(
     initial: bool = False,
 ) -> int:
     """Save a snapshot guarded only by its local revision."""
-    state_json, metadata_json, artifact_rows = _check_fenced_save_arguments(
+    state_json, metadata_json, artifact_rows = _validated_fenced_snapshot(
         transaction,
         queue_item_id=queue_item_id,
         claim_token=claim_token,
@@ -145,7 +145,7 @@ def _save_queue_transaction_fenced(
     initial: bool = False,
 ) -> int:
     """Save a fenced snapshot, creating its queue binding on initialization."""
-    state_json, metadata_json, artifact_rows = _check_fenced_save_arguments(
+    state_json, metadata_json, artifact_rows = _validated_fenced_snapshot(
         transaction,
         queue_item_id=queue_item_id,
         claim_token=claim_token,
