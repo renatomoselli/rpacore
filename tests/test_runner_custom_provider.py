@@ -185,7 +185,10 @@ def test_LCKP_02_incomplete_provider_is_refused_before_db_or_claim(
     _assert_no_overlap(queue)
 
 
-def test_LCKP_02_provider_without_add_is_accepted(tmp_path) -> None:
+@pytest.mark.parametrize(
+    "_lckp_case", [pytest.param(None, id="[LCKP-02]")]
+)
+def test_LCKP_02_provider_without_add_is_accepted(tmp_path, _lckp_case) -> None:
     class _NoAddQueue(FakeRemoteQueue):
         add = None  # type: ignore[assignment]
 
@@ -199,7 +202,10 @@ def test_LCKP_02_provider_without_add_is_accepted(tmp_path) -> None:
     _assert_no_overlap(queue)
 
 
-def test_LCKP_01_custom_provider_saves_and_completes(tmp_path, monkeypatch) -> None:
+@pytest.mark.parametrize(
+    "_lckp_case", [pytest.param(None, id="[LCKP-01]")]
+)
+def test_LCKP_01_custom_provider_saves_and_completes(tmp_path, monkeypatch, _lckp_case) -> None:
     real_local_save = runner_module._save_local_transaction_fenced
     local_saves: list[int] = []
 
@@ -247,7 +253,10 @@ def test_LCKP_01_custom_provider_saves_and_completes(tmp_path, monkeypatch) -> N
     _assert_no_overlap(queue)
 
 
-def test_LCKP_03_pending_row_exists_at_bind_before_first_step(tmp_path) -> None:
+@pytest.mark.parametrize(
+    "_lckp_case", [pytest.param(None, id="[LCKP-03]")]
+)
+def test_LCKP_03_pending_row_exists_at_bind_before_first_step(tmp_path, _lckp_case) -> None:
     db_path = tmp_path / "transactions.db"
     effects: list[str] = []
     events: list = []
@@ -440,7 +449,10 @@ def test_LCKP_20_sqlite_queue_never_uses_local_save_or_bind(tmp_path, monkeypatc
     assert threading.main_thread().name not in renew_threads
 
 
-def test_LCKP_27_initial_id_collision_fails_without_bind_or_steps(tmp_path) -> None:
+@pytest.mark.parametrize(
+    "_lckp_case", [pytest.param(None, id="[LCKP-27]")]
+)
+def test_LCKP_27_initial_id_collision_fails_without_bind_or_steps(tmp_path, _lckp_case) -> None:
     db_path = tmp_path / "transactions.db"
     existing = Transaction(
         id="existing-tx",
@@ -712,7 +724,10 @@ def test_fake_remote_queue_renew_delay_judges_on_arrival_and_detects_overlap() -
         )
 
 
-def test_LCKP_04_death_inside_step_resumes_same_transaction(tmp_path) -> None:
+@pytest.mark.parametrize(
+    "_lckp_case", [pytest.param(None, id="[LCKP-04]")]
+)
+def test_LCKP_04_death_inside_step_resumes_same_transaction(tmp_path, _lckp_case) -> None:
     db_path = tmp_path / "transactions.db"
     effects: list[str] = []
     attempts: dict[str, int] = {}
@@ -780,7 +795,10 @@ def test_LCKP_04_death_inside_step_resumes_same_transaction(tmp_path) -> None:
     _assert_no_overlap(queue)
 
 
-def test_LCKP_05_successful_bound_transaction_completes_without_steps(tmp_path) -> None:
+@pytest.mark.parametrize(
+    "_lckp_case", [pytest.param(None, id="[LCKP-05]")]
+)
+def test_LCKP_05_successful_bound_transaction_completes_without_steps(tmp_path, _lckp_case) -> None:
     db_path = tmp_path / "transactions.db"
     effects: list[str] = []
     queue = FakeRemoteQueue([_item("die-before-complete")])
@@ -819,7 +837,10 @@ def test_LCKP_05_successful_bound_transaction_completes_without_steps(tmp_path) 
     _assert_no_overlap(queue)
 
 
-def test_LCKP_06_missing_bound_transaction_fails_without_retry(tmp_path) -> None:
+@pytest.mark.parametrize(
+    "_lckp_case", [pytest.param(None, id="[LCKP-06]")]
+)
+def test_LCKP_06_missing_bound_transaction_fails_without_retry(tmp_path, _lckp_case) -> None:
     db_path = tmp_path / "transactions.db"
     effects: list[str] = []
     queue = FakeRemoteQueue(
@@ -844,7 +865,10 @@ def test_LCKP_06_missing_bound_transaction_fails_without_retry(tmp_path) -> None
     _assert_no_overlap(queue)
 
 
-def test_LCKP_07_cleared_binding_restarts_with_new_transaction(tmp_path) -> None:
+@pytest.mark.parametrize(
+    "_lckp_case", [pytest.param(None, id="[LCKP-07]")]
+)
+def test_LCKP_07_cleared_binding_restarts_with_new_transaction(tmp_path, _lckp_case) -> None:
     db_path = tmp_path / "transactions.db"
     effects: list[str] = []
     attempts: dict[str, int] = {}
@@ -886,7 +910,10 @@ def test_LCKP_07_cleared_binding_restarts_with_new_transaction(tmp_path) -> None
     _assert_no_overlap(queue)
 
 
-def test_LCKP_16_death_before_bind_leaves_pending_and_restarts(tmp_path) -> None:
+@pytest.mark.parametrize(
+    "_lckp_case", [pytest.param(None, id="[LCKP-16]")]
+)
+def test_LCKP_16_death_before_bind_leaves_pending_and_restarts(tmp_path, _lckp_case) -> None:
     db_path = tmp_path / "transactions.db"
     effects: list[str] = []
     queue = FakeRemoteQueue([_item("die-before-bind")])
@@ -926,7 +953,10 @@ def test_LCKP_16_death_before_bind_leaves_pending_and_restarts(tmp_path) -> None
     _assert_no_overlap(queue)
 
 
-def test_LCKP_18_lost_bind_response_redelivers_bound_and_runs_once(tmp_path) -> None:
+@pytest.mark.parametrize(
+    "_lckp_case", [pytest.param(None, id="[LCKP-18]")]
+)
+def test_LCKP_18_lost_bind_response_redelivers_bound_and_runs_once(tmp_path, _lckp_case) -> None:
     db_path = tmp_path / "transactions.db"
     effects: list[str] = []
     queue = FakeRemoteQueue([_item("lost-bind-response")])
@@ -965,7 +995,10 @@ def test_LCKP_18_lost_bind_response_redelivers_bound_and_runs_once(tmp_path) -> 
     _assert_no_overlap(queue)
 
 
-def test_LCKP_18_death_after_bind_stored_resumes_bound_once(tmp_path) -> None:
+@pytest.mark.parametrize(
+    "_lckp_case", [pytest.param(None, id="[LCKP-18]")]
+)
+def test_LCKP_18_death_after_bind_stored_resumes_bound_once(tmp_path, _lckp_case) -> None:
     db_path = tmp_path / "transactions.db"
     effects: list[str] = []
     queue = FakeRemoteQueue([_item("die-after-bind")])
@@ -1103,7 +1136,10 @@ def _main_thread_renew_calls(queue: FakeRemoteQueue) -> list:
     ]
 
 
-def test_LCKP_09_three_steps_make_four_main_thread_lease_checks(tmp_path, monkeypatch) -> None:
+@pytest.mark.parametrize(
+    "_lckp_case", [pytest.param(None, id="[LCKP-09]")]
+)
+def test_LCKP_09_three_steps_make_four_main_thread_lease_checks(tmp_path, monkeypatch, _lckp_case) -> None:
     captured: list = []
     real_start = runner_module._start_lease_heartbeat
 
@@ -1134,7 +1170,10 @@ def test_LCKP_09_three_steps_make_four_main_thread_lease_checks(tmp_path, monkey
     _assert_no_overlap(queue)
 
 
-def test_LCKP_09_engine_retry_pass_adds_one_lease_check_per_rerun_step(tmp_path) -> None:
+@pytest.mark.parametrize(
+    "_lckp_case", [pytest.param(None, id="[LCKP-09]")]
+)
+def test_LCKP_09_engine_retry_pass_adds_one_lease_check_per_rerun_step(tmp_path, _lckp_case) -> None:
     attempts: dict[str, int] = {}
     effects: list[str] = []
 
@@ -1176,7 +1215,10 @@ def test_LCKP_09_engine_retry_pass_adds_one_lease_check_per_rerun_step(tmp_path)
     _assert_no_overlap(queue)
 
 
-def test_LCKP_09_resumed_item_with_one_step_left_makes_two_main_thread_checks(tmp_path) -> None:
+@pytest.mark.parametrize(
+    "_lckp_case", [pytest.param(None, id="[LCKP-09]")]
+)
+def test_LCKP_09_resumed_item_with_one_step_left_makes_two_main_thread_checks(tmp_path, _lckp_case) -> None:
     db_path = tmp_path / "transactions.db"
     effects: list[str] = []
     attempts: dict[str, int] = {}
@@ -1331,7 +1373,10 @@ def test_LCKP_11_bind_ordinary_exception_fails_with_retry(tmp_path, bind_error) 
     _assert_no_overlap(queue)
 
 
-def test_LCKP_11_lease_check_ordinary_exception_fails_with_retry(tmp_path) -> None:
+@pytest.mark.parametrize(
+    "_lckp_case", [pytest.param(None, id="[LCKP-11]")]
+)
+def test_LCKP_11_lease_check_ordinary_exception_fails_with_retry(tmp_path, _lckp_case) -> None:
     db_path = tmp_path / "transactions.db"
     effects: list[str] = []
     created: list[RuntimeError] = []
@@ -1381,7 +1426,10 @@ def test_LCKP_11_lease_check_ordinary_exception_fails_with_retry(tmp_path) -> No
     _assert_no_overlap(queue)
 
 
-def test_LCKP_10_death_at_lease_check_propagates_without_transition(tmp_path) -> None:
+@pytest.mark.parametrize(
+    "_lckp_case", [pytest.param(None, id="[LCKP-10]")]
+)
+def test_LCKP_10_death_at_lease_check_propagates_without_transition(tmp_path, _lckp_case) -> None:
     db_path = tmp_path / "transactions.db"
     effects: list[str] = []
     queue = _MainThreadRenewQueue(
@@ -1403,7 +1451,10 @@ def test_LCKP_10_death_at_lease_check_propagates_without_transition(tmp_path) ->
     _assert_no_overlap(queue)
 
 
-def test_LCKP_10_memory_error_at_lease_check_propagates_unwrapped(tmp_path) -> None:
+@pytest.mark.parametrize(
+    "_lckp_case", [pytest.param(None, id="[LCKP-10]")]
+)
+def test_LCKP_10_memory_error_at_lease_check_propagates_unwrapped(tmp_path, _lckp_case) -> None:
     db_path = tmp_path / "transactions.db"
     effects: list[str] = []
     queue = _MainThreadRenewQueue(
@@ -1426,7 +1477,10 @@ def test_LCKP_10_memory_error_at_lease_check_propagates_unwrapped(tmp_path) -> N
     _assert_no_overlap(queue)
 
 
-def test_LCKP_11_ordinary_error_at_step_started_fails_with_retry(tmp_path) -> None:
+@pytest.mark.parametrize(
+    "_lckp_case", [pytest.param(None, id="[LCKP-11]")]
+)
+def test_LCKP_11_ordinary_error_at_step_started_fails_with_retry(tmp_path, _lckp_case) -> None:
     db_path = tmp_path / "transactions.db"
     effects: list[str] = []
     created: list[RuntimeError] = []
@@ -1471,7 +1525,10 @@ def test_LCKP_11_ordinary_error_at_step_started_fails_with_retry(tmp_path) -> No
     _assert_no_overlap(queue)
 
 
-def test_LCKP_14_stale_worker_resume_leaves_owner_progress_unchanged(tmp_path) -> None:
+@pytest.mark.parametrize(
+    "_lckp_case", [pytest.param(None, id="[LCKP-14]")]
+)
+def test_LCKP_14_stale_worker_resume_leaves_owner_progress_unchanged(tmp_path, _lckp_case) -> None:
     db_path = tmp_path / "transactions.db"
     effects: list[str] = []
     attempts: dict[str, int] = {}
@@ -1609,7 +1666,10 @@ class _BlockingEffectStep(Step):
         ctx.state[self.name] = "done"
 
 
-def test_LCKP_12_finished_step_is_saved_after_heartbeat_loss(tmp_path, monkeypatch) -> None:
+@pytest.mark.parametrize(
+    "_lckp_case", [pytest.param(None, id="[LCKP-12]")]
+)
+def test_LCKP_12_finished_step_is_saved_after_heartbeat_loss(tmp_path, monkeypatch, _lckp_case) -> None:
     db_path = tmp_path / "transactions.db"
     effects: list[str] = []
     started = threading.Event()
@@ -1695,7 +1755,10 @@ def test_LCKP_12_finished_step_is_saved_after_heartbeat_loss(tmp_path, monkeypat
     _assert_no_overlap(queue)
 
 
-def test_LCKP_13_stale_revision_save_is_rejected_without_changing_record(tmp_path) -> None:
+@pytest.mark.parametrize(
+    "_lckp_case", [pytest.param(None, id="[LCKP-13]")]
+)
+def test_LCKP_13_stale_revision_save_is_rejected_without_changing_record(tmp_path, _lckp_case) -> None:
     db_path = tmp_path / "transactions.db"
     effects: list[str] = []
     holder: dict = {}
@@ -1903,8 +1966,12 @@ def test_LCKP_15_heartbeat_records_loss_with_one_renewal_after_loss(
     assert effects == ["step-1"]
 
 
+@pytest.mark.parametrize(
+    "_lckp_case", [pytest.param(None, id="[LCKP-12]")]
+)
 def test_LCKP_12_heartbeat_loss_wins_over_finished_step_save_failure(
-    tmp_path, monkeypatch
+    tmp_path, monkeypatch,
+    _lckp_case,
 ) -> None:
     db_path = tmp_path / "transactions.db"
     effects: list[str] = []
@@ -1978,8 +2045,12 @@ def test_LCKP_12_heartbeat_loss_wins_over_finished_step_save_failure(
     assert loaded.history[-1].step_name == "step-1"
 
 
+@pytest.mark.parametrize(
+    "_lckp_case", [pytest.param(None, id="[LCKP-13]")]
+)
 def test_LCKP_13_fence_at_start_checkpoint_after_lease_check_allows(
-    tmp_path, monkeypatch
+    tmp_path, monkeypatch,
+    _lckp_case,
 ) -> None:
     db_path = tmp_path / "transactions.db"
     effects: list[str] = []
@@ -2145,8 +2216,12 @@ def test_LCKP_17_save_failure_retry_matches_sqlite_mode(
         assert summary.lease_lost == 0
 
 
+@pytest.mark.parametrize(
+    "_lckp_case", [pytest.param(None, id="[LCKP-17]")]
+)
 def test_LCKP_17_landed_step_save_reported_failed_retries_in_neither_mode(
-    tmp_path, monkeypatch
+    tmp_path, monkeypatch,
+    _lckp_case,
 ) -> None:
     def _run_mode(mode: str):
         mode_dir = tmp_path / mode
@@ -2230,7 +2305,10 @@ def test_LCKP_23_lease_renewal_interval_rule(lease_timeout, expected) -> None:
     assert runner_module._lease_renewal_interval(queue) == expected
 
 
-def test_LCKP_22_complete_ordinary_error_ends_loop_without_next_claim(tmp_path) -> None:
+@pytest.mark.parametrize(
+    "_lckp_case", [pytest.param(None, id="[LCKP-22]")]
+)
+def test_LCKP_22_complete_ordinary_error_ends_loop_without_next_claim(tmp_path, _lckp_case) -> None:
     db_path = tmp_path / "transactions.db"
     effects: list[str] = []
     queue = FakeRemoteQueue([_item("complete-fails"), _item("second-pending")])
@@ -2248,7 +2326,10 @@ def test_LCKP_22_complete_ordinary_error_ends_loop_without_next_claim(tmp_path) 
     _assert_no_overlap(queue)
 
 
-def test_LCKP_22_fail_ordinary_error_ends_loop_without_next_claim(tmp_path) -> None:
+@pytest.mark.parametrize(
+    "_lckp_case", [pytest.param(None, id="[LCKP-22]")]
+)
+def test_LCKP_22_fail_ordinary_error_ends_loop_without_next_claim(tmp_path, _lckp_case) -> None:
     db_path = tmp_path / "transactions.db"
     effects: list[str] = []
     queue = FakeRemoteQueue(
