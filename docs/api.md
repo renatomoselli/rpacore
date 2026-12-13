@@ -368,7 +368,7 @@ constructor fields. Inserts accept only aware datetimes or `None` and normalize
 them to UTC microseconds. Claims clear the field. `SqliteQueue` accepts
 `retry_delay` (default 1 second, range 0–86400) and `retry_backoff` (default 2,
 finite and at least 1) in its config dictionary. Boolean values are invalid.
-Retryable failures, expired leases and retrying administrative overrides persist
+Retryable failures, expired leases and retrying administrative overrides that stay within the retry budget persist
 `min(86400, retry_delay * retry_backoff ** (retry_count - 1))` seconds of delay,
 rounded up to whole microseconds, with a minimum of one for positive delays. Zero selects immediate
 redelivery. Terminal transitions clear the deadline. Settings apply to newly
@@ -376,6 +376,27 @@ scheduled retries; reopening with different settings retains stored deadlines.
 Queue construction retries transient lock/busy errors during storage
 preparation within the bounded policy; other direct `SqliteQueue` methods
 remain single-attempt.
+
+`QueueItem.fresh_attempt: bool` (default `False`) marks an item returned for a
+fresh attempt. `SqliteQueue.requeue(item_id, *, reason, reset_retries=True)`
+returns a `failed` item to `pending` in one transaction with an audited
+`requeue` admin event: by default it resets `retry_count` to 0 and clears claim
+ownership, claim token and any delivery deadline, keeping the transaction
+binding; `reset_retries=False` keeps the count, so the remaining budget applies (an
+item already at the budget gets one more attempt). Requeue sets `fresh_attempt` only when the item is bound to a
+transaction. In a `run_queue_loop` run with `transaction_db_path` and a
+provider that can consume the flag (`SqliteQueue`, or a custom provider
+offering a callable `consume_fresh_attempt`), the runner
+resumes that bound transaction with its business-failed step and the steps the
+failure skipped set to pending, and consumes the flag at the attempt's first
+checkpoint; the attempt's own outcome still follows the configured
+`retry_business_failures` policy. Requeue refuses a non-`failed` item
+(`ValueError` naming `is not failed`), a failed item whose stored payload
+cannot be decoded (`payload is poisoned`), a blank reason (`ValueError`), and
+an unknown id (`KeyError`), leaving the item and admin events unchanged.
+`force_fail(retry=True)` past the retry budget likewise raises `ValueError`
+naming `requeue` instead of incrementing the counter; use `requeue` to give an
+exhausted item a fresh attempt.
 
 `next_item()` claims the oldest currently eligible pending item, allowing later
 ready work to bypass delayed items. `run_queue_loop()` still drains once and can

@@ -48,6 +48,40 @@ The probe is optional. Providers without it keep working, and `run_queue_loop`
 does not call it yet; the conformance kit calls it only to check it when
 present.
 
+### Optional `consume_fresh_attempt`
+
+A provider that stores the `fresh_attempt` flag on its items may define
+`consume_fresh_attempt(item_id, *, claimed_by, claim_token) -> None`. The flag
+marks an item that an operator returned to pending for a fresh attempt; in a
+`run_queue_loop` run with `transaction_db_path`, the runner resumes the item's
+bound transaction with its business-failed step and the steps that failure
+skipped set to pending, so each of them executes once. After the local save of
+the `transaction_started` checkpoint, and before the first step starts, the
+runner calls `consume_fresh_attempt` once for that attempt with the delivered
+item's `claimed_by` and `claim_token`, under the attempt's operation lock.
+Consuming must clear the item's flag for that claim. A repeated call with the
+same current claim succeeds; a call with a superseded (stale) claim raises
+`QueueLeaseLostError` and leaves the flag set.
+
+The runner applies a fixed error policy to the call: `QueueLeaseLostError` and
+`TransactionFenceError` take the existing lease-lost path, `MemoryError`
+propagates unwrapped, and any other `Exception` fails the item with retry
+before any step starts. `SqliteQueue` clears the flag inside its fenced
+checkpoint commit instead, and the runner never calls the method on it; the
+method exists on `SqliteQueue` for the conformance kit and direct callers.
+
+The method is optional. A provider without a callable `consume_fresh_attempt`
+keeps working: the runner resumes with the configured
+`retry_business_failures` policy, logs `queue_fresh_attempt_ignored`, and
+ignores the flag. The conformance kit checks the `fresh-attempt` obligation
+only when the provider offers the method: an added flagged item is delivered
+flagged, the flag survives a retry that does not consume it, consuming with
+the current claim clears it for the next delivery, a repeated consume with
+the same claim succeeds, and a consume with a superseded claim raises
+`QueueLeaseLostError`. Where the method is absent, or the kit's claim cases
+already failed, the kit skips the `fresh-attempt` cases without reporting a
+failure.
+
 ### Checking a provider with the conformance kit
 
 Run `rpacore.testing.check_queue_provider` against your provider before using

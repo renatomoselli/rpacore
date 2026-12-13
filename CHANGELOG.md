@@ -16,6 +16,20 @@ All notable user-facing changes are recorded here.
   guidance are documented under "Custom Queue Providers with Local
   Checkpoints". No schema change and no examples-repository update is needed.
 - Added `rpacore.testing.check_queue_provider`, a conformance kit for custom queue providers, and the `docs/extension-points.md` page listing the supported hooks; no schema change and no examples-repository update is needed.
+- `SqliteQueue.requeue(item_id, *, reason, reset_retries=True)` returns a
+  failed item to pending with an audited `requeue` admin event, optionally
+  keeping its retry count, and `rpacore queue requeue <id> --reason R
+  --confirm [--json]` exposes it from the CLI. For an item bound to a
+  transaction, requeue stores the durable `QueueItem.fresh_attempt` flag; in a
+  `run_queue_loop` run with `transaction_db_path` and a provider that can
+  consume it (`SqliteQueue`, or a custom provider offering a callable
+  `consume_fresh_attempt`), the next attempt resumes the
+  bound transaction and re-executes the failed step and the steps its failure
+  skipped once, without re-running successful steps, and consumes the flag at
+  its first checkpoint. Custom providers may offer the optional
+  `consume_fresh_attempt` method checked by the conformance kit's
+  `fresh-attempt` obligation. Queue schema v6; no examples-repository update
+  is required.
 - `execute_transaction` and `run_queue_loop` now accept optional
   `transition_sink` and `transition_state_fields` arguments, like
   `Engine.run`, forwarding each run's execution-transition facts to the
@@ -25,6 +39,11 @@ All notable user-facing changes are recorded here.
 
 ### Changed
 
+- `force_fail(retry=True)` past the retry budget now raises `ValueError`
+  naming `requeue` and changes nothing, instead of incrementing `retry_count`
+  past `max_retries`; use `requeue` to give an exhausted item a fresh attempt.
+  Within the budget its behavior is unchanged. Queue schema v6; no
+  examples-repository update is required.
 - Resuming a transaction now records one `step_interrupted` history entry for
   each step persisted `IN_PROGRESS`, before `transaction_resumed`, in both
   `resume_transaction` and queue-bound resume in `run_queue_loop`. This is a

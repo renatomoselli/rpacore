@@ -317,12 +317,41 @@ idempotent when they perform external side effects.
 Worker transitions never double as operator overrides. `force_complete()` and
 `force_fail()` are separately named administrative methods, require a non-empty
 reason, invalidate any active token, and append a durable `QueueAdminEvent`.
-Use `list_admin_events()` to inspect those overrides.
+Use `list_admin_events()` to inspect those overrides. `force_fail(retry=True)`
+is bounded by the retry budget: when the incremented `retry_count` would
+exceed `max_retries`, it raises `ValueError` naming `requeue` and changes
+nothing, instead of pushing the counter past the budget.
+
+`SqliteQueue.requeue(item_id, *, reason, reset_retries=True)` returns a
+`failed` item to `pending` with a `requeue` admin event in the same commit,
+resetting `retry_count` to 0 unless `reset_retries=False` keeps it. It refuses
+a non-`failed` item, a failed item whose stored payload cannot be decoded
+(`payload is poisoned`), a blank reason, and an unknown id, leaving the item
+and admin events unchanged. For a bound item, requeue stores the durable
+`fresh_attempt` flag; in a `run_queue_loop` run with `transaction_db_path`, the
+runner resumes the bound transaction with its business-failed step and the
+steps the halting failure skipped set to pending, and the flag is consumed at
+the attempt's first checkpoint (`SqliteQueue` clears it in that checkpoint's
+commit; a custom provider's optional `consume_fresh_attempt` is called right
+after its local save of that checkpoint). Successful steps are not re-run, and
+the attempt's own outcome still follows the configured
+`retry_business_failures` policy. If the worker stops after claiming a flagged
+item but before its first checkpoint commits, the redelivered attempt still
+carries the flag while the stale-reclaim retry budget allows the redelivery;
+if that reclaim's count exceeds the budget, the item ends `FAILED` with the
+flag still set, so a later requeue can be applied. Without
+`transaction_db_path`, or with a provider that offers no callable
+`consume_fresh_attempt`,
+the runner builds or resumes as configured, logs `queue_fresh_attempt_ignored`,
+and ignores the flag.
 
 The [administrative CLI](cli.md#queue-administration) exposes the terminal forms
-as `queue complete` and `queue fail`, requiring a reason and `--confirm` before
+as `queue complete` and `queue fail` and the non-terminal `queue requeue`
+(above), requiring a reason and `--confirm` before
 storage access. It preserves the existing API's audit and fencing transaction,
-payload and transaction binding; it does not change transaction checkpoints.
+payload and transaction binding; the terminal forms do not change transaction
+checkpoints, and `queue requeue` changes only the next runner's resume
+preparation, through the flag above.
 An acknowledgement follows commit and is not a later state read. Repeated
 overrides are not idempotent requests: `fail` increments retry count again.
 After confirmation the writable constructor can migrate supported storage,
@@ -720,7 +749,7 @@ Invalid payloads fail item decoding without quarantine; attempts and poison
 events remain independently readable. Existing `SqliteQueue` construction and
 read methods retain their writable schema-assurance policy and unbounded list
 defaults; use the explicit read-only functions for nonmutating inspection.
-Existing queue databases must be migrated offline to schema v5 with the current
+Existing queue databases must be migrated offline to schema v6 with the current
 writable runtime before these current-schema reads are used. Inspection itself
 never migrates. Queue applications adopting the new retry timing must arrange
 later invocations or explicitly select zero delay.
@@ -874,7 +903,7 @@ The SQLite queue records its own component version:
 
 ```text
 component = "queue"
-version   = 5
+version   = 6
 ```
 
 This lets transaction and queue tables safely coexist in one SQLite file if a
@@ -991,9 +1020,12 @@ discarding their transaction binding, so they must be reacquired with a token.
 Version 4 begins attempt history for future claims; it does not invent attempt
 records for older rows. Version 5 adds nullable `available_at` UTC timestamps;
 existing items retain NULL (immediately eligible when pending), unchanged IDs,
-bindings and history. The whole sequential upgrade from any supported version
+bindings and history. Version 6 adds the `fresh_attempt` flag
+(`INTEGER NOT NULL DEFAULT 0`) backing `requeue`; existing items default to
+unflagged, with items, attempts, admin events and poison events unchanged. The
+whole sequential upgrade from any supported version
 (every schema change, data update and version-marker write from the starting
-schema through version 5) commits or rolls back as one transaction. If a
+schema through version 6) commits or rolls back as one transaction. If a
 statement is rejected before execution, an exception occurs between
 statements, or the process is killed before commit, the next writable open can
 retry from the prior schema, rows, and version marker. The queue sets journal
@@ -1001,7 +1033,7 @@ mode to `DELETE` before the transaction and keeps that mode after failure.
 Mid-statement I/O errors and failed commits are outside this guarantee.
 Read-only inspection rejects older schemas without migrating them.
 
-Treat transaction-schema upgrades and the queue-v5 upgrade as offline: stop every worker, back up
+Treat transaction-schema upgrades and the queue schema upgrade as offline: stop every worker, back up
 both database files together, upgrade and open both with the new runtime, then
 restart workers so pending items are reacquired. Old workers reject the newer
 schema on their next framework database operation, but the offline boundary is
@@ -1017,8 +1049,12 @@ older unbound records are retained for audit.
 ### Delayed queue redelivery
 
 Queue retries have a durable eligibility time independent of Engine's in-claim
-retries. Retryable `fail`, lease expiry and `force_fail(retry=True)` persist
-`available_at` with the queue state and attempt disposition in one transaction.
+retries. Retryable `fail`, lease expiry and `force_fail(retry=True)` within the
+retry budget persist `available_at` with the queue state and attempt
+disposition in one transaction; past the budget, `force_fail(retry=True)`
+raises instead (see `requeue` above). A requeued item is due immediately
+(`available_at` is NULL) unless its preserved count and a later failure
+schedule a new delay.
 Delay defaults to 1 second with backoff 2, capped at one day; see
 [queue configuration](config.md#which-code-consumes-a-setting). Set queue
 `retry_delay=0` explicitly for immediate redelivery. Positive delays have a

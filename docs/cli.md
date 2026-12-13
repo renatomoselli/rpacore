@@ -268,10 +268,11 @@ do not quarantine data; attempts/poison can still be inspected independently.
 ```bash
 rpacore queue complete ITEM_ID --reason "External completion verified" --confirm --db path/to/queue.db
 rpacore queue fail ITEM_ID --reason "Operator resolved as terminal failure" --confirm --config path/to/config.toml --json
+rpacore queue requeue ITEM_ID --reason "Upstream data fixed" --confirm --db path/to/queue.db
 ```
 
 Use these administrative overrides after verifying the item's external outcome.
-Both require an opaque nonblank ID, a nonblank `--reason` and `--confirm`.
+All three require an opaque nonblank ID, a nonblank `--reason` and `--confirm`.
 Missing/invalid arguments or absent confirmation return `2` with empty stdout
 and stderr guidance before any manifest, config or database access. There is no
 interactive prompt or preview. IDs are preserved exactly; human acknowledgements
@@ -287,11 +288,31 @@ reasoned administrative event. They need no worker token. Invalidating a claim
 cannot stop already-running step code or undo external side effects; these
 commands do not rewrite a transaction's checkpoint or certify external success.
 
+`requeue` wraps `SqliteQueue.requeue(...)`: it returns a `failed` item to
+`pending`, always resetting `retry_count` to 0 and clearing claim ownership,
+claim token and any delivery deadline, while preserving its payload and
+transaction binding, and appends one reasoned administrative event. Only a
+`failed` item can be requeued: an item whose status is not `failed` fails with
+exit `1` and `is not failed` on stderr, and a failed item whose stored payload
+cannot be decoded fails with exit `1` and `payload is poisoned` on stderr; in
+both cases stdout stays empty and the item is unchanged. An unknown ID fails
+with exit `1`. On success the CLI prints
+`Administrative requeue applied for queue item '<id>'` and exits `0`; with
+`--json` it prints the acknowledgement shape below with
+`command: "queue:requeue"`. The reset applies on the next delivery: the
+business-failed step and the steps its failure skipped run once more only in a
+`run_queue_loop` run with `transaction_db_path` and a provider that can
+consume the flag (`SqliteQueue`, or a callable `consume_fresh_attempt`), which
+resumes the item's bound transaction; without `transaction_db_path` a new
+transaction is built and the fresh-attempt flag is ignored, and with no
+callable `consume_fresh_attempt` the flag is likewise ignored.
+
 Storage selection follows the precedence above, including `--db` bypass of
 config even when both flags are supplied. A selected database must be an
 existing regular file; missing files and directories fail with `1` without
-creating storage. No project entrypoint or credential provider is invoked, and
-item payloads are not decoded before applying the override.
+creating storage. No project entrypoint or credential provider is invoked.
+`complete` and `fail` do not decode item payloads before applying the
+override; `requeue` decodes only to refuse a poisoned payload.
 
 After confirmation, construction uses the existing writable `SqliteQueue`
 policy. It can initialize a queue component in an existing compatible file,
@@ -310,8 +331,10 @@ under concurrent activity. Human output names the operation and quoted ID;
 JSON uses the acknowledgement shape below.
 
 An interruption or output failure after commit can leave the override applied
-without a complete acknowledgement. Do not retry automatically: repeated calls
-append another event, and repeated `fail` increments retry count again. Inspect
+without a complete acknowledgement. Do not retry automatically: repeated
+`complete`/`fail` calls append another event, repeated `fail` increments
+retry count again, and a repeated `requeue` is refused as `is not failed`
+with no new event. Inspect
 state and use the Python API `SqliteQueue.list_admin_events(item_id)` before
 retrying an unacknowledged call. There is no admin-event CLI command;
 `queue show` alone cannot establish whether that call applied.
@@ -330,14 +353,15 @@ integer, `records` an array, `has_more` a boolean and `next_cursor` a string whe
 more records exist, otherwise null. Show has exactly `schema_version`,
 `command: "queue:show"`, and `item` (one item projection).
 
-Administrative acknowledgements add two command-specific schema-2 shapes;
+Administrative acknowledgements add three command-specific schema-2 shapes;
 existing inspection envelopes are unchanged. They contain exactly these fields:
 
 ```json
 {"schema_version":2,"command":"queue:complete","item_id":"ITEM_ID","applied":true}
 ```
 
-`queue:fail` uses the same fields with `command: "queue:fail"`. `item_id` is the
+`queue:fail` and `queue:requeue` use the same fields with their own
+`command` values. `item_id` is the
 exact string supplied, and `applied` is the boolean `true`. There is no status,
 payload, claim token, reason or subsequent audit-record projection.
 

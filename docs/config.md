@@ -83,8 +83,11 @@ Set `[queue].retry_delay = 0` to retain immediate redelivery.
 These settings are validated by `SqliteQueue` before opening storage; loading a
 TOML section alone does not instantiate a queue or validate its retry policy.
 
-Retryable failure, lease expiry and `force_fail(retry=True)` persist the next
-eligible UTC instant. Changing the constructor settings does not alter existing
+Retryable failure, lease expiry and `force_fail(retry=True)` within the retry
+budget persist the next eligible UTC instant; past the budget,
+`force_fail(retry=True)` raises `ValueError` naming `requeue`, and `requeue`
+returns the failed item to pending immediately. Changing the constructor
+settings does not alter existing
 deadlines. A drain-once runner returns when no work is currently eligible; arrange
 a later invocation through your external scheduler or supervisor. It does not
 wait for delayed pending items. Queue-backed examples and applications that
