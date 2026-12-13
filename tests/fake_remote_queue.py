@@ -55,6 +55,7 @@ _PROVIDER_METHODS = (
     "renew_lease",
     "complete",
     "fail",
+    "consume_fresh_attempt",
 )
 
 
@@ -280,6 +281,28 @@ class FakeRemoteQueue:
             # The token was judged on arrival; the slow response comes after.
             if delay > 0:
                 time.sleep(delay)
+            if error is not None:
+                raise error
+        finally:
+            self._end(claim_token)
+
+    def consume_fresh_attempt(
+        self, item_id: str, *, claimed_by: str, claim_token: str
+    ) -> None:
+        try:
+            with self._lock:
+                entry, fail, is_current, _settled = self._judge_locked(
+                    "consume_fresh_attempt", item_id, claim_token, claimed_by
+                )
+                error: BaseException | None = None
+                if fail is not None:
+                    if fail.applied and is_current and entry is not None:
+                        entry.item.fresh_attempt = False
+                    error = fail.error
+                elif not is_current:
+                    error = self._lease_lost(item_id, claimed_by)
+                elif entry is not None:
+                    entry.item.fresh_attempt = False
             if error is not None:
                 raise error
         finally:

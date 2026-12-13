@@ -1989,7 +1989,7 @@ class TestRunnerManagedTransactionPersistence:
         assert item is not None
         operation_lock = CountingLock()
 
-        transaction, revision = runner_module._transaction_for_queue_item(
+        transaction, revision, _consume_owed = runner_module._transaction_for_queue_item(
             queue,
             item,
             lambda queue_item: Transaction(reference=queue_item.reference),

@@ -788,6 +788,27 @@ class SqliteQueue:
         finally:
             conn.close()
 
+    def consume_fresh_attempt(
+        self, item_id: str, *, claimed_by: str, claim_token: str
+    ) -> None:
+        """Clear the fresh-attempt flag for the currently claimed queue item."""
+        conn = _connect(self.db_path)
+        try:
+            with conn:
+                _ensure_schema(conn)
+                result = conn.execute(
+                    "UPDATE queue_items SET fresh_attempt = 0 "
+                    "WHERE id = ? AND status = 'in_progress' AND claimed_by = ? "
+                    "AND claim_token = ? AND claim_token != ''",
+                    (item_id, claimed_by, claim_token),
+                )
+                if result.rowcount != 1:
+                    raise QueueLeaseLostError(
+                        f"Queue item {item_id!r} is no longer claimed by {claimed_by!r}"
+                    )
+        finally:
+            conn.close()
+
     def complete(self, item_id: str, *, claimed_by: str, claim_token: str) -> None:
         """Mark an item successful when the supplied claim is still current."""
         conn = _connect(self.db_path)

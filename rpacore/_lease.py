@@ -59,11 +59,17 @@ def _lease_first_checkpoint(
     save: Callable[[Transaction], None],
     *,
     item_id: str,
+    consume: Callable[[], None] | None = None,
 ) -> Callable[[Transaction], None]:
     """Return the custom-provider checkpoint: confirm the claim, then save."""
 
+    consumed = False
+
     def checkpoint(transaction: Transaction) -> None:
-        is_start = bool(transaction.history) and transaction.history[-1].event in (
+        nonlocal consumed
+        last_event = transaction.history[-1].event if transaction.history else None
+        is_transaction_started = last_event is HistoryEvent.TRANSACTION_STARTED
+        is_start = last_event in (
             HistoryEvent.TRANSACTION_STARTED,
             HistoryEvent.STEP_STARTED,
         )
@@ -79,6 +85,11 @@ def _lease_first_checkpoint(
                 raise failure from error
         save(transaction)
         heartbeat.raise_if_failed()
+        if consume is not None and not consumed and is_transaction_started:
+            with heartbeat.operation_lock:
+                heartbeat.raise_if_failed()
+                consume()
+            consumed = True
 
     return checkpoint
 

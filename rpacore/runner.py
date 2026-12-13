@@ -575,7 +575,7 @@ def _run_claimed_item_with_context(
     sink_error: Exception | None = None
 
     try:
-        transaction, transaction_revision = _transaction_for_queue_item(
+        transaction, transaction_revision, consume_owed = _transaction_for_queue_item(
             queue,
             item,
             build_transaction,
@@ -602,6 +602,7 @@ def _run_claimed_item_with_context(
                 worker_id=worker_id,
                 log=log,
                 summary=summary,
+                consume_owed=consume_owed,
             )
             engine.run(
                 ctx,
@@ -827,6 +828,7 @@ def _claimed_item_checkpoint(
     worker_id: str,
     log: logging.Logger,
     summary: QueueRunSummary,
+    consume_owed: bool = False,
 ) -> Callable[[Transaction], None]:
     """Return the engine checkpoint for one claimed item.
 
@@ -861,7 +863,24 @@ def _claimed_item_checkpoint(
             worker_id=worker_id,
         )
 
-    return _lease_first_checkpoint(heartbeat, renew, save, item_id=item.id)
+    consume: Callable[[], None] | None = None
+    if consume_owed:
+
+        def consume() -> None:
+            try:
+                getattr(queue, "consume_fresh_attempt")(
+                    item.id,
+                    claimed_by=item.claimed_by,
+                    claim_token=item.claim_token,
+                )
+            except (QueueLeaseLostError, TransactionFenceError, MemoryError):
+                raise
+            except Exception as error:
+                raise _CheckpointError(error, retry=True) from error
+
+    return _lease_first_checkpoint(
+        heartbeat, renew, save, item_id=item.id, consume=consume
+    )
 
 
 def _log_resource_scope(
@@ -1178,6 +1197,22 @@ def _load_bound_transaction_with_retries(
     raise RuntimeError("Bound transaction load exhausted without a result")
 
 
+def _log_fresh_attempt_ignored(
+    log: logging.Logger, item: QueueItem, *, worker_id: str, reason: str
+) -> None:
+    log.warning(
+        "Fresh attempt flag ignored",
+        extra={
+            "event": "queue_fresh_attempt_ignored",
+            "queue_item_id": item.id,
+            "queue_reference": item.reference,
+            "transaction_id": item.transaction_id,
+            "reason": reason,
+            "worker_id": worker_id,
+        },
+    )
+
+
 def _transaction_for_queue_item(
     queue: QueueProvider,
     item: QueueItem,
@@ -1189,24 +1224,16 @@ def _transaction_for_queue_item(
     log: logging.Logger,
     summary: QueueRunSummary,
     operation_lock: threading.RLock,
-) -> tuple[Transaction, int]:
+) -> tuple[Transaction, int, bool]:
     if transaction_db_path is None:
         if bool(getattr(item, "fresh_attempt", False)):
-            log.warning(
-                "Fresh attempt flag ignored because no transaction database is configured",
-                extra={
-                    "event": "queue_fresh_attempt_ignored",
-                    "queue_item_id": item.id,
-                    "queue_reference": item.reference,
-                    "transaction_id": item.transaction_id,
-                    "reason": "no transaction_db_path",
-                    "worker_id": worker_id,
-                },
+            _log_fresh_attempt_ignored(
+                log, item, worker_id=worker_id, reason="no transaction_db_path"
             )
         transaction = build_transaction(item)
         _seed_transaction_state_from_payload(transaction, item, worker_id=worker_id, log=log)
         transaction.validate_for_execution()
-        return transaction, 0
+        return transaction, 0, False
 
     fencing_queue_db_path = _fencing_queue_db_path(queue)
     if fencing_queue_db_path is None and not item.claim_token:
@@ -1241,7 +1268,18 @@ def _transaction_for_queue_item(
                 ),
                 definition_identity=candidate.definition_identity,
             )
-            return transaction, recovered_revision
+            if fresh and not consumable:
+                _log_fresh_attempt_ignored(
+                    log,
+                    item,
+                    worker_id=worker_id,
+                    reason="provider has no consume_fresh_attempt",
+                )
+            return (
+                transaction,
+                recovered_revision,
+                fresh and consumable and not isinstance(queue, SqliteQueue),
+            )
         except (
             KeyError,
             SystemException,
@@ -1296,7 +1334,7 @@ def _transaction_for_queue_item(
         if fencing_queue_db_path is None:
             _bind_local_transaction(queue, item, transaction.id)
     item.transaction_id = transaction.id
-    return transaction, revision
+    return transaction, revision, False
 
 
 def _bind_local_transaction(

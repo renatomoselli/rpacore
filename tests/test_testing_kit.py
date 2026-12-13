@@ -100,8 +100,9 @@ def test_PCK_01_correct_provider_passes_and_factory_call_count(_pck_case) -> Non
 
     # One call for the `methods` check plus one per case that runs
     # (18 always cases - 8 through binding-per-item, 4 stale-claim-refused,
-    # 3 settle, 3 repeat-settle - plus 5 due-probe; the fake has the probe).
-    assert factory.calls == 1 + 23
+    # 3 settle, 3 repeat-settle - plus 5 fresh-attempt and 5 due-probe; the
+    # fake has both optional methods).
+    assert factory.calls == 1 + 28
     assert len({id(instance) for instance in factory.instances}) == factory.calls
 
 
@@ -501,6 +502,7 @@ class _SameObjectRedeliveryQueue(FakeRemoteQueue):
             return item
         cached.claim_token = item.claim_token
         cached.transaction_id = item.transaction_id
+        cached.fresh_attempt = item.fresh_attempt
         return cached
 
 
@@ -536,6 +538,7 @@ class _SameObjectWorkerQueue(FakeRemoteQueue):
             return item
         cached.claim_token = item.claim_token
         cached.transaction_id = item.transaction_id
+        cached.fresh_attempt = item.fresh_attempt
         cached.claimed_by = item.claimed_by
         if not worker_id:
             cached.transaction_id = ""
@@ -1677,7 +1680,9 @@ def test_PCK_23_non_callable_probe_skips_due_probe(_pck_case) -> None:
 
     assert check_queue_provider(factory) is None
 
-    assert factory.calls == 1 + 18
+    # 18 always cases plus the 5 fresh-attempt cases (the fake's consume
+    # method is present); only the due-probe cases are skipped.
+    assert factory.calls == 1 + 23
 
 
 @_requirement("PCK-25-smoke-pinned")
@@ -1702,3 +1707,195 @@ def test_PCK_20_extension_points_python_blocks_compile(_pck_case) -> None:
     assert blocks
     for block in blocks:
         compile(block, "docs/extension-points.md", "exec")
+
+
+_FRESH_ATTEMPT_LABELS = (
+    "added flag delivered",
+    "flag survives retry without consume",
+    "consume clears for current claim",
+    "repeated consume succeeds",
+    "superseded claim refused",
+)
+
+
+class _FlagStrippedOnFirstDeliveryQueue(FakeRemoteQueue):
+    """RQ-29 defect: a first delivery drops the flag; redeliveries keep it."""
+
+    def next_item(self, worker_id: str = ""):
+        item = super().next_item(worker_id)
+        if item is not None and item.retry_count == 0:
+            item.fresh_attempt = False
+        return item
+
+
+class _FlagClearedByFailQueue(FakeRemoteQueue):
+    """RQ-29 defect: `fail(retry=True)` clears the flag without consuming."""
+
+    def fail(self, item_id, *, retry=True, claimed_by, claim_token):
+        outcome = super().fail(
+            item_id, retry=retry, claimed_by=claimed_by, claim_token=claim_token
+        )
+        if retry:
+            entry = self._by_id.get(item_id)
+            if entry is not None:
+                entry.item.fresh_attempt = False
+        return outcome
+
+
+class _ConsumeDoesNotClearQueue(FakeRemoteQueue):
+    """RQ-29 defect: consume accepts a current claim but keeps the flag."""
+
+    def consume_fresh_attempt(self, item_id, *, claimed_by, claim_token):
+        if _is_current_claim(self, item_id, claimed_by, claim_token):
+            return None
+        return super().consume_fresh_attempt(
+            item_id, claimed_by=claimed_by, claim_token=claim_token
+        )
+
+
+class _ConsumeOnceOnlyQueue(FakeRemoteQueue):
+    """RQ-29 defect: a second consume with the same claim is refused."""
+
+    def __init__(self, *args, **kwargs) -> None:
+        super().__init__(*args, **kwargs)
+        self._consumed_tokens: set[str] = set()
+
+    def consume_fresh_attempt(self, item_id, *, claimed_by, claim_token):
+        if claim_token in self._consumed_tokens:
+            raise QueueLeaseLostError(
+                f"Queue item {item_id!r} is no longer claimed by {claimed_by!r}"
+            )
+        result = super().consume_fresh_attempt(
+            item_id, claimed_by=claimed_by, claim_token=claim_token
+        )
+        self._consumed_tokens.add(claim_token)
+        return result
+
+
+class _StaleConsumeAcceptedQueue(_AcceptsIssuedTokenMixin, FakeRemoteQueue):
+    """RQ-29 defect: consume with a superseded claim is applied as current."""
+
+    def consume_fresh_attempt(self, item_id, *, claimed_by, claim_token):
+        current = self._current_claim_for_superseded_token(item_id, claim_token)
+        if current is not None:
+            return super().consume_fresh_attempt(
+                item_id, claimed_by=current[0], claim_token=current[1]
+            )
+        return super().consume_fresh_attempt(
+            item_id, claimed_by=claimed_by, claim_token=claim_token
+        )
+
+
+@pytest.mark.parametrize(
+    "queue_cls,label",
+    [
+        pytest.param(
+            _FlagStrippedOnFirstDeliveryQueue,
+            "added flag delivered",
+            id="[RQ-29-added-flag-delivered]",
+        ),
+        pytest.param(
+            _FlagClearedByFailQueue,
+            "flag survives retry without consume",
+            id="[RQ-29-flag-survives-retry]",
+        ),
+        pytest.param(
+            _ConsumeDoesNotClearQueue,
+            "consume clears for current claim",
+            id="[RQ-29-consume-clears]",
+        ),
+        pytest.param(
+            _ConsumeOnceOnlyQueue,
+            "repeated consume succeeds",
+            id="[RQ-29-repeated-consume]",
+        ),
+        pytest.param(
+            _StaleConsumeAcceptedQueue,
+            "superseded claim refused",
+            id="[RQ-29-superseded-claim]",
+        ),
+    ],
+)
+def test_RQ_29_broken_fresh_attempt_fails_only_that_case(queue_cls, label) -> None:
+    message = _kit_failure(lambda: queue_cls())
+    line = _single_obligation_line(message, "fresh-attempt")
+    assert label in line
+    for other in _FRESH_ATTEMPT_LABELS:
+        if other != label:
+            assert other not in line
+
+
+class _NoConsumeFreshQueue(FakeRemoteQueue):
+    consume_fresh_attempt = None  # type: ignore[assignment]  # RQ-30 defect: method absent
+
+
+@_requirement("RQ-30-no-consume-method")
+def test_RQ_30_provider_without_consume_skips_fresh_attempt(_pck_case) -> None:
+    factory = _RecordingFactory(lambda: _NoConsumeFreshQueue())
+
+    assert check_queue_provider(factory) is None
+
+    # 18 always cases plus 5 due-probe; the fresh-attempt cases are skipped.
+    assert factory.calls == 1 + 23
+    assert (
+        sum(
+            len(instance.calls_for("consume_fresh_attempt"))
+            for instance in factory.instances
+        )
+        == 0
+    )
+
+
+@_requirement("RQ-30-claim-failed")
+def test_RQ_30_fresh_attempt_skipped_when_claim_cases_failed(_pck_case) -> None:
+    factory = _RecordingFactory(lambda: _ReturnsItemOnEmptyQueue())
+
+    message = _kit_failure(factory)
+    line = _single_obligation_line(message, "claim")
+    assert "empty queue" in line
+    assert "fresh-attempt:" not in message
+    assert (
+        sum(
+            len(instance.calls_for("consume_fresh_attempt"))
+            for instance in factory.instances
+        )
+        == 0
+    )
+
+
+@_requirement("RQ-31-sqlite")
+def test_RQ_31_kit_passes_sqlite_queue_without_local_checkpoints(
+    _pck_case, tmp_path
+) -> None:
+    count = 0
+
+    def factory():
+        nonlocal count
+        count += 1
+        return SqliteQueue(
+            {"db_path": str(tmp_path / f"q{count}.db"), "retry_delay": 0}
+        )
+
+    assert check_queue_provider(factory, local_checkpoints=False) is None
+
+    # 1 + 20 cases run without local checkpoints, fresh-attempt cases among
+    # them (the fake run below pins its own 1 + 28 with consume-call counts).
+    assert count == 1 + 20
+
+
+@_requirement("RQ-31-fake")
+def test_RQ_31_kit_passes_fake_with_one_retry_including_fresh(_pck_case) -> None:
+    factory = _RecordingFactory(lambda: FakeRemoteQueue(max_retries=1))
+
+    assert check_queue_provider(factory) is None
+
+    assert factory.calls == 1 + 28
+    # Fresh-attempt cases consumed: current-claim (1) + repeated (2) +
+    # superseded (1); the added-flag and survives-retry cases never consume.
+    assert (
+        sum(
+            len(instance.calls_for("consume_fresh_attempt"))
+            for instance in factory.instances
+        )
+        == 4
+    )

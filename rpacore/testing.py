@@ -70,11 +70,14 @@ def _require_lease_lost(call: Callable[[], object], violation: str) -> None:
     raise _Violation(violation)
 
 
-def _new_item(n: int, available_at: datetime | None = None) -> QueueItem:
+def _new_item(
+    n: int, available_at: datetime | None = None, fresh_attempt: bool = False
+) -> QueueItem:
     return QueueItem(
         reference=f"rpacore-conformance-{n}",
         payload={"conformance": n},
         available_at=available_at,
+        fresh_attempt=fresh_attempt,
     )
 
 
@@ -528,12 +531,99 @@ def _case_due_probe_delayed_item(provider: QueueProvider) -> None:
         )
 
 
+def _claim_flagged(provider: QueueProvider) -> tuple[_Claim, QueueItem]:
+    """Add a flagged item and claim it; the flag itself is judged by the caller."""
+    item = _new_item(1, fresh_attempt=True)
+    expected = (item.id, item.reference, dict(item.payload))
+    provider.add(item)
+    delivered = provider.next_item(_WORKER_A)
+    if delivered is None:
+        raise _Violation("next_item returned None for a flagged pending item")
+    actual = (
+        getattr(delivered, "id", None),
+        getattr(delivered, "reference", None),
+        getattr(delivered, "payload", None),
+    )
+    if actual != expected:
+        raise _Violation(
+            "next_item delivered a different item than the one added "
+            "(id, reference or payload differs)"
+        )
+    token = getattr(delivered, "claim_token", None)
+    if not isinstance(token, str) or not token:
+        raise _Violation("flagged delivery claim_token is not a non-empty str")
+    if getattr(delivered, "transaction_id", ""):
+        raise _Violation("flagged delivery transaction_id is non-empty")
+    return _Claim(delivered.id, delivered.claimed_by, token), delivered
+
+
+def _consume_fresh(provider: QueueProvider, claim: _Claim) -> None:
+    # consume_fresh_attempt is optional and not part of the QueueProvider protocol.
+    getattr(provider, "consume_fresh_attempt")(
+        claim.item_id, claimed_by=claim.claimed_by, claim_token=claim.claim_token
+    )
+
+
+def _case_fresh_added_flag_delivered(provider: QueueProvider) -> None:
+    _claim, delivered = _claim_flagged(provider)
+    if not getattr(delivered, "fresh_attempt", False):
+        raise _Violation(
+            "next_item delivered an added flagged item without fresh_attempt set"
+        )
+
+
+def _case_fresh_flag_survives_retry_without_consume(provider: QueueProvider) -> None:
+    claim, _delivered = _claim_flagged(provider)
+    delivered, _outcome = _redeliver(provider, claim)
+    if not getattr(delivered, "fresh_attempt", False):
+        raise _Violation(
+            "redelivered fresh_attempt is not set after fail(retry=True) "
+            "without consuming it"
+        )
+
+
+def _case_fresh_consume_clears_for_current_claim(provider: QueueProvider) -> None:
+    claim, _delivered = _claim_flagged(provider)
+    _call_must_succeed(
+        "consume_fresh_attempt", lambda: _consume_fresh(provider, claim)
+    )
+    delivered, _outcome = _redeliver(provider, claim)
+    if getattr(delivered, "fresh_attempt", False):
+        raise _Violation(
+            "redelivered fresh_attempt is still set after consuming it "
+            "with the current claim"
+        )
+
+
+def _case_fresh_repeated_consume_succeeds(provider: QueueProvider) -> None:
+    claim, _delivered = _claim_flagged(provider)
+    _call_must_succeed(
+        "first consume_fresh_attempt", lambda: _consume_fresh(provider, claim)
+    )
+    _call_must_succeed(
+        "second consume_fresh_attempt", lambda: _consume_fresh(provider, claim)
+    )
+
+
+def _case_fresh_superseded_claim_refused(provider: QueueProvider) -> None:
+    stale, _delivered = _claim_flagged(provider)
+    current, _outcome = _redeliver(provider, stale)
+    if getattr(current, "claim_token", None) == stale.claim_token:
+        return
+    _require_lease_lost(
+        lambda: _consume_fresh(provider, stale),
+        _stale_refused("consume_fresh_attempt"),
+    )
+
+
 @dataclass(frozen=True)
 class _Case:
     obligation: str
     label: str
     run: Callable[[QueueProvider], None]
-    needs: Literal["always", "local_checkpoints", "has_due_item"] = "always"
+    needs: Literal[
+        "always", "local_checkpoints", "has_due_item", "consume_fresh_attempt"
+    ] = "always"
 
 
 _CASES: tuple[_Case, ...] = (
@@ -564,6 +654,36 @@ _CASES: tuple[_Case, ...] = (
         "fail(retry=True)",
         _case_repeat_fail_retry,
         "local_checkpoints",
+    ),
+    _Case(
+        "fresh-attempt",
+        "added flag delivered",
+        _case_fresh_added_flag_delivered,
+        "consume_fresh_attempt",
+    ),
+    _Case(
+        "fresh-attempt",
+        "flag survives retry without consume",
+        _case_fresh_flag_survives_retry_without_consume,
+        "consume_fresh_attempt",
+    ),
+    _Case(
+        "fresh-attempt",
+        "consume clears for current claim",
+        _case_fresh_consume_clears_for_current_claim,
+        "consume_fresh_attempt",
+    ),
+    _Case(
+        "fresh-attempt",
+        "repeated consume succeeds",
+        _case_fresh_repeated_consume_succeeds,
+        "consume_fresh_attempt",
+    ),
+    _Case(
+        "fresh-attempt",
+        "superseded claim refused",
+        _case_fresh_superseded_claim_refused,
+        "consume_fresh_attempt",
     ),
     _Case("due-probe", "empty queue", _case_due_probe_empty_queue, "has_due_item"),
     _Case("due-probe", "pending item", _case_due_probe_pending_item, "has_due_item"),
@@ -611,6 +731,7 @@ def check_queue_provider(
             _failure_message([f"methods: missing {', '.join(missing)}"])
         )
     has_due_probe = callable(getattr(provider, "has_due_item", None))
+    has_consume_fresh = callable(getattr(provider, "consume_fresh_attempt", None))
 
     # obligation -> "<label>: <detail>" entries, in first-failure order.
     failures: dict[str, list[str]] = {}
@@ -620,6 +741,10 @@ def check_queue_provider(
         # A provider that does not deliver gives no way to judge its probe;
         # the claim cases run first.
         if case.needs == "has_due_item" and (not has_due_probe or "claim" in failures):
+            continue
+        if case.needs == "consume_fresh_attempt" and (
+            not has_consume_fresh or "claim" in failures
+        ):
             continue
         case_provider = make_provider()
         try:
