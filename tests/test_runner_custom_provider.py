@@ -1,0 +1,669 @@
+"""Tests for custom queue providers with local transaction checkpoints."""
+
+from __future__ import annotations
+
+import sqlite3
+import threading
+import time
+
+import pytest
+
+import rpacore.runner as runner_module
+from rpacore._queue_checkpoint import _save_local_transaction_fenced
+from rpacore.context import ProcessContext
+from rpacore.credentials import EnvCredentialProvider
+from rpacore.engine import Engine
+from rpacore.exceptions import ExecutionValidationError
+from rpacore.persistence import list_transactions, load_transaction, save_transaction
+from rpacore.queue import QueueItem, QueueLeaseLostError, QueueStatus, SqliteQueue
+from rpacore.runner import run_queue_loop
+from rpacore.serialization import serialize_transaction
+from rpacore.status import Status
+from rpacore.step import Step
+from rpacore.transaction import HistoryEvent, Transaction
+from tests.fake_remote_queue import FakeRemoteQueue
+
+
+_IDENTITY = "tests.custom-provider/v1"
+_CREDS = EnvCredentialProvider()
+
+
+class _EffectStep(Step):
+    def __init__(
+        self,
+        name: str,
+        order: int,
+        effects: list[str],
+        *,
+        events: list | None = None,
+        delay: float = 0.0,
+    ) -> None:
+        super().__init__(name, order)
+        self._effects = effects
+        self._events = events
+        self._delay = delay
+
+    def execute(self, ctx: ProcessContext) -> None:
+        if self._delay:
+            time.sleep(self._delay)
+        self._effects.append(self.name)
+        if self._events is not None:
+            self._events.append(("step", self.name))
+        ctx.state[self.name] = "done"
+
+
+def _item(reference: str, *, transaction_id: str = "") -> QueueItem:
+    return QueueItem(
+        id=reference,
+        reference=reference,
+        payload={},
+        transaction_id=transaction_id,
+    )
+
+
+def _build(
+    effects: list[str],
+    *,
+    builds: list[str] | None = None,
+    events: list | None = None,
+    transaction_id: str | None = None,
+    step_names: tuple[str, ...] = ("step-1",),
+    delay: float = 0.0,
+):
+    def build(item: QueueItem) -> Transaction:
+        if builds is not None:
+            builds.append(item.id)
+        return Transaction(
+            reference=item.reference,
+            steps=[
+                _EffectStep(name, index, effects, events=events, delay=delay)
+                for index, name in enumerate(step_names, 1)
+            ],
+            definition_identity=_IDENTITY,
+            **({"id": transaction_id} if transaction_id is not None else {}),
+        )
+
+    return build
+
+
+def _run(queue, build, db_path, **kwargs):
+    return run_queue_loop(
+        queue=queue,
+        engine=Engine(),
+        build_transaction=build,
+        config={},
+        credentials=_CREDS,
+        worker_id="worker-1",
+        transaction_db_path=str(db_path),
+        **kwargs,
+    )
+
+
+def _assert_no_overlap(queue: FakeRemoteQueue) -> None:
+    assert queue.overlapping_calls == 0
+
+
+@pytest.mark.parametrize(
+    "missing",
+    [
+        ("next_item",),
+        ("bind_transaction",),
+        ("renew_lease",),
+        ("complete",),
+        ("fail",),
+        ("next_item", "fail"),
+    ],
+    ids=[
+        "[LCKP-02-missing-next_item]",
+        "[LCKP-02-missing-bind_transaction]",
+        "[LCKP-02-missing-renew_lease]",
+        "[LCKP-02-missing-complete]",
+        "[LCKP-02-missing-fail]",
+        "[LCKP-02-missing-two]",
+    ],
+)
+def test_LCKP_02_incomplete_provider_is_refused_before_db_or_claim(
+    tmp_path, missing
+) -> None:
+    queue = FakeRemoteQueue([_item("incomplete")])
+    for name in missing:
+        setattr(queue, name, None)
+    builds: list[str] = []
+    db_path = tmp_path / "transactions.db"
+
+    with pytest.raises(TypeError) as excinfo:
+        _run(queue, _build([], builds=builds), db_path)
+
+    found = set(str(excinfo.value).split("missing:")[1].strip().split(", "))
+    assert found == set(missing)
+    assert not db_path.exists()
+    assert queue.calls == []
+    assert builds == []
+    _assert_no_overlap(queue)
+
+
+def test_LCKP_02_provider_without_add_is_accepted(tmp_path) -> None:
+    class _NoAddQueue(FakeRemoteQueue):
+        add = None  # type: ignore[assignment]
+
+    queue = _NoAddQueue([_item("no-add")])
+    effects: list[str] = []
+
+    summary = _run(queue, _build(effects), tmp_path / "transactions.db")
+
+    assert summary.completed == 1
+    assert effects == ["step-1"]
+    _assert_no_overlap(queue)
+
+
+def test_LCKP_01_custom_provider_saves_and_completes(tmp_path, monkeypatch) -> None:
+    real_local_save = runner_module._save_local_transaction_fenced
+    local_saves: list[int] = []
+
+    def counting_local_save(transaction, **kwargs):
+        local_saves.append(kwargs["expected_revision"])
+        return real_local_save(transaction, **kwargs)
+
+    monkeypatch.setattr(runner_module, "_save_local_transaction_fenced", counting_local_save)
+
+    effects: list[str] = []
+    queue = FakeRemoteQueue([_item("custom-1")])
+    db_path = tmp_path / "transactions.db"
+
+    summary = _run(
+        queue,
+        _build(effects, step_names=("step-1", "step-2", "step-3")),
+        db_path,
+    )
+
+    assert summary.completed == 1
+    assert summary.failed == 0
+    assert effects == ["step-1", "step-2", "step-3"]
+    stored = queue.get_item("custom-1")
+    assert stored is not None
+    assert stored.status is QueueStatus.SUCCESSFUL
+    loaded = load_transaction(stored.transaction_id, str(db_path), readonly=True)
+    assert loaded.status is Status.SUCCESSFUL
+    assert loaded.state == {"step-1": "done", "step-2": "done", "step-3": "done"}
+    assert [entry.event for entry in loaded.history] == [
+        HistoryEvent.TRANSACTION_STARTED,
+        HistoryEvent.STEP_STARTED,
+        HistoryEvent.STEP_SUCCEEDED,
+        HistoryEvent.STEP_STARTED,
+        HistoryEvent.STEP_SUCCEEDED,
+        HistoryEvent.STEP_STARTED,
+        HistoryEvent.STEP_SUCCEEDED,
+        HistoryEvent.TRANSACTION_COMPLETED,
+    ]
+    # One initial save plus one save at every engine checkpoint.
+    assert len(local_saves) == len(loaded.history) + 1
+    complete_calls = queue.calls_for("complete")
+    assert len(complete_calls) == 1
+    claim_tokens = {call.claim_token for call in queue.calls_for("next_item")}
+    assert complete_calls[0].claim_token in claim_tokens
+    _assert_no_overlap(queue)
+
+
+def test_LCKP_03_pending_row_exists_at_bind_before_first_step(tmp_path) -> None:
+    db_path = tmp_path / "transactions.db"
+    effects: list[str] = []
+    events: list = []
+    observations: list[dict] = []
+
+    class _ObservingQueue(FakeRemoteQueue):
+        def bind_transaction(self, item_id, transaction_id, *, claimed_by, claim_token):
+            loaded = load_transaction(transaction_id, str(db_path), readonly=True)
+            observations.append(
+                {
+                    "item_id": item_id,
+                    "transaction_id": transaction_id,
+                    "claimed_by": claimed_by,
+                    "claim_token": claim_token,
+                    "status": loaded.status,
+                    "history": list(loaded.history),
+                    "effects_at_bind": list(effects),
+                }
+            )
+            events.append("bind")
+            return super().bind_transaction(
+                item_id,
+                transaction_id,
+                claimed_by=claimed_by,
+                claim_token=claim_token,
+            )
+
+    queue = _ObservingQueue([_item("ordered-bind")])
+    summary = _run(queue, _build(effects, events=events), db_path)
+
+    assert summary.completed == 1
+    assert len(observations) == 1
+    observation = observations[0]
+    assert observation["item_id"] == "ordered-bind"
+    assert observation["claimed_by"] == "worker-1"
+    assert observation["claim_token"]
+    assert observation["status"] is Status.PENDING
+    assert observation["history"] == []
+    assert observation["effects_at_bind"] == []
+    assert events[0] == "bind"
+    assert events[1] == ("step", "step-1")
+    stored = queue.get_item("ordered-bind")
+    assert stored is not None
+    assert stored.transaction_id == observation["transaction_id"]
+    _assert_no_overlap(queue)
+
+
+@pytest.mark.parametrize(
+    "bound",
+    [False, True],
+    ids=["[LCKP-08-unbound]", "[LCKP-08-bound]"],
+)
+def test_LCKP_08_empty_claim_token_stops_without_build_or_save(tmp_path, bound) -> None:
+    class _EmptyTokenQueue(FakeRemoteQueue):
+        def next_item(self, worker_id: str = ""):
+            claimed = super().next_item(worker_id)
+            if claimed is not None:
+                claimed.claim_token = ""
+            return claimed
+
+    db_path = tmp_path / "transactions.db"
+    existing = None
+    transaction_id = ""
+    if bound:
+        existing = Transaction(
+            reference="bound-empty-token",
+            steps=[_EffectStep("step-1", 1, [])],
+            definition_identity=_IDENTITY,
+        )
+        save_transaction(existing, str(db_path))
+        transaction_id = existing.id
+
+    queue = _EmptyTokenQueue(
+        [_item("empty-token", transaction_id=transaction_id)]
+    )
+    effects: list[str] = []
+    builds: list[str] = []
+    after_items: list = []
+    summary = _run(
+        queue,
+        _build(effects, builds=builds),
+        db_path,
+        after_item=lambda item, tx, err: after_items.append((item, tx, err)),
+    )
+
+    assert summary.processed == 1
+    assert summary.failed == 1
+    assert summary.lease_lost == 1
+    assert summary.completed == 0
+    assert builds == []
+    assert effects == []
+    assert after_items == []
+    assert queue.call_count("complete") == 0
+    assert queue.call_count("fail") == 0
+    assert queue.call_count("bind_transaction") == 0
+    stored = queue.get_item("empty-token")
+    assert stored is not None
+    assert stored.status is QueueStatus.IN_PROGRESS
+    if bound:
+        assert existing is not None
+        loaded = load_transaction(transaction_id, str(db_path), readonly=True)
+        assert serialize_transaction(loaded) == serialize_transaction(existing)
+    else:
+        assert list_transactions(str(db_path), readonly=True) == []
+    _assert_no_overlap(queue)
+
+
+@pytest.mark.parametrize(
+    "kind",
+    ["sqlite", "subclass"],
+    ids=["[LCKP-20-sqlite]", "[LCKP-20-subclass]"],
+)
+def test_LCKP_20_sqlite_queue_never_uses_local_save_or_bind(tmp_path, monkeypatch, kind) -> None:
+    local_calls: list = []
+
+    def unexpected_local_save(*args, **kwargs):
+        local_calls.append((args, kwargs))
+        raise AssertionError("SqliteQueue must not use the local save")
+
+    monkeypatch.setattr(
+        runner_module, "_save_local_transaction_fenced", unexpected_local_save
+    )
+
+    renew_threads: list[str] = []
+    bind_calls: list[str] = []
+    effects: list[str] = []
+    queue_path = str(tmp_path / "queue.db")
+    config = {
+        "db_path": queue_path,
+        "lease_timeout": 1,
+        "max_retries": 0,
+        "retry_delay": 0,
+    }
+    if kind == "subclass":
+
+        class _SubclassQueue(SqliteQueue):
+            def renew_lease(self, item_id, *, claimed_by, claim_token):
+                renew_threads.append(threading.current_thread().name)
+                return super().renew_lease(
+                    item_id, claimed_by=claimed_by, claim_token=claim_token
+                )
+
+            def bind_transaction(self, item_id, transaction_id, *, claimed_by, claim_token):
+                bind_calls.append(item_id)
+                return super().bind_transaction(
+                    item_id,
+                    transaction_id,
+                    claimed_by=claimed_by,
+                    claim_token=claim_token,
+                )
+
+        queue = _SubclassQueue(config)
+    else:
+        queue = SqliteQueue(config)
+        original_renew = SqliteQueue.renew_lease
+        original_bind = SqliteQueue.bind_transaction
+
+        def renew(self, item_id, *, claimed_by, claim_token):
+            renew_threads.append(threading.current_thread().name)
+            return original_renew(
+                self, item_id, claimed_by=claimed_by, claim_token=claim_token
+            )
+
+        def bind(self, item_id, transaction_id, *, claimed_by, claim_token):
+            bind_calls.append(item_id)
+            return original_bind(
+                self,
+                item_id,
+                transaction_id,
+                claimed_by=claimed_by,
+                claim_token=claim_token,
+            )
+
+        monkeypatch.setattr(SqliteQueue, "renew_lease", renew)
+        monkeypatch.setattr(SqliteQueue, "bind_transaction", bind)
+
+    queue.add(_item("sqlite-path"))
+
+    summary = _run(
+        queue,
+        _build(effects, delay=1.0),
+        tmp_path / "transactions.db",
+    )
+
+    assert summary.completed == 1
+    assert local_calls == []
+    assert bind_calls == []
+    # The heartbeat renewed from its own thread; the main thread never did.
+    assert renew_threads
+    assert threading.main_thread().name not in renew_threads
+
+
+def test_LCKP_27_initial_id_collision_fails_without_bind_or_steps(tmp_path) -> None:
+    db_path = tmp_path / "transactions.db"
+    existing = Transaction(
+        id="existing-tx",
+        reference="existing",
+        steps=[_EffectStep("old-step", 1, [])],
+        state={"keep": True},
+        definition_identity=_IDENTITY,
+    )
+    save_transaction(existing, str(db_path))
+    before = serialize_transaction(
+        load_transaction("existing-tx", str(db_path), readonly=True)
+    )
+
+    effects: list[str] = []
+    queue = FakeRemoteQueue([_item("collision")])
+    after_items: list = []
+    summary = _run(
+        queue,
+        _build(effects, transaction_id="existing-tx"),
+        db_path,
+        after_item=lambda item, tx, err: after_items.append((item, tx, err)),
+    )
+
+    assert effects == []
+    assert queue.call_count("bind_transaction") == 0
+    assert queue.call_count("complete") == 0
+    fail_calls = queue.calls_for("fail")
+    assert len(fail_calls) == 1
+    assert fail_calls[0].retry is False
+    assert summary.failed == 1
+    assert summary.terminal_failed == 1
+    assert summary.persistence_errors == 1
+    stored = queue.get_item("collision")
+    assert stored is not None
+    assert stored.status is QueueStatus.FAILED
+    assert stored.transaction_id == ""
+    after = serialize_transaction(
+        load_transaction("existing-tx", str(db_path), readonly=True)
+    )
+    assert after == before
+    assert len(after_items) == 1
+    assert isinstance(after_items[0][2].__cause__, ExecutionValidationError)
+    _assert_no_overlap(queue)
+
+
+def test_fake_remote_queue_copies_items_and_issues_fresh_tokens() -> None:
+    original = QueueItem(id="copied", reference="copied", payload={"value": 1})
+    queue = FakeRemoteQueue([original])
+    original.payload["value"] = 2
+    original.transaction_id = "mutated-after-add"
+
+    first = queue.next_item("worker-a")
+    assert first is not None
+    assert first.payload == {"value": 1}
+    assert first.transaction_id == ""
+    first.payload["value"] = 99
+    first.transaction_id = "mutated-returned-copy"
+
+    stored = queue.get_item("copied")
+    assert stored is not None
+    assert stored.payload == {"value": 1}
+    assert stored.transaction_id == ""
+
+    queue.expire_claim("copied")
+    second = queue.next_item("worker-b")
+    assert second is not None
+    assert second.claim_token != first.claim_token
+    _assert_no_overlap(queue)
+
+
+def test_fake_remote_queue_settled_outcomes_and_replaced_claim() -> None:
+    queue = FakeRemoteQueue(
+        [_item("settled"), _item("replaced"), _item("retried")],
+        max_retries=1,
+    )
+
+    settled = queue.next_item("worker-a")
+    assert settled is not None
+    queue.complete(
+        settled.id, claimed_by="worker-a", claim_token=settled.claim_token
+    )
+    # A repeated completion with the settling token is not an error.
+    queue.complete(
+        settled.id, claimed_by="worker-a", claim_token=settled.claim_token
+    )
+    stored_settled = queue.get_item("settled")
+    assert stored_settled is not None
+    assert stored_settled.status is QueueStatus.SUCCESSFUL
+
+    replaced = queue.next_item("worker-a")
+    assert replaced is not None
+    replacement = queue.replace_claim("replaced", claimed_by="worker-b")
+    assert replacement.claim_token != replaced.claim_token
+    with pytest.raises(QueueLeaseLostError):
+        queue.renew_lease(
+            "replaced", claimed_by="worker-a", claim_token=replaced.claim_token
+        )
+    queue.renew_lease(
+        "replaced", claimed_by="worker-b", claim_token=replacement.claim_token
+    )
+
+    retried = queue.next_item("worker-a")
+    assert retried is not None
+    outcome = queue.fail(
+        "retried", retry=True, claimed_by="worker-a", claim_token=retried.claim_token
+    )
+    assert outcome is not None and outcome.value == "retry_scheduled"
+    repeated = queue.fail(
+        "retried", retry=True, claimed_by="worker-a", claim_token=retried.claim_token
+    )
+    assert repeated is outcome
+    stored_retried = queue.get_item("retried")
+    assert stored_retried is not None
+    assert stored_retried.status is QueueStatus.PENDING
+    assert stored_retried.retry_count == 1
+    _assert_no_overlap(queue)
+
+
+def test_local_save_rejects_non_delete_journal_mode(tmp_path) -> None:
+    db_path = tmp_path / "transactions.db"
+    transaction = Transaction(
+        reference="wal",
+        steps=[_EffectStep("step-1", 1, [])],
+        definition_identity=_IDENTITY,
+    )
+    _save_local_transaction_fenced(
+        transaction,
+        db_path=str(db_path),
+        queue_item_id="wal-item",
+        claim_token="token-1",
+        expected_revision=0,
+        initial=True,
+    )
+    before = serialize_transaction(
+        load_transaction(transaction.id, str(db_path), readonly=True)
+    )
+    conn = sqlite3.connect(str(db_path))
+    try:
+        assert conn.execute("PRAGMA journal_mode=WAL").fetchone()[0].lower() == "wal"
+    finally:
+        conn.close()
+
+    with pytest.raises(RuntimeError, match="rollback journal mode"):
+        _save_local_transaction_fenced(
+            transaction,
+            db_path=str(db_path),
+            queue_item_id="wal-item",
+            claim_token="token-1",
+            expected_revision=1,
+        )
+
+    after = serialize_transaction(
+        load_transaction(transaction.id, str(db_path), readonly=True)
+    )
+    assert after == before
+
+
+def test_fake_remote_queue_fail_next_applied_and_not_applied() -> None:
+    queue = FakeRemoteQueue([_item("applied"), _item("not-applied")])
+    applied = queue.next_item("worker-a")
+    assert applied is not None
+    queue.fail_next("bind_transaction", RuntimeError("lost response"), applied=True)
+    with pytest.raises(RuntimeError, match="lost response"):
+        queue.bind_transaction(
+            "applied",
+            "tx-applied",
+            claimed_by="worker-a",
+            claim_token=applied.claim_token,
+        )
+    stored_applied = queue.get_item("applied")
+    assert stored_applied is not None
+    assert stored_applied.transaction_id == "tx-applied"
+
+    not_applied = queue.next_item("worker-a")
+    assert not_applied is not None
+    queue.fail_next("bind_transaction", RuntimeError("lost response"), applied=False)
+    with pytest.raises(RuntimeError, match="lost response"):
+        queue.bind_transaction(
+            "not-applied",
+            "tx-not-applied",
+            claimed_by="worker-a",
+            claim_token=not_applied.claim_token,
+        )
+    stored_not_applied = queue.get_item("not-applied")
+    assert stored_not_applied is not None
+    assert stored_not_applied.transaction_id == ""
+    _assert_no_overlap(queue)
+
+
+def test_fake_remote_queue_clear_binding_and_retry_exhaustion() -> None:
+    queue = FakeRemoteQueue([_item("restartable"), _item("exhausted")], max_retries=0)
+    with pytest.raises(ValueError, match="duplicate"):
+        queue.add(_item("restartable"))
+    with pytest.raises(KeyError, match="not found"):
+        queue.expire_claim("unknown")
+    queue.expire_claim("restartable")  # Not in progress: stays claimable.
+    assert queue.next_item("worker-a") is not None
+
+    restartable = queue.get_item("restartable")
+    assert restartable is not None
+    queue.bind_transaction(
+        "restartable",
+        "tx-1",
+        claimed_by="worker-a",
+        claim_token=restartable.claim_token,
+    )
+    queue.clear_binding("restartable")
+    stored = queue.get_item("restartable")
+    assert stored is not None
+    assert stored.transaction_id == ""
+
+    exhausted = queue.next_item("worker-a")
+    assert exhausted is not None
+    outcome = queue.fail(
+        "exhausted", retry=True, claimed_by="worker-a", claim_token=exhausted.claim_token
+    )
+    assert outcome is not None and outcome.value == "failed"
+    stored_exhausted = queue.get_item("exhausted")
+    assert stored_exhausted is not None
+    assert stored_exhausted.status is QueueStatus.FAILED
+    assert stored_exhausted.retry_count == 1
+    _assert_no_overlap(queue)
+
+
+def test_fake_remote_queue_renew_delay_judges_on_arrival_and_detects_overlap() -> None:
+    queue = FakeRemoteQueue([_item("delayed")], renew_delay=0.3)
+    claimed = queue.next_item("worker-a")
+    assert claimed is not None
+    errors: list[BaseException] = []
+
+    def renew() -> None:
+        try:
+            queue.renew_lease(
+                "delayed", claimed_by="worker-a", claim_token=claimed.claim_token
+            )
+        except BaseException as exc:  # surfaced by the assertions below
+            errors.append(exc)
+
+    def wait_for_renewals(count: int) -> None:
+        deadline = time.monotonic() + 5
+        while queue.call_count("renew_lease") < count and time.monotonic() < deadline:
+            time.sleep(0.005)
+        assert queue.call_count("renew_lease") >= count
+
+    thread = threading.Thread(target=renew)
+    thread.start()
+    wait_for_renewals(1)
+    # Same token while the delayed renewal is in flight: overlap detected.
+    queue.renew_lease(
+        "delayed", claimed_by="worker-a", claim_token=claimed.claim_token
+    )
+    assert queue.overlapping_calls == 1
+    thread.join(timeout=5)
+    assert not thread.is_alive()
+    assert errors == []
+
+    # Judged on arrival: replacing the claim during the delay cannot fail
+    # the renewal already accepted; the next one is refused.
+    thread = threading.Thread(target=renew)
+    thread.start()
+    wait_for_renewals(3)
+    queue.replace_claim("delayed", claimed_by="worker-b")
+    thread.join(timeout=5)
+    assert not thread.is_alive()
+    assert errors == []
+    with pytest.raises(QueueLeaseLostError):
+        queue.renew_lease(
+            "delayed", claimed_by="worker-a", claim_token=claimed.claim_token
+        )

@@ -24,6 +24,115 @@ def _qualified_queue_schema_version(conn: sqlite3.Connection, schema: str) -> in
     return 0 if row is None else int(row["version"])
 
 
+def _require_delete_journal_mode(
+    conn: sqlite3.Connection, schema: str = "main", *, label: str = "transaction rollback"
+) -> None:
+    journal_mode = str(conn.execute(f"PRAGMA {schema}.journal_mode").fetchone()[0]).lower()
+    if journal_mode != "delete":
+        raise RuntimeError(
+            f"Queue claim fencing requires {label} journal mode; got {journal_mode!r}"
+        )
+
+
+def _check_fenced_save_arguments(
+    transaction: Transaction,
+    *,
+    queue_item_id: str,
+    claim_token: str,
+    expected_revision: int,
+    initial: bool,
+) -> tuple[str, dict[str, str], list[tuple[str, int, str, str, str, str, str]]]:
+    """Validate fenced-save arguments and serialize the snapshot."""
+    if not claim_token:
+        raise TransactionFenceError(
+            f"Queue item {queue_item_id!r} has no claim credential"
+        )
+    if expected_revision < 0:
+        raise ValueError(f"expected_revision must be >= 0, got {expected_revision}")
+    if initial and expected_revision != 0:
+        raise ValueError("initial queue persistence requires revision zero")
+    if initial and (not isinstance(transaction.id, str) or not transaction.id.strip()):
+        raise ExecutionValidationError("transaction.id must be a nonblank str for initial queue persistence")
+    return persistence._serialized_transaction(transaction)
+
+
+def _write_fenced_transaction_rows(
+    conn: sqlite3.Connection,
+    transaction: Transaction,
+    *,
+    state_json: str,
+    metadata_json: dict[str, str],
+    artifact_rows: list[tuple[str, int, str, str, str, str, str]],
+    queue_item_id: str,
+    claim_token: str,
+    expected_revision: int,
+    initial: bool = False,
+) -> int:
+    """Write a fenced snapshot, rejecting an existing id on initialization."""
+    if initial and conn.execute(
+        "SELECT 1 FROM transactions WHERE id = ?", (transaction.id,)
+    ).fetchone() is not None:
+        raise ExecutionValidationError(
+            f"Initial queue transaction {transaction.id!r} already exists; use an unused ID"
+        )
+    return persistence._write_transaction_rows(
+        conn,
+        transaction,
+        state_json=state_json,
+        metadata_json=metadata_json,
+        artifact_rows=artifact_rows,
+        expected_revision=expected_revision,
+        queue_item_id=queue_item_id,
+        claim_token=claim_token,
+    )
+
+
+def _save_local_transaction_fenced(
+    transaction: Transaction,
+    *,
+    db_path: str,
+    queue_item_id: str,
+    claim_token: str,
+    expected_revision: int,
+    initial: bool = False,
+) -> int:
+    """Save a snapshot guarded only by its local revision."""
+    state_json, metadata_json, artifact_rows = _check_fenced_save_arguments(
+        transaction,
+        queue_item_id=queue_item_id,
+        claim_token=claim_token,
+        expected_revision=expected_revision,
+        initial=initial,
+    )
+    conn = persistence._connect(str(Path(db_path).resolve()))
+    transaction_started = False
+    try:
+        persistence._ensure_schema(conn)
+        _require_delete_journal_mode(conn)
+        conn.execute("BEGIN IMMEDIATE")
+        transaction_started = True
+        new_revision = _write_fenced_transaction_rows(
+            conn,
+            transaction,
+            state_json=state_json,
+            metadata_json=metadata_json,
+            artifact_rows=artifact_rows,
+            queue_item_id=queue_item_id,
+            claim_token=claim_token,
+            expected_revision=expected_revision,
+            initial=initial,
+        )
+        conn.execute("COMMIT")
+        transaction_started = False
+        return new_revision
+    except Exception:
+        if transaction_started:
+            conn.execute("ROLLBACK")
+        raise
+    finally:
+        conn.close()
+
+
 def _save_queue_transaction_fenced(
     transaction: Transaction,
     *,
@@ -36,17 +145,13 @@ def _save_queue_transaction_fenced(
     initial: bool = False,
 ) -> int:
     """Save a fenced snapshot, creating its queue binding on initialization."""
-    if not claim_token:
-        raise TransactionFenceError(
-            f"Queue item {queue_item_id!r} has no claim credential"
-        )
-    if expected_revision < 0:
-        raise ValueError(f"expected_revision must be >= 0, got {expected_revision}")
-    if initial and expected_revision != 0:
-        raise ValueError("initial queue persistence requires revision zero")
-    if initial and (not isinstance(transaction.id, str) or not transaction.id.strip()):
-        raise ExecutionValidationError("transaction.id must be a nonblank str for initial queue persistence")
-    state_json, metadata_json, artifact_rows = persistence._serialized_transaction(transaction)
+    state_json, metadata_json, artifact_rows = _check_fenced_save_arguments(
+        transaction,
+        queue_item_id=queue_item_id,
+        claim_token=claim_token,
+        expected_revision=expected_revision,
+        initial=initial,
+    )
 
     transaction_path = Path(db_path).resolve()
     queue_path = Path(queue_db_path).resolve()
@@ -54,14 +159,7 @@ def _save_queue_transaction_fenced(
     transaction_started = False
     try:
         persistence._ensure_schema(conn)
-        transaction_journal_mode = str(
-            conn.execute("PRAGMA main.journal_mode").fetchone()[0]
-        ).lower()
-        if transaction_journal_mode != "delete":
-            raise RuntimeError(
-                "Queue claim fencing requires transaction rollback journal mode; "
-                f"got {transaction_journal_mode!r}"
-            )
+        _require_delete_journal_mode(conn)
         queue_schema = "main"
         if queue_path != transaction_path:
             conn.execute("ATTACH DATABASE ? AS queue_guard", (str(queue_path),))
@@ -73,13 +171,7 @@ def _save_queue_transaction_fenced(
                 f"Unsupported queue schema version {queue_version}; "
                 f"expected {QUEUE_SCHEMA_VERSION}; migrate queue and transaction databases offline"
             )
-        journal_mode = str(
-            conn.execute(f"PRAGMA {queue_schema}.journal_mode").fetchone()[0]
-        ).lower()
-        if journal_mode != "delete":
-            raise RuntimeError(
-                f"Queue claim fencing requires rollback journal mode; got {journal_mode!r}"
-            )
+        _require_delete_journal_mode(conn, queue_schema, label="rollback")
 
         conn.execute("BEGIN IMMEDIATE")
         transaction_started = True
@@ -94,21 +186,16 @@ def _save_queue_transaction_fenced(
             raise TransactionFenceError(
                 f"Queue item {queue_item_id!r} claim is stale or bound to another transaction"
             )
-        if initial and conn.execute(
-            "SELECT 1 FROM transactions WHERE id = ?", (transaction.id,)
-        ).fetchone() is not None:
-            raise ExecutionValidationError(
-                f"Initial queue transaction {transaction.id!r} already exists; use an unused ID"
-            )
-        new_revision = persistence._write_transaction_rows(
+        new_revision = _write_fenced_transaction_rows(
             conn,
             transaction,
             state_json=state_json,
             metadata_json=metadata_json,
             artifact_rows=artifact_rows,
-            expected_revision=expected_revision,
             queue_item_id=queue_item_id,
             claim_token=claim_token,
+            expected_revision=expected_revision,
+            initial=initial,
         )
         if initial:
             result = conn.execute(

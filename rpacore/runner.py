@@ -14,7 +14,10 @@ from typing import Callable
 from rpacore._clock import _Clock, _SYSTEM_CLOCK
 from rpacore._definition import validate_definition_identity
 from rpacore._json_state import JsonStateError, validate_json_object
-from rpacore._queue_checkpoint import _save_queue_transaction_fenced
+from rpacore._queue_checkpoint import (
+    _save_local_transaction_fenced,
+    _save_queue_transaction_fenced,
+)
 from rpacore._sqlite_retry import (
     _PreparationStopped,
     _run_preparation_with_retries,
@@ -218,7 +221,7 @@ def run_queue_loop(
 
     try:
         if transaction_db_path is not None:
-            queue = _require_sqlite_queue(queue)
+            _require_checkpoint_provider(queue)
             try:
                 _run_preparation_with_retries(
                     lambda: _prepare_transaction_database(transaction_db_path),
@@ -531,7 +534,7 @@ def _run_claimed_item_with_context(
                     heartbeat,
                     _strict_transaction_checkpoint(
                         db_path=transaction_db_path,
-                        queue_db_path=_require_sqlite_queue(queue).db_path,
+                        queue_db_path=_fencing_queue_db_path(queue),
                         item=item,
                         initial_revision=transaction_revision,
                         worker_id=worker_id,
@@ -963,14 +966,34 @@ def _log_lease_lost(
     )
 
 
-def _require_sqlite_queue(queue: QueueProvider) -> SqliteQueue:
-    """Return the provider required for transaction checkpoint fencing."""
-    if not isinstance(queue, SqliteQueue):
+_CHECKPOINT_PROVIDER_METHODS = (
+    "next_item",
+    "bind_transaction",
+    "renew_lease",
+    "complete",
+    "fail",
+)
+
+
+def _require_checkpoint_provider(queue: QueueProvider) -> None:
+    """Require the provider methods a checkpointed queue run calls."""
+    if isinstance(queue, SqliteQueue):
+        return
+    missing = [
+        name
+        for name in _CHECKPOINT_PROVIDER_METHODS
+        if not callable(getattr(queue, name, None))
+    ]
+    if missing:
         raise TypeError(
-            "transaction_db_path requires SqliteQueue so queue claims and "
-            "transaction checkpoints can be fenced atomically"
+            "transaction_db_path requires a queue provider with callable "
+            f"methods; missing: {', '.join(missing)}"
         )
-    return queue
+
+
+def _fencing_queue_db_path(queue: QueueProvider) -> str | None:
+    """Return the queue database for atomic fencing, or None for a local save."""
+    return queue.db_path if isinstance(queue, SqliteQueue) else None
 
 
 def _clock_for_queue(queue: QueueProvider) -> _Clock:
@@ -1037,6 +1060,12 @@ def _transaction_for_queue_item(
         transaction.validate_for_execution()
         return transaction, 0
 
+    fencing_queue_db_path = _fencing_queue_db_path(queue)
+    if fencing_queue_db_path is None and not item.claim_token:
+        raise TransactionFenceError(
+            f"Queue item {item.id!r} has no claim credential"
+        )
+
     if item.transaction_id:
         # User build errors and SQLite errors stay outside the binding guard:
         # they are classified as on first delivery (a SQLite error schedules a
@@ -1078,7 +1107,7 @@ def _transaction_for_queue_item(
         revision, error = _save_queue_transaction_with_retries(
             transaction,
             db_path=transaction_db_path,
-            queue_db_path=_require_sqlite_queue(queue).db_path,
+            queue_db_path=fencing_queue_db_path,
             item=item,
             expected_revision=0,
             initial=True,
@@ -1108,6 +1137,18 @@ def _transaction_for_queue_item(
                 error,
                 retry=not isinstance(error, (ExecutionValidationError, JsonStateError)),
             ) from error
+        if fencing_queue_db_path is None:
+            try:
+                queue.bind_transaction(
+                    item.id,
+                    transaction.id,
+                    claimed_by=item.claimed_by,
+                    claim_token=item.claim_token,
+                )
+            except (QueueLeaseLostError, MemoryError):
+                raise
+            except Exception as bind_error:
+                raise _CheckpointError(bind_error, retry=True) from bind_error
     if revision is None:
         raise RuntimeError("Initial fenced transaction save returned no revision")
     item.transaction_id = transaction.id
@@ -1170,7 +1211,7 @@ def _transaction_has_only_business_failures(transaction: Transaction | None) -> 
 def _strict_transaction_checkpoint(
     *,
     db_path: str,
-    queue_db_path: str,
+    queue_db_path: str | None,
     item: QueueItem,
     initial_revision: int,
     worker_id: str,
@@ -1275,7 +1316,7 @@ def _save_queue_transaction_with_retries(
     transaction: Transaction,
     *,
     db_path: str,
-    queue_db_path: str,
+    queue_db_path: str | None,
     item: QueueItem,
     expected_revision: int,
     log: logging.Logger,
@@ -1288,16 +1329,26 @@ def _save_queue_transaction_with_retries(
     """Save a fenced queue transaction, retrying short-lived SQLite locks."""
     for attempt in range(_PERSISTENCE_SAVE_ATTEMPTS):
         try:
-            revision = _save_queue_transaction_fenced(
-                transaction,
-                db_path=db_path,
-                queue_db_path=queue_db_path,
-                queue_item_id=item.id,
-                claimed_by=item.claimed_by,
-                claim_token=item.claim_token,
-                expected_revision=expected_revision,
-                initial=initial,
-            )
+            if queue_db_path is None:
+                revision = _save_local_transaction_fenced(
+                    transaction,
+                    db_path=db_path,
+                    queue_item_id=item.id,
+                    claim_token=item.claim_token,
+                    expected_revision=expected_revision,
+                    initial=initial,
+                )
+            else:
+                revision = _save_queue_transaction_fenced(
+                    transaction,
+                    db_path=db_path,
+                    queue_db_path=queue_db_path,
+                    queue_item_id=item.id,
+                    claimed_by=item.claimed_by,
+                    claim_token=item.claim_token,
+                    expected_revision=expected_revision,
+                    initial=initial,
+                )
             return revision, None
         except sqlite3.OperationalError as exc:
             if (

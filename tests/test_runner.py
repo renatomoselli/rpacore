@@ -1327,16 +1327,21 @@ class TestRunnerManagedTransactionPersistence:
             QueueAttemptOutcome.SUCCESSFUL if step_cls is _SuccessStep else QueueAttemptOutcome.FAILED
         )
 
-    def test_transaction_database_requires_sqlite_queue(self, tmp_path) -> None:
-        with pytest.raises(TypeError, match="transaction_db_path requires SqliteQueue"):
+    def test_transaction_database_requires_complete_checkpoint_provider(self, tmp_path) -> None:
+        queue = _FakeQueue([_item("incomplete-provider")])
+        queue.bind_transaction = None  # type: ignore[assignment]
+        transaction_db = tmp_path / "transactions.db"
+        with pytest.raises(TypeError, match=r"missing: bind_transaction"):
             run_queue_loop(
-                queue=_FakeQueue([_item("plain-provider")]),
+                queue=queue,
                 engine=Engine(),
                 build_transaction=lambda item: Transaction(reference=item.reference),
                 config={},
                 credentials=_CREDS,
-                transaction_db_path=str(tmp_path / "transactions.db"),
+                transaction_db_path=str(transaction_db),
             )
+        assert not transaction_db.exists()
+        assert [item.id for item in queue._items] == ["incomplete-provider"]
 
     def test_successful_transaction_saved_without_after_item(self, tmp_path) -> None:
         db_path = str(tmp_path / "transactions.db")
