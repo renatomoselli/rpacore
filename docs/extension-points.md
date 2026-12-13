@@ -112,18 +112,33 @@ A direct `send` caller owns errors that `send` raises. Through `dispatch` or
 [Credentials, Logging, Reports, and Notifications](api.md#credentials-logging-reports-and-notifications)
 and the [Runner Failure Policy](durability.md#runner-failure-policy).
 
-## `Engine.run` `transition_sink`
+## `transition_sink` on `Engine.run`, `execute_transaction`, and `run_queue_loop`
 
-`transition_sink` is an optional `Engine.run` argument. The callable it names
-receives one `ExecutionTransition` after each lifecycle change, before the
-matching checkpoint. Use it to send those facts to your own logs, metrics, or
-audit store; rpacore performs no I/O in the sink itself.
+All three runners — `Engine.run`, `execute_transaction`, and `run_queue_loop` —
+accept an optional keyword-only `transition_sink` (and
+`transition_state_fields`). The callable it names receives one
+`ExecutionTransition` after each lifecycle change. Where a fact falls
+relative to checkpoints — including resume facts, which replay entries
+that may already be durable — is defined in
+[Execution transition sink](api.md#execution-transition-sink). Use it to
+send those facts to your own logs, metrics, or audit store; rpacore
+performs no I/O in the sink itself.
 
-The sink callable owns its errors: if it raises, the exception propagates as
-documented in the
-[Execution transition sink](api.md#execution-transition-sink) section.
-`run_queue_loop` does not take a `transition_sink` yet, so queue runs do not
-emit through this hook.
+In `run_queue_loop` the sink runs synchronously in the worker thread while the
+heartbeat thread renews the lease, so a sink that blocks stalls its item's
+progress. Keep it quick, or hand work to your own queue. The sink must not
+change the transaction: treat each fact as a read-only snapshot to forward,
+not as a handle for steering the run.
+
+The sink callable owns its errors. In `Engine.run` and `execute_transaction`,
+a raising sink propagates its exception — fatal signals (`MemoryError`,
+`KeyboardInterrupt`, `SystemExit`) keep their existing rules — as documented
+in the [Execution transition sink](api.md#execution-transition-sink)
+section. In `run_queue_loop`, a raising sink whose exception is an
+`Exception` other than `MemoryError` fails the item for retry (with no
+queue transition when the lease is lost), stops the worker, and raises the
+sink's exception; see the
+[Runner Failure Policy](durability.md#runner-failure-policy).
 
 ## `run_queue_loop` arguments
 

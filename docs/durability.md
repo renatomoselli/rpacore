@@ -381,6 +381,21 @@ ID, `after_item` receives `transaction=None`; its error wraps an
 not a supported API. This validation failure terminally fails the item without
 retry, step execution or changes to existing transaction records.
 
+A raising `transition_sink` is not classified as a business or system step
+failure by its exception type: validation, JSON-state, lease-loss and fence
+errors raised by a sink take the same disposition as any other sink
+exception. While the worker's lease holds, the item still produces its
+report and notifications and its `after_item` call (with the sink's
+exception as the error), and the item is failed with retry; the queue item
+is never completed. When the lease
+is confirmed lost, the item gets no queue transition — the usual lease-loss
+disposition — and counts as lease lost. Either way the worker claims no
+further item, stops, and the sink's exception is raised from `run_queue_loop`,
+after `on_finish` runs once, even when `resource_scope.__exit__` returns a
+truthy value: a suppressing `resource_scope` does not swallow a sink error.
+Fatal signals (`MemoryError`, `KeyboardInterrupt`, `SystemExit`) keep the
+existing fatal-signal policy and propagate unwrapped, with no queue transition.
+
 `on_finish` is a final summary observer. It receives `QueueRunSummary` exactly
 once from the runner's finalization path, including empty-queue runs and
 `resource_scope` setup failures that happen before the item loop starts.
@@ -411,6 +426,7 @@ Runner failure dispositions:
 | engine system failure | queue failure with retry | propagates |
 | engine business-only failure | terminal queue failure unless `retry_business_failures=True` | propagates |
 | transaction checkpoint | queue retry only before successful/skipped/terminal business work is durably at risk | propagates |
+| `transition_sink` raises | report, notifications and `after_item` still run unless lease loss was already confirmed before post-processing; item failed with retry, or no queue transition when the lease is confirmed lost; worker stops and the sink's exception is raised even if `resource_scope.__exit__` returns truthy | propagates unwrapped, with no queue transition |
 | reporting or notification | logged; intended queue outcome preserved | propagates |
 | `after_item` | logged; intended queue outcome preserved; skipped after confirmed lease loss | propagates |
 | final `complete()`/`fail()` transition | transient SQLite lock/busy is retried; non-transient errors propagate | propagates |

@@ -23,8 +23,8 @@ type alias.
 | Symbol | Purpose | Durable mutations and side effects |
 | --- | --- | --- |
 | `Engine` | Executes ordered steps in a `Transaction`. | Mutates transaction, step statuses, history, timestamps, retry count, state, metadata, and artifacts in memory. Persists only when `checkpoint` calls a persistence function. |
-| `ExecutionTransition` | Frozen execution-transition-v2 fact emitted by an optional `Engine.run()` sink. | Contains closed lifecycle truth and only explicitly allowlisted checkpoint state. `checkpoint_state` and `to_record()` return fresh detached dictionaries; the fact performs no I/O. |
-| `execute_transaction` | Run one transaction with a `ProcessContext`, optional strict SQLite checkpoints, and optional runtime resources. | Mutates the transaction through `Engine.run()`. When `transaction_db_path` is set, requires a non-empty definition identity before opening the database, then creates or migrates SQLite storage and checkpoints each transition. |
+| `ExecutionTransition` | Frozen execution-transition-v2 fact emitted by an optional sink passed to `Engine.run()`, `execute_transaction`, or `run_queue_loop`. | Contains closed lifecycle truth and only explicitly allowlisted checkpoint state. `checkpoint_state` and `to_record()` return fresh detached dictionaries; the fact performs no I/O. |
+| `execute_transaction` | Run one transaction with a `ProcessContext`, optional strict SQLite checkpoints, and optional runtime resources. Accepts optional keyword-only `transition_sink` and `transition_state_fields`. | Mutates the transaction through `Engine.run()`. When `transaction_db_path` is set, requires a non-empty definition identity before opening the database, then creates or migrates SQLite storage and checkpoints each transition. |
 | `ProcessContext` | Runtime context passed to steps. | Carries durable `state`, runtime-only `resources`, config, and transaction reference. Resources are not serialized. |
 | `Step` | Base class for user-authored work units. | User subclasses implement `execute(ctx)`. Side effects belong to user code. |
 | `Transaction` | Unit of execution and persistence. | Stores reference, caller-owned automation `definition_identity`, lifecycle status, terminal outcome/retry truth, steps, durable state, metadata, artifacts, and history. Validates wiring and JSON-safe durable data before execution or persistence. |
@@ -37,22 +37,49 @@ runs. When a checkpoint callback is supplied, it is called after each
 transaction or step state transition. Checkpoint failures propagate and stop
 execution.
 
-Use `execute_transaction(transaction, transaction_db_path=...)` for ordinary
+Use `execute_transaction(transaction, transaction_db_path=...,
+transition_sink=..., transition_state_fields=...)` for ordinary
 one-off runs that should persist strict SQLite checkpoints. Use raw
 `Engine.run(ctx, checkpoint=...)` when you need to build the full
 `ProcessContext` or custom persistence callback yourself.
 
 ### Execution transition sink
 
-`Engine.run()` accepts optional keyword-only `transition_sink` and
-`transition_state_fields` arguments. The sink receives one
-`ExecutionTransition` after each lifecycle mutation and history append, before
-the matching strict checkpoint callback. The sink is synchronous: if it raises,
-the exception propagates, user execution stops before the next enforceable
-effect boundary, and the already-applied in-memory mutation is not rolled back.
-If the sink raises while another exception is already being handled, the sink
-exception supersedes it; the lifecycle status and history already applied remain
-available in memory.
+`Engine.run()`, `execute_transaction`, and `run_queue_loop` each accept the
+same optional keyword-only sink arguments: `transition_sink=None` and
+`transition_state_fields=()`. The two runners forward them to `Engine.run()`
+only when a sink is given. The sink receives one `ExecutionTransition` after
+each lifecycle mutation and history append. Where a checkpoint is configured,
+a fact for an entry first appended in the run reaches the sink before the
+checkpoint that persists the entry (for `run_queue_loop` with a custom
+provider, before that checkpoint's lease check). A validation failure's
+`transaction_completed` fact has no checkpoint in that run, resumed or not.
+A fact is durable only once
+its checkpoint commits, so emission is not a delivery guarantee: if the
+checkpoint then fails and the work is redelivered, the later run emits a fact
+with the same `transition_id` carrying the persisted truth, and that repeated
+`transition_id` replaces the earlier fact — consumers that store facts should
+deduplicate or overwrite by `transition_id`, keeping the later fact.
+
+A resumed run first emits resume facts — one per entry of the trailing resume
+block (`step_interrupted` entries followed by `transaction_resumed`) — before
+it validates the transaction and before any other fact of the run. Resume
+facts replay entries that may already be durable, so they are not ordered
+behind a checkpoint in that run, and emitting them appends no history entry.
+If validation then fails, the sink receives those resume facts before the
+`transaction_completed` fact; that fact has no checkpoint in that run.
+Continuity across attempts needs the same sink, or the same store behind it,
+on every attempt: a sink first attached at a redelivery starts at that run's
+resume facts and does not receive earlier facts.
+
+The sink is synchronous: if it raises, the exception propagates, user
+execution stops before the next enforceable effect boundary, and the
+already-applied in-memory mutation is not rolled back. In `execute_transaction`
+and `run_queue_loop`, a sink exception that is an `Exception` other than
+`MemoryError` is raised to the caller even when `resource_scope.__exit__`
+returns a truthy value. If the sink raises while
+another exception is already being handled, the sink exception supersedes it;
+the lifecycle status and history already applied remain available in memory.
 No retry, replay, transport, persistence, or delivery guarantee is implied.
 
 `transition_state_fields` is an explicit allowlist of non-empty, unique state
@@ -329,7 +356,7 @@ summary prose is for people rather than semantic parsing.
 | `get_queue_item(item_id, db_path)` | Return a persisted `QueueItem`, or `None` if absent. IDs are opaque nonblank strings. | Always read-only; the database path is required. |
 | `QueuePage`, `query_queue_items(db_path, *, statuses=None, cursor=None, limit=100)`, `query_queue_attempts(db_path, *, item_id=None, cursor=None, limit=100)`, `query_queue_poison_events(db_path, *, item_id=None, cursor=None, limit=100)` | One typed page of items, claim attempts or poison events. | Always read-only; never creates, migrates, reclaims or quarantines. Requires existing current-schema storage and refuses WAL before opening SQLite. |
 | `QueueItem`, `QueueStatus`, `QueueLeaseLostError`, `QueueAdminEvent`, `QueueAttempt`, `QueueAttemptOutcome`, `QueuePoisonEvent`, `QueueProvider`, `SqliteQueue` | Queue item model, statuses, claim-loss error, audited overrides, attempt/disposition records, provider contract, and SQLite implementation. | `SqliteQueue` creates/migrates and mutates SQLite queue state. Every claim receives an opaque `claim_token`; claimed-worker mutations require the current token. Its `fail()` returns the durable `retry_scheduled` or `failed` attempt disposition; custom providers may return `None` when they cannot attest it. `list_attempts()` exposes one final outcome per post-v4 claim without fabricating history for older rows. |
-| `QueueRunSummary`, `run_queue_loop` | Process claimed queue items through user factories and `Engine`. Fatal `MemoryError`, `KeyboardInterrupt`, and `SystemExit` signals propagate after deterministic cleanup. | `processed` and `failed` remain compatibility aggregates. Use `retry_scheduled`, `terminal_failed`, `lease_lost`, and `transition_unknown` for disposition truth; unknown is never inferred from a requested retry flag. Mutates queue and transaction SQLite databases; renews leases; checkpoints transactions when `transaction_db_path` is configured. With `SqliteQueue`, durable checkpoints atomically validate its claim token plus transaction revision in one commit; with a custom `QueueProvider` the runner saves locally, binds through the provider, and lease-checks before each step starts — see [Custom Queue Providers with Local Checkpoints](durability.md#custom-queue-providers-with-local-checkpoints). Every post-claim exit stops and joins its lease heartbeat. |
+| `QueueRunSummary`, `run_queue_loop` | Process claimed queue items through user factories and `Engine`. Accepts optional keyword-only `transition_sink` and `transition_state_fields`, forwarded to `Engine.run()` when a sink is given (see [Execution transition sink](#execution-transition-sink)). Fatal `MemoryError`, `KeyboardInterrupt`, and `SystemExit` signals propagate after deterministic cleanup. | `processed` and `failed` remain compatibility aggregates. Use `retry_scheduled`, `terminal_failed`, `lease_lost`, and `transition_unknown` for disposition truth; unknown is never inferred from a requested retry flag. Mutates queue and transaction SQLite databases; renews leases; checkpoints transactions when `transaction_db_path` is configured. With `SqliteQueue`, durable checkpoints atomically validate its claim token plus transaction revision in one commit; with a custom `QueueProvider` the runner saves locally, binds through the provider, and lease-checks before each step starts — see [Custom Queue Providers with Local Checkpoints](durability.md#custom-queue-providers-with-local-checkpoints). Every post-claim exit stops and joins its lease heartbeat. |
 
 `QueueItem.available_at: datetime | None` exposes the persisted next eligible UTC
 instant; `None` means no outstanding delay. The field is appended after existing

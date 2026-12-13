@@ -16,6 +16,14 @@ All notable user-facing changes are recorded here.
   guidance are documented under "Custom Queue Providers with Local
   Checkpoints". No schema change and no examples-repository update is needed.
 - Added `rpacore.testing.check_queue_provider`, a conformance kit for custom queue providers, and the `docs/extension-points.md` page listing the supported hooks; no schema change and no examples-repository update is needed.
+- `execute_transaction` and `run_queue_loop` now accept optional
+  `transition_sink` and `transition_state_fields` arguments, like
+  `Engine.run`, forwarding each run's execution-transition facts to the
+  caller's sink (for example logs, metrics, or an audit store) before the
+  checkpoint that persists entries first appended in the run, where one is
+  configured.
+  No schema change and no
+  examples-repository update is needed.
 
 ### Changed
 
@@ -26,6 +34,12 @@ All notable user-facing changes are recorded here.
   unchanged, but code that compares the exact history of a resumed transaction
   sees the added entries. No schema change and no examples-repository update is
   needed.
+- `Engine.run` with a sink now emits a resumed transaction's resume facts —
+  its `step_interrupted` entries and `transaction_resumed` — before its other
+  facts, so a sink attached across attempts sees gap-free sequences. A sink
+  that assumed `transaction_started` opens every run now receives the resume
+  facts first on a resumed run. No schema change and no examples-repository
+  update is needed.
 
 ## v0.4.1 - 2026-12-12
 
