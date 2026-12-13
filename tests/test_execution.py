@@ -13,7 +13,9 @@ import rpacore.execution as execution_module
 from rpacore import (
     BusinessException,
     Engine,
+    ExecutionTransition,
     ExecutionValidationError,
+    HistoryEvent,
     OutcomeCategory,
     ProcessContext,
     RetryDisposition,
@@ -396,3 +398,137 @@ class TestExecuteTransaction:
 
         assert seen == [ExecutionValidationError]
         assert transaction.status is Status.FAILED
+
+
+class TestExecuteTransactionSink:
+    @pytest.mark.parametrize(
+        ("fields", "expected_terminal_state"),
+        [
+            pytest.param((), {}, id="SINK-10-forwarding-no-fields"),
+            pytest.param(
+                ("done",),
+                {"done": True},
+                id="SINK-10-forwarding-with-selected-field",
+            ),
+        ],
+    )
+    def test_execute_transaction_forwards_sink(
+        self,
+        fields: tuple[str, ...],
+        expected_terminal_state: dict[str, object],
+    ) -> None:
+        facts: list[ExecutionTransition] = []
+        transaction = _transaction(
+            _SuccessStep("step1", 1), _SuccessStep("step2", 2)
+        )
+
+        execute_transaction(
+            transaction,
+            transition_sink=facts.append,
+            transition_state_fields=fields,
+        )
+
+        assert transaction.status is Status.SUCCESSFUL
+        assert [fact.event for fact in facts] == [
+            HistoryEvent.TRANSACTION_STARTED.value,
+            HistoryEvent.STEP_STARTED.value,
+            HistoryEvent.STEP_SUCCEEDED.value,
+            HistoryEvent.STEP_STARTED.value,
+            HistoryEvent.STEP_SUCCEEDED.value,
+            HistoryEvent.TRANSACTION_COMPLETED.value,
+        ]
+        assert facts[-1].checkpoint_state == expected_terminal_state
+
+    @pytest.mark.parametrize(
+        "case", [pytest.param("scope-plus-sink", id="SINK-10-scope-plus-sink")]
+    )
+    def test_execute_transaction_forwards_sink_inside_resource_scope(
+        self, case: str
+    ) -> None:
+        facts: list[ExecutionTransition] = []
+        transaction = _transaction(_SuccessStep("step", 1))
+
+        execute_transaction(
+            transaction,
+            resource_scope=_resource_scope("session"),
+            transition_sink=facts.append,
+            transition_state_fields=("done",),
+        )
+
+        assert transaction.status is Status.SUCCESSFUL
+        assert [fact.event for fact in facts] == [
+            HistoryEvent.TRANSACTION_STARTED.value,
+            HistoryEvent.STEP_STARTED.value,
+            HistoryEvent.STEP_SUCCEEDED.value,
+            HistoryEvent.TRANSACTION_COMPLETED.value,
+        ]
+        assert facts[-1].checkpoint_state == {"done": True}
+
+    @pytest.mark.parametrize(
+        "step_count",
+        [
+            pytest.param(1, id="SINK-10-one-step-sink-before-save"),
+            pytest.param(2, id="SINK-10-two-steps-sink-before-save"),
+        ],
+    )
+    def test_sink_facts_precede_persisting_save(
+        self,
+        tmp_path: Path,
+        monkeypatch: pytest.MonkeyPatch,
+        step_count: int,
+    ) -> None:
+        db_path = tmp_path / "rpacore.db"
+        transaction = _transaction(
+            *[
+                _SuccessStep(f"step{index}", index)
+                for index in range(1, step_count + 1)
+            ]
+        )
+        events: list[tuple[str, str, int]] = []
+        in_memory_at_sink: list[bool] = []
+
+        def sink(fact: ExecutionTransition) -> None:
+            events.append(("sink", fact.event, fact.sequence))
+            in_memory_at_sink.append(
+                fact.sequence
+                in {entry.sequence for entry in transaction.history}
+            )
+
+        real_save = execution_module.save_transaction
+
+        def recording_save(
+            saved_transaction: Transaction,
+            db_path: str = "rpacore.db",
+        ) -> None:
+            last = saved_transaction.history[-1]
+            events.append(("save", last.event.value, last.sequence))
+            real_save(saved_transaction, db_path=db_path)
+
+        monkeypatch.setattr(execution_module, "save_transaction", recording_save)
+
+        execute_transaction(
+            transaction,
+            transaction_db_path=db_path,
+            transition_sink=sink,
+        )
+
+        assert in_memory_at_sink == [True] * len(in_memory_at_sink)
+        assert in_memory_at_sink
+        sink_positions = {
+            sequence: index
+            for index, (kind, _event, sequence) in enumerate(events)
+            if kind == "sink"
+        }
+        save_positions: dict[int, int] = {}
+        for index, (kind, _event, sequence) in enumerate(events):
+            if kind == "save":
+                save_positions.setdefault(sequence, index)
+        for sequence, sink_index in sink_positions.items():
+            assert sequence in save_positions
+            assert sink_index < save_positions[sequence]
+
+        loaded = load_transaction(transaction.id, str(db_path))
+        assert loaded.status is Status.SUCCESSFUL
+        assert [entry.sequence for entry in loaded.history] == [
+            entry.sequence for entry in transaction.history
+        ]

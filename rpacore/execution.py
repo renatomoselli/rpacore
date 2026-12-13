@@ -7,10 +7,12 @@ import os
 import sqlite3
 import sys
 import time
+from collections.abc import Iterable
 from contextlib import AbstractContextManager
 from typing import Callable
 
 from rpacore._definition import validate_definition_identity
+from rpacore._kernel import _engine_run_kwargs, _validate_transition_args
 from rpacore._sqlite_retry import is_transient_sqlite_lock, sqlite_retry_delay
 from rpacore._validation import type_error
 from rpacore.context import ProcessContext
@@ -18,6 +20,7 @@ from rpacore.credentials import CredentialProvider, EnvCredentialProvider
 from rpacore.engine import Engine
 from rpacore.persistence import save_transaction
 from rpacore.transaction import Transaction
+from rpacore.transition import ExecutionTransition
 
 _SQLITE_CHECKPOINT_ATTEMPTS = 3
 _SQLITE_CHECKPOINT_RETRY_DELAY_SECONDS = 0.05
@@ -32,6 +35,8 @@ def execute_transaction(
     checkpoint: Callable[[Transaction], None] | None = None,
     transaction_db_path: str | os.PathLike[str] | None = None,
     resource_scope: AbstractContextManager[dict[str, object] | None] | None = None,
+    transition_sink: Callable[[ExecutionTransition], None] | None = None,
+    transition_state_fields: Iterable[str] = (),
 ) -> None:
     """Run one transaction with optional strict persistence and runtime resources.
 
@@ -49,6 +54,10 @@ def execute_transaction(
             field="transaction.definition_identity",
             required=True,
         )
+    # Materialize once and validate with the raw sink before any side effect.
+    fields_tuple = _validate_transition_args(
+        transition_sink, transition_state_fields
+    )
 
     runner = engine if engine is not None else Engine()
     run_config = {} if config is None else config
@@ -61,6 +70,9 @@ def execute_transaction(
             db_path=db_path,
             logger=runner.logger,
         )
+    run_kwargs = _engine_run_kwargs(
+        resolved_checkpoint, transition_sink, fields_tuple
+    )
 
     if resource_scope is None:
         ctx = ProcessContext(
@@ -69,7 +81,7 @@ def execute_transaction(
             resources={},
             credentials=run_credentials,
         )
-        runner.run(ctx, checkpoint=resolved_checkpoint)
+        runner.run(ctx, **run_kwargs)
         return
 
     scope_resources = resource_scope.__enter__()
@@ -86,7 +98,7 @@ def execute_transaction(
             resources=resources,
             credentials=run_credentials,
         )
-        runner.run(ctx, checkpoint=resolved_checkpoint)
+        runner.run(ctx, **run_kwargs)
     except BaseException as exc:
         exc_info = sys.exc_info()
         try:

@@ -22,6 +22,7 @@ from rpacore.exceptions import (
 )
 from rpacore.outcome import OutcomeCategory, RetryDisposition
 from rpacore.persistence import load_transaction, save_transaction
+from rpacore.recovery import resume_transaction
 from rpacore.step import Step
 from rpacore.status import Status
 from rpacore.transaction import HistoryEvent, Transaction
@@ -532,3 +533,264 @@ def test_non_json_selected_state_raises_before_sink(
 
     assert str(excinfo.value).startswith(expected_start)
     assert sink == []
+
+
+class _MemoryOnceStep(Step):
+    def __init__(self, name: str, execution_order: int) -> None:
+        super().__init__(name, execution_order)
+        self._calls = 0
+
+    def execute(self, ctx: ProcessContext) -> None:
+        self._calls += 1
+        if self._calls == 1:
+            raise MemoryError("interrupt once")
+
+
+def _resumed_transaction(
+    tmp_path: Path,
+    step_statuses: tuple[Status, ...],
+    *,
+    transaction_status: Status,
+    retry_count: int = 0,
+) -> Transaction:
+    database = tmp_path / "transactions.db"
+    steps = [
+        _SetStateStep(f"step{index}", index)
+        for index in range(1, len(step_statuses) + 1)
+    ]
+    for step, status in zip(steps, step_statuses, strict=True):
+        step.status = status
+        if status is Status.FAILED:
+            step.exceptions.append(BusinessException("business", action=step.name))
+    tx = _transaction(*steps)
+    tx.status = transaction_status
+    tx.retry_count = retry_count
+    tx.append_history(HistoryEvent.TRANSACTION_STARTED)
+    save_transaction(tx, str(database))
+    fresh_steps = [
+        _SetStateStep(step.name, step.execution_order) for step in steps
+    ]
+    return resume_transaction(
+        tx.id,
+        fresh_steps,
+        db_path=str(database),
+        definition_identity=tx.definition_identity,
+    )
+
+
+class TestResumeFacts:
+    @pytest.mark.parametrize(
+        (
+            "step_statuses",
+            "transaction_status",
+            "retry_count",
+            "expected_block",
+        ),
+        [
+            pytest.param(
+                (Status.SUCCESSFUL, Status.IN_PROGRESS),
+                Status.IN_PROGRESS,
+                2,
+                [
+                    (HistoryEvent.STEP_INTERRUPTED, "step2", 2),
+                    (HistoryEvent.TRANSACTION_RESUMED, "", None),
+                ],
+                id="SINK-01-one-interrupted-step",
+            ),
+            pytest.param(
+                (Status.SUCCESSFUL, Status.IN_PROGRESS, Status.IN_PROGRESS),
+                Status.IN_PROGRESS,
+                3,
+                [
+                    (HistoryEvent.STEP_INTERRUPTED, "step2", 2),
+                    (HistoryEvent.STEP_INTERRUPTED, "step3", 3),
+                    (HistoryEvent.TRANSACTION_RESUMED, "", None),
+                ],
+                id="SINK-01-two-interrupted-steps",
+            ),
+            pytest.param(
+                (Status.FAILED, Status.PENDING),
+                Status.FAILED,
+                1,
+                [(HistoryEvent.TRANSACTION_RESUMED, "", None)],
+                id="SINK-01-failed-no-interrupted-step",
+            ),
+        ],
+    )
+    def test_resume_block_emitted_before_transaction_started(
+        self,
+        tmp_path: Path,
+        step_statuses: tuple[Status, ...],
+        transaction_status: Status,
+        retry_count: int,
+        expected_block: list[tuple[HistoryEvent, str, int | None]],
+    ) -> None:
+        resumed = _resumed_transaction(
+            tmp_path,
+            step_statuses,
+            transaction_status=transaction_status,
+            retry_count=retry_count,
+        )
+        block_entries = list(resumed.history[-len(expected_block) :])
+        assert [(entry.event, entry.step_name, entry.step_execution_order) for entry in block_entries] == expected_block
+
+        facts: list[ExecutionTransition] = []
+        Engine().run(_ctx(resumed), transition_sink=facts.append)
+
+        assert [
+            (fact.event, fact.step_name, fact.step_execution_order)
+            for fact in facts[: len(expected_block)]
+        ] == [(event.value, name, order) for event, name, order in expected_block]
+        assert [fact.sequence for fact in facts[: len(expected_block)]] == [
+            entry.sequence for entry in block_entries
+        ]
+        assert facts[len(expected_block)].event == HistoryEvent.TRANSACTION_STARTED.value
+
+    @pytest.mark.parametrize(
+        ("block_index", "step_status"),
+        [
+            pytest.param(0, Status.IN_PROGRESS.value, id="SINK-02-step-interrupted"),
+            pytest.param(1, "", id="SINK-02-transaction-resumed"),
+        ],
+    )
+    def test_resume_fact_fields_match_entry_and_table(
+        self,
+        tmp_path: Path,
+        block_index: int,
+        step_status: str,
+    ) -> None:
+        resumed = _resumed_transaction(
+            tmp_path,
+            (Status.SUCCESSFUL, Status.IN_PROGRESS),
+            transaction_status=Status.IN_PROGRESS,
+            retry_count=2,
+        )
+        resumed.state["public"] = "present"
+        # Distinctive pre-run values: emission must read them before the run
+        # resets outcome/failure_code, not their post-reset defaults.
+        resumed.outcome_category = OutcomeCategory.BUSINESS_FAILED
+        resumed.failure_code = "tests.transition.resume_fact"
+        outcome_at_run = resumed.outcome_category
+        failure_at_run = resumed.failure_code
+        entry = resumed.history[-2 + block_index]
+
+        facts: list[ExecutionTransition] = []
+        Engine().run(
+            _ctx(resumed),
+            transition_sink=facts.append,
+            transition_state_fields=("public",),
+        )
+
+        assert facts[block_index].to_record() == {
+            "schema_version": 2,
+            "transition_id": f"{resumed.id}:{entry.sequence}",
+            "sequence": entry.sequence,
+            "occurred_at": entry.timestamp.isoformat(),
+            "event": entry.event.value,
+            "transaction_id": resumed.id,
+            "transaction_reference": resumed.reference,
+            "definition_identity": resumed.definition_identity,
+            "transaction_status": entry.status.value,
+            "execution_pass": entry.retry_number,
+            "step_name": entry.step_name,
+            "step_execution_order": entry.step_execution_order,
+            "step_status": step_status,
+            "outcome_category": outcome_at_run.value,
+            "failure_code": failure_at_run,
+            "retry_recommended": None,
+            "checkpoint_state": {},
+        }
+
+    @pytest.mark.parametrize("retry_count", [pytest.param(2, id="SINK-03")])
+    def test_resume_emission_appends_no_history(
+        self, tmp_path: Path, retry_count: int
+    ) -> None:
+        resumed = _resumed_transaction(
+            tmp_path,
+            (Status.SUCCESSFUL, Status.IN_PROGRESS),
+            transaction_status=Status.IN_PROGRESS,
+            retry_count=retry_count,
+        )
+        before = list(resumed.history)
+        database = tmp_path / "transactions.db"
+        facts: list[ExecutionTransition] = []
+
+        Engine().run(
+            _ctx(resumed),
+            transition_sink=facts.append,
+            checkpoint=lambda tx: save_transaction(tx, str(database)),
+        )
+
+        assert resumed.history[: len(before)] == before
+        assert [fact.sequence for fact in facts[:2]] == [
+            entry.sequence for entry in before[-2:]
+        ]
+        assert [fact.event for fact in facts[:2]] == [
+            HistoryEvent.STEP_INTERRUPTED.value,
+            HistoryEvent.TRANSACTION_RESUMED.value,
+        ]
+        loaded = load_transaction(resumed.id, str(database))
+        assert loaded.history[: len(before)] == before
+        loaded_sequences = [entry.sequence for entry in loaded.history]
+        for entry in before[-2:]:
+            assert loaded_sequences.count(entry.sequence) == 1
+        assert len(loaded.history) > len(before)
+
+    @pytest.mark.parametrize(
+        "case",
+        [
+            pytest.param("fresh", id="SINK-04-fresh"),
+            pytest.param("completed", id="SINK-04-last-completed"),
+            pytest.param(
+                "interrupted-then-completed",
+                id="SINK-04-interrupted-then-completed",
+            ),
+        ],
+    )
+    def test_no_resume_fact_when_last_entry_is_not_transaction_resumed(
+        self, case: str
+    ) -> None:
+        if case == "fresh":
+            tx = _transaction(_SetStateStep("step", 1))
+        elif case == "completed":
+            tx = _transaction(_SetStateStep("step", 1))
+            Engine().run(_ctx(tx))
+            assert tx.history[-1].event is HistoryEvent.TRANSACTION_COMPLETED
+        else:
+            tx = _transaction(_MemoryOnceStep("step", 1))
+            with pytest.raises(MemoryError):
+                Engine().run(_ctx(tx))
+            assert tx.history[-1].event is HistoryEvent.TRANSACTION_COMPLETED
+            assert HistoryEvent.STEP_INTERRUPTED in [
+                entry.event for entry in tx.history
+            ]
+
+        facts: list[ExecutionTransition] = []
+        Engine().run(_ctx(tx), transition_sink=facts.append)
+
+        events = [fact.event for fact in facts]
+        assert HistoryEvent.TRANSACTION_RESUMED.value not in events
+        assert HistoryEvent.STEP_INTERRUPTED.value not in events
+        assert facts[0].event == HistoryEvent.TRANSACTION_STARTED.value
+
+    @pytest.mark.parametrize(
+        "case", [pytest.param("separated-older-interrupted", id="SINK-01")]
+    )
+    def test_only_trailing_contiguous_resume_block_is_emitted(self, case: str) -> None:
+        step = _SetStateStep("step", 1)
+        tx = _transaction(step)
+        tx.append_history(HistoryEvent.TRANSACTION_STARTED)
+        older = tx.append_history(HistoryEvent.STEP_INTERRUPTED, step=step)
+        tx.append_history(HistoryEvent.TRANSACTION_COMPLETED)
+        trailing = tx.append_history(HistoryEvent.STEP_INTERRUPTED, step=step)
+        resumed_entry = tx.append_history(HistoryEvent.TRANSACTION_RESUMED)
+
+        facts: list[ExecutionTransition] = []
+        Engine().run(_ctx(tx), transition_sink=facts.append)
+
+        assert [fact.sequence for fact in facts[:2]] == [
+            trailing.sequence,
+            resumed_entry.sequence,
+        ]
+        assert older.sequence not in [fact.sequence for fact in facts[:2]]
+        assert facts[2].event == HistoryEvent.TRANSACTION_STARTED.value

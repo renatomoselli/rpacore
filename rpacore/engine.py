@@ -107,6 +107,7 @@ class Engine:
         transitions: _TransitionEmitter,
     ) -> None:
         """Run the transaction while its correlation context is bound."""
+        transitions.emit_resume_block(ctx.transaction)
         transaction = ctx.transaction
         try:
             transaction.validate_for_execution()
