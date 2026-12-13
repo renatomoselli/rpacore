@@ -103,12 +103,13 @@ def build_parser() -> argparse.ArgumentParser:
         ("poison", "List malformed-payload dispositions in durable sequence order."),
         ("complete", "Administratively mark an item successful (requires --confirm)."),
         ("fail", "Administratively mark an item terminally failed (requires --confirm)."),
+        ("requeue", "Return a failed item to pending with a fresh retry budget (requires --confirm)."),
     ):
         command_parser = queue_subparsers.add_parser(name, help=help_text)
         command_parser.add_argument("--db", dest="db_path", help="Queue database path.")
         command_parser.add_argument("--config", dest="config_path", help="Configuration file path.")
         command_parser.add_argument("--json", action="store_true", help="Write JSON to stdout.")
-        if name in ("complete", "fail"):
+        if name in ("complete", "fail", "requeue"):
             command_parser.add_argument("item_id", help="Exact queue item id to override.")
             command_parser.add_argument("--reason", required=True, help="Nonblank reason recorded in the durable audit.")
             command_parser.add_argument("--confirm", action="store_true", help="Confirm the administrative mutation and writable storage initialization.")
@@ -158,7 +159,7 @@ def main(argv: Sequence[str] | None = None) -> int:
     if args.command == "transaction":
         return _inspect_transactions(args)
     if args.command == "queue":
-        if args.queue_command in ("complete", "fail"):
+        if args.queue_command in ("complete", "fail", "requeue"):
             return _administer_queue(args)
         return _inspect_queue(args)
     if args.command == "doctor":

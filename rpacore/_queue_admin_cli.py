@@ -58,7 +58,13 @@ def _administer_queue(args: argparse.Namespace) -> int:
         queue = SqliteQueue({"db_path": db_path})
         if args.queue_command == "complete":
             queue.force_complete(args.item_id, reason=args.reason)
-        else:  # The parser restricts administration to complete/fail.
+        elif args.queue_command == "requeue":
+            try:
+                queue.requeue(args.item_id, reason=args.reason)
+            except ValueError as exc:
+                _print_error(f"Could not requeue queue item: {exc}")
+                return EXECUTION_ERROR
+        else:  # The parser restricts the remaining command to fail.
             queue.force_fail(args.item_id, reason=args.reason, retry=False)
     except KeyError:
         _print_error("Queue item not found; storage initialization may already have changed the database")

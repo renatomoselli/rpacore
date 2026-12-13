@@ -7,12 +7,14 @@ import sqlite3
 
 import pytest
 
-from rpacore import QueueItem, QueueLeaseLostError, SqliteQueue
+from rpacore import QueueItem, QueueLeaseLostError, QueueStatus, SqliteQueue
 from rpacore._sqlite import QUEUE_SCHEMA_VERSION
 from rpacore.cli import main
 import rpacore._queue_admin_cli as handler
 import rpacore._queue_cli as selection
 from tests.cli_helpers import run_cli
+from tests.test_queue_requeue import _exhausted
+from tests.test_queue_retry import queue_at
 
 
 ITEM_ID = " opaque app ID "
@@ -27,8 +29,8 @@ def storage(tmp_path):
     return path, queue
 
 
-def invoke(command, path, *extra):
-    return main(["queue", command, ITEM_ID, "--db", str(path), "--reason", REASON, *extra])
+def invoke(command, path, *extra, item_id=ITEM_ID):
+    return main(["queue", command, item_id, "--db", str(path), "--reason", REASON, *extra])
 
 
 def snapshot(root):
@@ -319,9 +321,165 @@ def test_usage_and_help_through_subprocess(tmp_path):
     help_result = run_cli("queue", "--help", cwd=tmp_path)
     assert help_result.returncode == 0 and "administrative overrides" in help_result.stdout
     assert "complete" in help_result.stdout and "fail" in help_result.stdout
-    for command in ("complete", "fail"):
+    assert "requeue" in help_result.stdout
+    for command in ("complete", "fail", "requeue"):
         result = run_cli("queue", command, "--help", cwd=tmp_path)
         assert result.returncode == 0 and not result.stderr
         help_text = " ".join(result.stdout.split())
         assert "--reason" in help_text and "--confirm" in help_text
         assert "writable storage initialization" in help_text
+    assert "fresh retry budget" in " ".join(help_result.stdout.split())
+
+
+def _raw_row(db_path, item_id):
+    with closing(sqlite3.connect(db_path)) as conn:
+        return conn.execute(
+            "SELECT * FROM queue_items WHERE id = ?", (item_id,)
+        ).fetchone()
+
+
+@pytest.mark.parametrize("_rq_id", [0], ids=["RQ-32"])
+def test_requeue_failed_item_applies_and_audits(tmp_path, capsys, _rq_id):
+    queue, failed = _exhausted(tmp_path, "fail")
+
+    assert invoke("requeue", queue.db_path, "--confirm", item_id=failed.id) == 0
+
+    result = capsys.readouterr()
+    assert result.out == f"Administrative requeue applied for queue item {failed.id!r}\n"
+    assert result.err == ""
+    stored = queue.get_item(failed.id)
+    assert stored.status is QueueStatus.PENDING
+    assert stored.retry_count == 0
+    assert stored.transaction_id == "tx-bound"
+    assert stored.fresh_attempt is True
+    event, = queue.list_admin_events(failed.id)
+    assert (event.action, event.previous_status, event.new_status) == (
+        "requeue", QueueStatus.FAILED, QueueStatus.PENDING,
+    )
+
+
+@pytest.mark.parametrize("_rq_id", [0], ids=["RQ-33"])
+def test_requeue_json_acknowledgement_is_exactly_one_line(tmp_path, capsys, _rq_id):
+    queue, failed = _exhausted(tmp_path, "fail")
+
+    assert invoke("requeue", queue.db_path, "--confirm", "--json", item_id=failed.id) == 0
+
+    result = capsys.readouterr()
+    assert result.err == ""
+    assert result.out == (
+        f'{{"applied":true,"command":"queue:requeue",'
+        f'"item_id":"{failed.id}","schema_version":2}}\n'
+    )
+    assert queue.get_item(failed.id).status is QueueStatus.PENDING
+
+
+@pytest.mark.parametrize("_rq_id", [0], ids=["RQ-34"])
+def test_requeue_usage_errors_never_open_storage(tmp_path, monkeypatch, capsys, _rq_id):
+    queue, failed = _exhausted(tmp_path, "fail")
+    before = snapshot(tmp_path)
+
+    def forbidden(*args, **kwargs):
+        pytest.fail("invalid requeue usage must not select or open storage")
+
+    monkeypatch.setattr(handler, "_queue_db_path", forbidden)
+    monkeypatch.setattr(handler, "SqliteQueue", forbidden)
+    cases = [
+        [failed.id, "--db", str(queue.db_path), "--reason", REASON.strip()],
+        [" ", "--db", str(queue.db_path), "--reason", REASON.strip(), "--confirm"],
+        [failed.id, "--db", str(queue.db_path), "--reason", " ", "--confirm"],
+    ]
+    for arguments in cases:
+        assert main(["queue", "requeue", *arguments]) == 2
+        output = capsys.readouterr()
+        assert output.out == "" and output.err
+
+    # Parser-level omissions exit before the handler runs.
+    for arguments in (
+        ["--reason", REASON.strip(), "--confirm"],
+        [failed.id, "--confirm"],
+    ):
+        with pytest.raises(SystemExit) as exited:
+            main(["queue", "requeue", *arguments])
+        assert exited.value.code == 2
+        output = capsys.readouterr()
+        assert output.out == "" and output.err
+
+    assert snapshot(tmp_path) == before
+    assert queue.get_item(failed.id).status is QueueStatus.FAILED
+
+
+@pytest.mark.parametrize("command", ["complete", "fail"])
+@pytest.mark.parametrize("_rq_id", [0], ids=["RQ-35-other-verb-value-error"])
+def test_other_verbs_value_error_uses_generic_message(
+    storage, monkeypatch, capsys, command, _rq_id
+):
+    # Only requeue refusals get the verbatim ValueError wording; a ValueError
+    # from complete/fail keeps the generic, secret-safe reporting.
+    path, _queue = storage
+
+    def denied(*args, **kwargs):
+        raise ValueError("mutation-secret-value")
+
+    monkeypatch.setattr(SqliteQueue, f"force_{command}", denied)
+    before = snapshot(path.parent)
+
+    assert invoke(command, path, "--confirm", "--json") == 1
+
+    result = capsys.readouterr()
+    assert result.out == ""
+    assert "Could not apply queue override (ValueError)" in result.err
+    assert "mutation-secret-value" not in result.err
+    assert "requeue" not in result.err
+    assert snapshot(path.parent) == before
+
+
+@pytest.mark.parametrize("_rq_id", [0], ids=["RQ-35-not-failed"])
+def test_requeue_pending_item_refused_without_change(tmp_path, capsys, _rq_id):
+    queue = queue_at(tmp_path, max_retries=1, retry_delay=0, lease_timeout=30)
+    item = QueueItem(reference="fixture", payload={"k": 1}, transaction_id="tx-bound")
+    queue.add(item)
+    before_row = _raw_row(queue.db_path, item.id)
+    before_events = queue.list_admin_events(item.id)
+
+    assert invoke("requeue", queue.db_path, "--confirm", item_id=item.id) == 1
+
+    result = capsys.readouterr()
+    assert result.out == ""
+    assert "is not failed" in result.err
+    assert _raw_row(queue.db_path, item.id) == before_row
+    assert queue.list_admin_events(item.id) == before_events
+
+
+@pytest.mark.parametrize("_rq_id", [0], ids=["RQ-35-poisoned"])
+def test_requeue_poisoned_failed_item_refused_without_change(tmp_path, capsys, _rq_id):
+    queue, failed = _exhausted(tmp_path, "fail")
+    secret = "poison-secret-not-json"
+    with closing(sqlite3.connect(queue.db_path)) as conn, conn:
+        conn.execute(
+            "UPDATE queue_items SET payload = ? WHERE id = ?", (secret, failed.id)
+        )
+    before_row = _raw_row(queue.db_path, failed.id)
+    before_events = queue.list_admin_events(failed.id)
+
+    assert invoke("requeue", queue.db_path, "--confirm", item_id=failed.id) == 1
+
+    result = capsys.readouterr()
+    assert result.out == ""
+    assert "payload is poisoned" in result.err
+    assert secret not in result.err
+    assert _raw_row(queue.db_path, failed.id) == before_row
+    assert queue.list_admin_events(failed.id) == before_events
+
+
+@pytest.mark.parametrize("_rq_id", [0], ids=["RQ-36"])
+def test_requeue_unknown_item_uses_not_found_message(tmp_path, capsys, _rq_id):
+    queue, failed = _exhausted(tmp_path, "fail")
+    before_row = _raw_row(queue.db_path, failed.id)
+
+    assert invoke("requeue", queue.db_path, "--confirm", item_id="missing-id") == 1
+
+    result = capsys.readouterr()
+    assert result.out == ""
+    assert "Queue item not found" in result.err
+    assert _raw_row(queue.db_path, failed.id) == before_row
+    assert queue.list_admin_events() == []
