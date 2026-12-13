@@ -2,10 +2,11 @@
 
 from __future__ import annotations
 
+import uuid
 from collections.abc import Callable
 from dataclasses import dataclass
 
-from rpacore.queue import QueueItem, QueueProvider
+from rpacore.queue import QueueAttemptOutcome, QueueItem, QueueProvider
 
 __all__ = ["check_queue_provider"]
 
@@ -66,6 +67,31 @@ def _claim_first(provider: QueueProvider, n: int, worker: str) -> QueueItem:
     return delivered
 
 
+def _redeliver(
+    provider: QueueProvider, item: QueueItem
+) -> tuple[QueueItem, QueueAttemptOutcome | None]:
+    expected_id = item.id
+    outcome = provider.fail(
+        item.id, retry=True, claimed_by=item.claimed_by, claim_token=item.claim_token
+    )
+    delivered = provider.next_item(item.claimed_by)
+    if delivered is None:
+        raise _Violation(
+            "next_item returned None after fail(retry=True); "
+            "the factory's provider must redeliver at once",
+            obligation="settle",
+            label="fail(retry=True)",
+        )
+    if getattr(delivered, "id", None) != expected_id:
+        raise _Violation(
+            "next_item returned a different item after fail(retry=True); "
+            "the factory's provider must redeliver at once",
+            obligation="settle",
+            label="fail(retry=True)",
+        )
+    return delivered, outcome
+
+
 def _case_empty_queue(provider: QueueProvider) -> None:
     if provider.next_item(_WORKER_A) is not None:
         raise _Violation(
@@ -75,6 +101,99 @@ def _case_empty_queue(provider: QueueProvider) -> None:
 
 def _case_first_delivery(provider: QueueProvider) -> None:
     _claim_first(provider, 1, _WORKER_A)
+
+
+def _case_exclusive_claim(provider: QueueProvider) -> None:
+    _claim_first(provider, 1, _WORKER_A)
+    if provider.next_item(_WORKER_B) is not None:
+        raise _Violation("next_item returned an item that is still claimed")
+
+
+def _case_renew_current(provider: QueueProvider) -> None:
+    item = _claim_first(provider, 1, _WORKER_A)
+    try:
+        provider.renew_lease(
+            item.id, claimed_by=item.claimed_by, claim_token=item.claim_token
+        )
+    except MemoryError:
+        raise
+    except Exception as exc:
+        detail = f"renew_lease raised {type(exc).__name__}: {' '.join(str(exc).split())}"
+        raise _Violation(detail) from None
+
+
+def _case_new_claim_token(provider: QueueProvider) -> None:
+    item = _claim_first(provider, 1, _WORKER_A)
+    first_token = item.claim_token
+    delivered, _outcome = _redeliver(provider, item)
+    token = getattr(delivered, "claim_token", None)
+    if not isinstance(token, str) or not token or token == first_token:
+        raise _Violation(
+            "redelivered claim_token is empty or equal to the first claim's token"
+        )
+
+
+def _case_binding_kept(provider: QueueProvider) -> None:
+    item = _claim_first(provider, 1, _WORKER_A)
+    bound = uuid.uuid4().hex
+    provider.bind_transaction(
+        item.id, bound, claimed_by=item.claimed_by, claim_token=item.claim_token
+    )
+    delivered, _outcome = _redeliver(provider, item)
+    if getattr(delivered, "transaction_id", None) != bound:
+        raise _Violation("redelivered transaction_id is not the bound transaction_id")
+
+
+def _case_binding_replaced(provider: QueueProvider) -> None:
+    item = _claim_first(provider, 1, _WORKER_A)
+    provider.bind_transaction(
+        item.id,
+        uuid.uuid4().hex,
+        claimed_by=item.claimed_by,
+        claim_token=item.claim_token,
+    )
+    replacement = uuid.uuid4().hex
+    provider.bind_transaction(
+        item.id, replacement, claimed_by=item.claimed_by, claim_token=item.claim_token
+    )
+    delivered, _outcome = _redeliver(provider, item)
+    if getattr(delivered, "transaction_id", None) != replacement:
+        raise _Violation(
+            "redelivered transaction_id is not the last bound transaction_id"
+        )
+
+
+def _case_binding_per_item(provider: QueueProvider) -> None:
+    item_a = _claim_first(provider, 1, _WORKER_A)
+    item_b = _claim_first(provider, 2, _WORKER_B)
+    bound_a = uuid.uuid4().hex
+    bound_b = uuid.uuid4().hex
+    provider.bind_transaction(
+        item_a.id, bound_a, claimed_by=item_a.claimed_by, claim_token=item_a.claim_token
+    )
+    provider.bind_transaction(
+        item_b.id, bound_b, claimed_by=item_b.claimed_by, claim_token=item_b.claim_token
+    )
+    redelivered_a, _outcome = _redeliver(provider, item_a)
+    redelivered_b, _outcome = _redeliver(provider, item_b)
+    for delivered, own, other in (
+        (redelivered_a, bound_a, bound_b),
+        (redelivered_b, bound_b, bound_a),
+    ):
+        actual = getattr(delivered, "transaction_id", None)
+        if actual == own:
+            continue
+        if actual == other:
+            raise _Violation(
+                "redelivered transaction_id belongs to the other item",
+                obligation="binding-per-item",
+                label="two items",
+            )
+        raise _Violation(
+            "redelivered transaction_id is not the id bound to the item",
+            obligation="binding-kept",
+            label="two items",
+        )
 
 
 @dataclass(frozen=True)
@@ -88,6 +207,12 @@ class _Case:
 _CASES: tuple[_Case, ...] = (
     _Case("claim", "empty queue", _case_empty_queue),
     _Case("claim", "first delivery", _case_first_delivery),
+    _Case("exclusive-claim", "claimed item", _case_exclusive_claim),
+    _Case("renew-current", "current claim", _case_renew_current),
+    _Case("new-claim-token", "redelivery", _case_new_claim_token),
+    _Case("binding-kept", "bound, then redelivered", _case_binding_kept),
+    _Case("binding-kept", "binding replaced", _case_binding_replaced),
+    _Case("binding-per-item", "two items", _case_binding_per_item),
 )
 
 
