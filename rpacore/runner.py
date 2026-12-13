@@ -1217,10 +1217,16 @@ def _transaction_for_queue_item(
                 worker_id=worker_id,
                 clock=_clock_for_queue(queue),
             )
+            fresh = bool(getattr(item, "fresh_attempt", False))
+            consumable = isinstance(queue, SqliteQueue) or callable(
+                getattr(queue, "consume_fresh_attempt", None)
+            )
             transaction = _prepare_resumed_transaction(
                 transaction,
                 candidate.steps,
-                retry_business_failures=retry_business_failures,
+                retry_business_failures=(
+                    retry_business_failures or (fresh and consumable)
+                ),
                 definition_identity=candidate.definition_identity,
             )
             return transaction, recovered_revision

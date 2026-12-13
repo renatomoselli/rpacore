@@ -103,6 +103,7 @@ def row_to_item(
         claim_token=row["claim_token"],
         transaction_id=row["transaction_id"],
         available_at=available_at,
+        fresh_attempt=bool(row["fresh_attempt"]),
     )
 
 

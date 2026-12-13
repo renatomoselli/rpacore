@@ -116,6 +116,7 @@ class QueueItem:
     claim_token: str = ""
     transaction_id: str = ""
     available_at: datetime | None = None
+    fresh_attempt: bool = False
 
 
 @runtime_checkable
@@ -268,6 +269,14 @@ def _migrate_queue_to_v5(conn: sqlite3.Connection) -> None:
     _record_queue_schema_version(conn, 5)
 
 
+def _migrate_queue_to_v6(conn: sqlite3.Connection) -> None:
+    """Persist the one-attempt fresh flag without rewriting existing items/history."""
+    conn.execute(
+        "ALTER TABLE queue_items ADD COLUMN fresh_attempt INTEGER NOT NULL DEFAULT 0"
+    )
+    _record_queue_schema_version(conn, 6)
+
+
 def _ensure_schema(conn: sqlite3.Connection) -> None:
     """Run sequential queue migrations after rejecting future schemas."""
     with conn:
@@ -302,6 +311,9 @@ def _ensure_schema(conn: sqlite3.Connection) -> None:
         if current_version < 5:
             _migrate_queue_to_v5(conn)
             current_version = 5
+        if current_version < 6:
+            _migrate_queue_to_v6(conn)
+            current_version = 6
         if current_version != _QUEUE_SCHEMA_VERSION:
             raise RuntimeError(
                 f"Unsupported queue schema version {current_version}; "
@@ -349,7 +361,8 @@ def _insert_item(conn: sqlite3.Connection, item: QueueItem) -> None:
     conn.execute(
         "INSERT INTO queue_items "
         "(id, reference, payload, status, retry_count, created_at, claimed_by, claimed_at, "
-        "claim_token, transaction_id, available_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+        "claim_token, transaction_id, available_at, fresh_attempt) "
+        "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
         (
             item.id,
             item.reference,
@@ -362,6 +375,7 @@ def _insert_item(conn: sqlite3.Connection, item: QueueItem) -> None:
             item.claim_token,
             item.transaction_id,
             available_at_text(item.available_at),
+            1 if item.fresh_attempt else 0,
         ),
     )
 
@@ -394,6 +408,24 @@ def _close_attempt(
         "UPDATE queue_attempts SET outcome = ?, finished_at = ? "
         "WHERE item_id = ? AND claim_token = ? AND outcome = ''",
         (outcome, finished_at.isoformat(), item_id, claim_token),
+    )
+
+
+def _record_admin_event(
+    conn: sqlite3.Connection,
+    *,
+    item_id: str,
+    action: str,
+    reason: str,
+    previous_status: QueueStatus | str,
+    new_status: QueueStatus | str,
+    created_at: datetime,
+) -> None:
+    conn.execute(
+        "INSERT INTO queue_admin_events "
+        "(item_id, action, reason, previous_status, new_status, created_at) "
+        "VALUES (?, ?, ?, ?, ?, ?)",
+        (item_id, action, reason, previous_status, new_status, created_at.isoformat()),
     )
 
 
@@ -846,6 +878,60 @@ class SqliteQueue:
         """Administratively fail or requeue an item and record the reason."""
         self._force_transition(item_id, QueueStatus.FAILED, reason=reason, retry=retry)
 
+    def requeue(
+        self, item_id: str, *, reason: str, reset_retries: bool = True
+    ) -> None:
+        """Return a FAILED item to PENDING under its bound transaction, audited."""
+        if not isinstance(reason, str) or not reason.strip():
+            raise value_error("queue.admin.reason", "non-empty str", reason)
+        now = self._clock.now_utc()
+        conn = _connect(self.db_path)
+        try:
+            with conn:
+                _ensure_schema(conn)
+                conn.execute("BEGIN IMMEDIATE")
+                row = conn.execute(
+                    "SELECT status, payload, transaction_id, retry_count "
+                    "FROM queue_items WHERE id = ?",
+                    (item_id,),
+                ).fetchone()
+                if row is None:
+                    raise KeyError(f"Queue item not found: {item_id!r}")
+                if row["status"] != QueueStatus.FAILED:
+                    raise ValueError(
+                        f"Queue item {item_id!r} is not failed "
+                        f"(status: {row['status']}); only failed items can be requeued"
+                    )
+                try:
+                    load_payload(row["payload"])
+                except (json.JSONDecodeError, JsonStateError):
+                    raise ValueError(
+                        f"Queue item {item_id!r} payload is poisoned; "
+                        "requeue would quarantine it again"
+                    ) from None
+                conn.execute(
+                    "UPDATE queue_items SET status = 'pending', retry_count = ?, "
+                    "claimed_by = '', claimed_at = NULL, claim_token = '', "
+                    "available_at = NULL, fresh_attempt = ? "
+                    "WHERE id = ? AND status = 'failed'",
+                    (
+                        0 if reset_retries else int(row["retry_count"]),
+                        1 if row["transaction_id"] != "" else 0,
+                        item_id,
+                    ),
+                )
+                _record_admin_event(
+                    conn,
+                    item_id=item_id,
+                    action="requeue",
+                    reason=reason.strip(),
+                    previous_status=QueueStatus.FAILED,
+                    new_status=QueueStatus.PENDING,
+                    created_at=now,
+                )
+        finally:
+            conn.close()
+
     def _force_transition(
         self,
         item_id: str,
@@ -891,18 +977,18 @@ class SqliteQueue:
                         outcome=QueueAttemptOutcome.ADMIN_OVERRIDE,
                         finished_at=now,
                     )
-                conn.execute(
-                    "INSERT INTO queue_admin_events "
-                    "(item_id, action, reason, previous_status, new_status, created_at) "
-                    "VALUES (?, ?, ?, ?, ?, ?)",
-                    (
-                        item_id,
-                        "force_complete" if requested_status == QueueStatus.SUCCESSFUL else "force_fail",
-                        reason.strip(),
-                        row["status"],
-                        new_status,
-                        now.isoformat(),
+                _record_admin_event(
+                    conn,
+                    item_id=item_id,
+                    action=(
+                        "force_complete"
+                        if requested_status == QueueStatus.SUCCESSFUL
+                        else "force_fail"
                     ),
+                    reason=reason.strip(),
+                    previous_status=row["status"],
+                    new_status=new_status,
+                    created_at=now,
                 )
         finally:
             conn.close()

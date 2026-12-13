@@ -50,10 +50,10 @@ def _alter_statements(statements: list[str]) -> list[str]:
 @pytest.mark.parametrize(
     ("writers", "expected_rows"),
     [
-        ([_create_with_queue], {("queue", 5)}),
+        ([_create_with_queue], {("queue", 6)}),
         ([_create_with_transactions], {("transactions", 10)}),
         # The second component meets an existing table and must not recreate or alter it.
-        ([_create_with_queue, _create_with_transactions], {("queue", 5), ("transactions", 10)}),
+        ([_create_with_queue, _create_with_transactions], {("queue", 6), ("transactions", 10)}),
     ],
     ids=["queue_only", "transactions_only", "queue_then_transactions"],
 )

@@ -756,7 +756,7 @@ class TestSqliteQueueIntrospection:
         finally:
             conn.close()
 
-        assert version == 5
+        assert version == 6
 
     def test_queue_uses_rollback_journal(self, tmp_path):
         queue = make_queue(tmp_path)
@@ -949,7 +949,7 @@ class TestSqliteQueueIntrospection:
 
         stored = q.get_item("old")
         assert "transaction_id" in columns
-        assert version == 5
+        assert version == 6
         assert stored is not None
         assert stored.transaction_id == ""
 

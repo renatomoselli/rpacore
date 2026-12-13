@@ -2863,7 +2863,7 @@ class TestSchemaMigration:
         finally:
             conn.close()
 
-        assert rows == [("queue", 5), ("transactions", 10)]
+        assert rows == [("queue", 6), ("transactions", 10)]
 
     def test_unsupported_transaction_schema_version_raises(self, db_path) -> None:
         conn = sqlite3.connect(db_path)

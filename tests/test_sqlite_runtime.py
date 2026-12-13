@@ -664,7 +664,7 @@ raise SystemExit("migration finished without pausing")
 """
 
 _OBJECT_PROBE = "SELECT 1 FROM sqlite_master WHERE name = '{}'"
-_COLUMN_PROBE = "SELECT 1 FROM pragma_table_info('queue_items') WHERE name = 'available_at'"
+_COLUMN_PROBE = "SELECT 1 FROM pragma_table_info('queue_items') WHERE name = 'fresh_attempt'"
 
 
 def _published_queue_database(path, version):
@@ -724,9 +724,9 @@ def _queue_logical_state(path):
 
 @pytest.mark.parametrize("version,pause_version,probe", [
     (0, 1, _OBJECT_PROBE.format("rpacore_schema_versions")),
-    (0, 5, _COLUMN_PROBE),
+    (0, 6, _COLUMN_PROBE),
     (3, 4, _OBJECT_PROBE.format("queue_attempts")),
-    (3, 5, _COLUMN_PROBE),
+    (3, 6, _COLUMN_PROBE),
 ], ids=["v0-first-step", "v0-last-step", "v3-first-step", "v3-last-step"])
 def test_killed_queue_migration_leaves_pre_upgrade_file_and_migrates_on_reopen(
     tmp_path, version, pause_version, probe,
@@ -750,7 +750,7 @@ def test_killed_queue_migration_leaves_pre_upgrade_file_and_migrates_on_reopen(
     with closing(sqlite3.connect(queue_path)) as connection:
         assert connection.execute(
             "SELECT version FROM rpacore_schema_versions WHERE component = 'queue'"
-        ).fetchone()[0] == 5
+        ).fetchone()[0] == 6
         assert connection.execute("PRAGMA journal_mode").fetchone()[0] == "delete"
 
 

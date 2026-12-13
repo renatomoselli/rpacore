@@ -92,9 +92,9 @@ def test_every_dropped_reference_object_is_detected(tmp_path: Path, component: S
     assert undetected == []
 
 
-def test_queue_reference_matches_hand_written_v5_oracle(tmp_path: Path) -> None:
+def test_queue_reference_matches_hand_written_v6_oracle(tmp_path: Path) -> None:
     db_path = tmp_path / "legacy.db"
-    legacy_database(db_path, 5)
+    legacy_database(db_path, 6)
 
     with closing(sqlite3.connect(db_path)) as connection:
         assert catalogue(connection) == _reference_structure("queue")

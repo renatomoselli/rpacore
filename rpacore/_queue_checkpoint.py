@@ -186,6 +186,11 @@ def _save_queue_transaction_fenced(
             raise TransactionFenceError(
                 f"Queue item {queue_item_id!r} claim is stale or bound to another transaction"
             )
+        conn.execute(
+            f"UPDATE {queue_schema}.queue_items SET fresh_attempt = 0 "
+            "WHERE id = ? AND claim_token = ? AND fresh_attempt = 1",
+            (queue_item_id, claim_token),
+        )
         new_revision = _write_fenced_transaction_rows(
             conn,
             transaction,
