@@ -6,6 +6,7 @@ import ast
 import subprocess
 import sys
 import uuid
+from datetime import datetime, timezone
 from pathlib import Path
 
 import pytest
@@ -41,6 +42,39 @@ class _RecordingFactory:
         return provider
 
 
+class _NoProbeQueue:
+    """Delegate to an inner ``FakeRemoteQueue`` without exposing ``has_due_item``."""
+
+    def __init__(self, inner=None) -> None:
+        self._inner = inner if inner is not None else FakeRemoteQueue()
+
+    def add(self, item):
+        return self._inner.add(item)
+
+    def next_item(self, worker_id: str = ""):
+        return self._inner.next_item(worker_id)
+
+    def bind_transaction(self, item_id, transaction_id, *, claimed_by, claim_token):
+        return self._inner.bind_transaction(
+            item_id, transaction_id, claimed_by=claimed_by, claim_token=claim_token
+        )
+
+    def renew_lease(self, item_id, *, claimed_by, claim_token):
+        return self._inner.renew_lease(
+            item_id, claimed_by=claimed_by, claim_token=claim_token
+        )
+
+    def complete(self, item_id, *, claimed_by, claim_token):
+        return self._inner.complete(
+            item_id, claimed_by=claimed_by, claim_token=claim_token
+        )
+
+    def fail(self, item_id, *, retry=True, claimed_by, claim_token):
+        return self._inner.fail(
+            item_id, retry=retry, claimed_by=claimed_by, claim_token=claim_token
+        )
+
+
 @_requirement("PCK-01")
 def test_PCK_01_correct_provider_passes_and_factory_call_count(_pck_case) -> None:
     factory = _RecordingFactory(lambda: FakeRemoteQueue())
@@ -48,10 +82,41 @@ def test_PCK_01_correct_provider_passes_and_factory_call_count(_pck_case) -> Non
     assert check_queue_provider(factory) is None
 
     # One call for the `methods` check plus one per case that runs
-    # (S3: 18 always cases - 8 through binding-per-item, 4 stale-claim-refused,
-    # 3 settle, 3 repeat-settle).
-    assert factory.calls == 1 + 18
+    # (18 always cases - 8 through binding-per-item, 4 stale-claim-refused,
+    # 3 settle, 3 repeat-settle - plus 4 due-probe; the fake has the probe).
+    assert factory.calls == 1 + 22
     assert len({id(instance) for instance in factory.instances}) == factory.calls
+
+
+@_requirement("PCK-04-fake-with-probe-passes")
+def test_PCK_04_fake_with_probe_passes(_pck_case) -> None:
+    factory = _RecordingFactory(lambda: FakeRemoteQueue())
+
+    assert check_queue_provider(factory) is None
+
+    assert (
+        sum(len(instance.calls_for("has_due_item")) for instance in factory.instances)
+        == 4
+    )
+    # The methods-check instance never probes; each due-probe instance probes once.
+    assert factory.instances[0].calls_for("has_due_item") == []
+    assert [
+        len(instance.calls_for("has_due_item")) for instance in factory.instances[-4:]
+    ] == [1, 1, 1, 1]
+    probe_call = factory.instances[-1].calls_for("has_due_item")[0]
+    assert probe_call.item_id == probe_call.claim_token == probe_call.claimed_by == ""
+
+
+@_requirement("PCK-04-probe-with-local-false")
+def test_PCK_04_probe_runs_with_local_checkpoints_false(_pck_case) -> None:
+    factory = _RecordingFactory(lambda: FakeRemoteQueue())
+
+    assert check_queue_provider(factory, local_checkpoints=False) is None
+
+    assert (
+        sum(len(instance.calls_for("has_due_item")) for instance in factory.instances)
+        == 4
+    )
 
 
 @_requirement("PCK-01-max-retries")
@@ -91,7 +156,7 @@ class _TwoObligationDefectsQueue(FakeRemoteQueue):
 @_requirement("PCK-02")
 def test_PCK_02_two_defects_reported_in_case_order_with_count(_pck_case) -> None:
     with pytest.raises(AssertionError) as excinfo:
-        check_queue_provider(lambda: _TwoObligationDefectsQueue())
+        check_queue_provider(lambda: _NoProbeQueue(_TwoObligationDefectsQueue()))
 
     lines = str(excinfo.value).splitlines()
 
@@ -308,7 +373,7 @@ def test_PCK_08_claimed_item_handed_out_fails_exclusive_claim(_pck_case) -> None
 
 class _RenewLeaseLostQueue(FakeRemoteQueue):
     # PCK-10 defect: renew_lease always raises QueueLeaseLostError.
-    # In S4 this must run through a wrapper without has_due_item, since the
+    # Its test runs it through a wrapper without has_due_item, since the
     # due-probe claimed-item case also renews.
 
     def renew_lease(self, item_id, *, claimed_by, claim_token):
@@ -320,7 +385,7 @@ class _RenewLeaseLostQueue(FakeRemoteQueue):
 @_requirement("PCK-10")
 def test_PCK_10_renew_lease_on_current_claim_fails_renew_current(_pck_case) -> None:
     with pytest.raises(AssertionError) as excinfo:
-        check_queue_provider(lambda: _RenewLeaseLostQueue())
+        check_queue_provider(lambda: _NoProbeQueue(_RenewLeaseLostQueue()))
 
     lines = str(excinfo.value).splitlines()
     assert lines[0] == "queue provider broke 1 conformance obligation(s):"
@@ -344,7 +409,7 @@ class _RenewRaisesRuntimeErrorQueue(FakeRemoteQueue):
 @_requirement("PCK-10-runtime-error")
 def test_PCK_10_renew_runtime_error_named_not_unexpected(_pck_case) -> None:
     with pytest.raises(AssertionError) as excinfo:
-        check_queue_provider(lambda: _RenewRaisesRuntimeErrorQueue())
+        check_queue_provider(lambda: _NoProbeQueue(_RenewRaisesRuntimeErrorQueue()))
 
     lines = str(excinfo.value).splitlines()
     assert lines[0] == "queue provider broke 1 conformance obligation(s):"
@@ -1349,3 +1414,274 @@ def test_PCK_15_second_complete_multiline_error_stays_on_one_line(_pck_case) -> 
     assert "RuntimeError" in lines[1]
     assert "boom with lines more" in lines[1]
     assert "boom\nwith lines" not in message
+
+
+def _assert_due_probe_only(message, present, absent) -> None:
+    """One `due-probe` line: `present` labels in order, `absent` labels nowhere on it."""
+    lines = message.splitlines()
+    assert lines[0] == "queue provider broke 1 conformance obligation(s):"
+    assert len(lines) == 2
+    assert lines[1].startswith("due-probe:")
+    positions = []
+    for label in present:
+        assert label in lines[1]
+        positions.append(lines[1].index(label))
+    assert positions == sorted(positions)
+    for label in absent:
+        assert label not in lines[1]
+
+
+class _ProbeClaimsItemQueue(FakeRemoteQueue):
+    def has_due_item(self):
+        return self.next_item() is not None
+
+
+@_requirement("PCK-18-claims-item")
+def test_PCK_18_probe_claiming_item_fails_due_probe(_pck_case) -> None:
+    with pytest.raises(AssertionError) as excinfo:
+        check_queue_provider(lambda: _ProbeClaimsItemQueue())
+
+    _assert_due_probe_only(
+        str(excinfo.value),
+        ("pending item", "delayed item"),
+        ("empty queue", "claimed item"),
+    )
+
+
+class _ProbeAlwaysTrueQueue(FakeRemoteQueue):
+    def has_due_item(self):
+        return True
+
+
+@_requirement("PCK-18-always-true")
+def test_PCK_18_probe_always_true_fails_due_probe(_pck_case) -> None:
+    with pytest.raises(AssertionError) as excinfo:
+        check_queue_provider(lambda: _ProbeAlwaysTrueQueue())
+
+    _assert_due_probe_only(
+        str(excinfo.value),
+        ("empty queue", "claimed item"),
+        ("pending item", "delayed item"),
+    )
+
+
+class _ProbeAlwaysFalseQueue(FakeRemoteQueue):
+    def has_due_item(self):
+        return False
+
+
+@_requirement("PCK-18-always-false")
+def test_PCK_18_probe_always_false_fails_due_probe(_pck_case) -> None:
+    with pytest.raises(AssertionError) as excinfo:
+        check_queue_provider(lambda: _ProbeAlwaysFalseQueue())
+
+    _assert_due_probe_only(
+        str(excinfo.value),
+        ("pending item", "delayed item"),
+        ("empty queue", "claimed item"),
+    )
+
+
+class _ProbeReturnsIntQueue(FakeRemoteQueue):
+    def has_due_item(self):
+        return 1  # PCK-18 defect: truthy non-bool probe result
+
+
+@_requirement("PCK-18-non-bool")
+def test_PCK_18_probe_returning_non_bool_fails_due_probe(_pck_case) -> None:
+    with pytest.raises(AssertionError) as excinfo:
+        check_queue_provider(lambda: _ProbeReturnsIntQueue())
+
+    _assert_due_probe_only(
+        str(excinfo.value),
+        ("empty queue", "pending item", "claimed item", "delayed item"),
+        (),
+    )
+
+
+class _AvailableAtHonoringQueue(FakeRemoteQueue):
+    """`next_item` skips pending items whose `available_at` is in the future."""
+
+    def next_item(self, worker_id: str = ""):
+        now = datetime.now(timezone.utc)
+        with self._lock:
+            hidden = [
+                entry
+                for entry in self._items
+                if entry.item.status is QueueStatus.PENDING
+                and entry.item.available_at is not None
+                and entry.item.available_at > now
+            ]
+            for entry in hidden:
+                entry.item.status = QueueStatus.IN_PROGRESS
+            try:
+                return super().next_item(worker_id)
+            finally:
+                for entry in hidden:
+                    entry.item.status = QueueStatus.PENDING
+
+
+class _DelayedItemProbeTrueQueue(_AvailableAtHonoringQueue):
+    def has_due_item(self):
+        # Ignores `available_at`: True for any pending item, delayed or not.
+        return any(
+            item.status is QueueStatus.PENDING for item in self.list_items()
+        )
+
+
+@_requirement("PCK-18-delayed")
+def test_PCK_18_probe_true_for_undelivered_delayed_item_fails_due_probe(
+    _pck_case,
+) -> None:
+    with pytest.raises(AssertionError) as excinfo:
+        check_queue_provider(lambda: _DelayedItemProbeTrueQueue())
+
+    _assert_due_probe_only(
+        str(excinfo.value),
+        ("delayed item",),
+        ("empty queue", "pending item", "claimed item"),
+    )
+
+
+class _ProbeInvalidatesClaimQueue(FakeRemoteQueue):
+    def has_due_item(self):
+        for item in self.list_items():
+            if item.status is QueueStatus.IN_PROGRESS:
+                self.expire_claim(item.id)
+                return False
+        return super().has_due_item()
+
+
+@_requirement("PCK-18-claim-invalidated")
+def test_PCK_18_probe_invalidating_claim_fails_due_probe(_pck_case) -> None:
+    with pytest.raises(AssertionError) as excinfo:
+        check_queue_provider(lambda: _ProbeInvalidatesClaimQueue())
+
+    _assert_due_probe_only(
+        str(excinfo.value),
+        ("claimed item",),
+        ("empty queue", "pending item", "delayed item"),
+    )
+
+
+class _ProbeRaisesRuntimeErrorQueue(FakeRemoteQueue):
+    def has_due_item(self):
+        raise RuntimeError("boom\nwith lines\nmore")
+
+
+@_requirement("PCK-18-raising-probe")
+def test_PCK_18_raising_probe_fails_all_due_probe_cases(_pck_case) -> None:
+    with pytest.raises(AssertionError) as excinfo:
+        check_queue_provider(lambda: _ProbeRaisesRuntimeErrorQueue())
+
+    message = str(excinfo.value)
+    _assert_due_probe_only(
+        message,
+        ("empty queue", "pending item", "claimed item", "delayed item"),
+        (),
+    )
+    assert "RuntimeError" in message
+    assert "boom with lines more" in message
+    assert "boom\nwith lines" not in message
+
+
+@_requirement("PCK-18-fake-aggregation")
+def test_PCK_18_fake_has_due_item_aggregates_statuses(_pck_case) -> None:
+    # (a) One pending and one claimed item: a due item exists.
+    queue = FakeRemoteQueue()
+    queue.add(QueueItem(reference="claimed", payload={"conformance": 1}))
+    queue.add(QueueItem(reference="pending", payload={"conformance": 2}))
+    assert queue.next_item("worker-a") is not None
+    assert queue.has_due_item() is True
+
+    # (b) Only a completed item: nothing is due.
+    queue = FakeRemoteQueue()
+    queue.add(QueueItem(reference="completed", payload={"conformance": 1}))
+    delivered = queue.next_item("worker-a")
+    assert delivered is not None
+    queue.complete(
+        delivered.id, claimed_by=delivered.claimed_by, claim_token=delivered.claim_token
+    )
+    assert queue.has_due_item() is False
+
+    # (c) Only a finally-failed item: nothing is due.
+    queue = FakeRemoteQueue()
+    queue.add(QueueItem(reference="failed", payload={"conformance": 1}))
+    delivered = queue.next_item("worker-a")
+    assert delivered is not None
+    queue.fail(
+        delivered.id,
+        retry=False,
+        claimed_by=delivered.claimed_by,
+        claim_token=delivered.claim_token,
+    )
+    assert queue.has_due_item() is False
+
+
+class _PhantomOnEmptyProbeTrueQueue(_ReturnsItemOnEmptyQueue):
+    def has_due_item(self):
+        super().has_due_item()  # log the call, so the test can count it
+        return True
+
+
+@_requirement("PCK-18-skip-on-empty-claim")
+def test_PCK_18_due_probe_skipped_after_empty_queue_claim_failure(
+    _pck_case,
+) -> None:
+    factory = _RecordingFactory(lambda: _PhantomOnEmptyProbeTrueQueue())
+
+    with pytest.raises(AssertionError) as excinfo:
+        check_queue_provider(factory)
+
+    message = str(excinfo.value)
+    lines = message.splitlines()
+    assert lines[0] == "queue provider broke 1 conformance obligation(s):"
+    assert len(lines) == 2
+    assert lines[1].startswith("claim:")
+    assert "empty queue" in lines[1]
+    assert "due-probe:" not in message
+    assert (
+        sum(len(instance.calls_for("has_due_item")) for instance in factory.instances)
+        == 0
+    )
+
+
+class _AvailableAtHonoringProbeQueue(_AvailableAtHonoringQueue):
+    def has_due_item(self):
+        now = datetime.now(timezone.utc)
+        return any(
+            item.status is QueueStatus.PENDING
+            and (item.available_at is None or item.available_at <= now)
+            for item in self.list_items()
+        )
+
+
+@_requirement("PCK-18-available-at-honored")
+def test_PCK_18_available_at_honoring_provider_passes(_pck_case) -> None:
+    assert check_queue_provider(lambda: _AvailableAtHonoringProbeQueue()) is None
+
+
+@_requirement("PCK-23")
+def test_PCK_23_provider_without_probe_skips_due_probe(_pck_case) -> None:
+    factory = _RecordingFactory(lambda: _NoProbeQueue())
+
+    assert check_queue_provider(factory) is None
+
+    assert factory.calls == 1 + 18
+    assert all(
+        not callable(getattr(instance, "has_due_item", None))
+        for instance in factory.instances
+    )
+
+
+class _NonCallableProbeQueue(FakeRemoteQueue):
+    has_due_item = None  # type: ignore[assignment]  # PCK-23 defect: probe not callable
+
+
+@_requirement("PCK-23-non-callable-probe")
+def test_PCK_23_non_callable_probe_skips_due_probe(_pck_case) -> None:
+    factory = _RecordingFactory(lambda: _NonCallableProbeQueue())
+
+    assert check_queue_provider(factory) is None
+
+    assert factory.calls == 1 + 18

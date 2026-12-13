@@ -219,6 +219,21 @@ class FakeRemoteQueue:
         finally:
             self._end(claim_token)
 
+    def has_due_item(self) -> bool:
+        with self._lock:
+            self.calls.append(
+                FakeRemoteQueueCall(
+                    method="has_due_item",
+                    item_id="",
+                    claim_token="",
+                    claimed_by="",
+                    thread_name=threading.current_thread().name,
+                )
+            )
+            return any(
+                entry.item.status is QueueStatus.PENDING for entry in self._items
+            )
+
     def bind_transaction(
         self,
         item_id: str,

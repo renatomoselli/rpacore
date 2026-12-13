@@ -5,6 +5,7 @@ from __future__ import annotations
 import uuid
 from collections.abc import Callable
 from dataclasses import dataclass
+from datetime import datetime, timezone
 from typing import NamedTuple, TypeVar
 
 from rpacore.queue import (
@@ -415,6 +416,77 @@ def _case_repeat_fail_retry(provider: QueueProvider) -> None:
     _repeat_fail(provider, True)
 
 
+def _due_probe(provider: QueueProvider) -> object:
+    return getattr(provider, "has_due_item")()
+
+
+def _case_due_probe_empty_queue(provider: QueueProvider) -> None:
+    result = _due_probe(provider)
+    if result is not False:
+        raise _Violation(
+            f"has_due_item returned {result!r} on an empty provider, expected False"
+        )
+
+
+def _case_due_probe_pending_item(provider: QueueProvider) -> None:
+    provider.add(
+        QueueItem(reference="rpacore-conformance-1", payload={"conformance": 1})
+    )
+    result = _due_probe(provider)
+    if result is not True:
+        raise _Violation(
+            f"has_due_item returned {result!r} with a pending item, expected True"
+        )
+    if provider.next_item(_WORKER_A) is None:
+        raise _Violation(
+            "next_item returned None after has_due_item returned True "
+            "with a pending item (probe took the item)"
+        )
+
+
+def _case_due_probe_claimed_item(provider: QueueProvider) -> None:
+    item = _claim_first(provider, 1, _WORKER_A)
+    result = _due_probe(provider)
+    if result is not False:
+        raise _Violation(
+            f"has_due_item returned {result!r} while the only item is "
+            "claimed, expected False"
+        )
+    try:
+        provider.renew_lease(
+            item.id, claimed_by=item.claimed_by, claim_token=item.claim_token
+        )
+    except MemoryError:
+        raise
+    except Exception as exc:
+        detail = f"renew_lease raised {type(exc).__name__}: {' '.join(str(exc).split())}"
+        raise _Violation(detail) from None
+
+
+def _case_due_probe_delayed_item(provider: QueueProvider) -> None:
+    provider.add(
+        QueueItem(
+            reference="rpacore-conformance-1",
+            payload={"conformance": 1},
+            available_at=datetime(2100, 1, 1, tzinfo=timezone.utc),
+        )
+    )
+    result = _due_probe(provider)
+    delivered = provider.next_item(_WORKER_A)
+    if delivered is not None:
+        if result is not True:
+            raise _Violation(
+                f"has_due_item returned {result!r} for a delayed item that "
+                "next_item delivered, expected True (probe must agree with next_item)"
+            )
+    elif result is not False:
+        raise _Violation(
+            f"has_due_item returned {result!r} for a delayed item that "
+            "next_item did not deliver, expected False "
+            "(probe must agree with next_item)"
+        )
+
+
 @dataclass(frozen=True)
 class _Case:
     obligation: str
@@ -452,6 +524,10 @@ _CASES: tuple[_Case, ...] = (
         _case_repeat_fail_retry,
         "local_checkpoints",
     ),
+    _Case("due-probe", "empty queue", _case_due_probe_empty_queue, "has_due_item"),
+    _Case("due-probe", "pending item", _case_due_probe_pending_item, "has_due_item"),
+    _Case("due-probe", "claimed item", _case_due_probe_claimed_item, "has_due_item"),
+    _Case("due-probe", "delayed item", _case_due_probe_delayed_item, "has_due_item"),
 )
 
 
