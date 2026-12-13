@@ -387,9 +387,8 @@ errors raised by a sink take the same disposition as any other sink
 exception. While the worker's lease holds, the item still produces its
 report and notifications and its `after_item` call (with the sink's
 exception as the error), and the item is failed with retry; the queue item
-is never completed. When the lease
-is confirmed lost, the item gets no queue transition — the usual lease-loss
-disposition — and counts as lease lost. Either way the worker claims no
+is never completed. When the lease is confirmed lost, the item gets no queue
+transition — the usual lease-loss disposition — and counts as lease lost. Either way the worker claims no
 further item, stops, and the sink's exception is raised from `run_queue_loop`,
 after `on_finish` runs once, even when `resource_scope.__exit__` returns a
 truthy value: a suppressing `resource_scope` does not swallow a sink error.

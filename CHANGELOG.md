@@ -21,9 +21,7 @@ All notable user-facing changes are recorded here.
   `Engine.run`, forwarding each run's execution-transition facts to the
   caller's sink (for example logs, metrics, or an audit store) before the
   checkpoint that persists entries first appended in the run, where one is
-  configured.
-  No schema change and no
-  examples-repository update is needed.
+  configured. No schema change and no examples-repository update is needed.
 
 ### Changed
 

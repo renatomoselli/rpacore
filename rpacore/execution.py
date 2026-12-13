@@ -13,6 +13,7 @@ from typing import Callable
 
 from rpacore._definition import validate_definition_identity
 from rpacore._kernel import (
+    _EngineRunKwargs,
     _TransitionSinkError,
     _engine_run_kwargs,
     _sink_exc_info,
@@ -82,12 +83,19 @@ def execute_transaction(
         resolved_checkpoint, transition_sink, fields_tuple
     )
 
-    sink_error: Exception | None = None
-    cleanup_error: BaseException | None = None
     if resource_scope is None:
-        scope_resources: dict[str, object] | None = None
-    else:
-        scope_resources = resource_scope.__enter__()
+        ctx = ProcessContext(
+            transaction=transaction,
+            config=run_config,
+            resources={},
+            credentials=run_credentials,
+        )
+        sink_error = _run_engine(runner, ctx, run_kwargs)
+        if sink_error is not None:
+            raise sink_error
+        return
+
+    scope_resources = resource_scope.__enter__()
     try:
         if scope_resources is None:
             resources: dict[str, object] = {}
@@ -101,12 +109,8 @@ def execute_transaction(
             resources=resources,
             credentials=run_credentials,
         )
-        runner.run(ctx, **run_kwargs)
-    except _TransitionSinkError as exc:
-        sink_error = exc.original
+        sink_error = _run_engine(runner, ctx, run_kwargs)
     except BaseException as exc:
-        if resource_scope is None:
-            raise
         exc_info = sys.exc_info()
         try:
             suppress = resource_scope.__exit__(*exc_info)
@@ -114,18 +118,36 @@ def execute_transaction(
             raise cleanup_exc from exc
         if not suppress:
             raise
-    else:
-        if resource_scope is not None:
-            resource_scope.__exit__(None, None, None)
-    if sink_error is not None and resource_scope is not None:
-        try:
-            resource_scope.__exit__(*_sink_exc_info(sink_error))
-        except BaseException as cleanup_exc:
-            cleanup_error = cleanup_exc
-    if cleanup_error is not None and cleanup_error is not sink_error:
-        raise cleanup_error from sink_error
-    if sink_error is not None:
-        raise sink_error
+        return
+    if sink_error is None:
+        resource_scope.__exit__(None, None, None)
+        return
+    # A sink error is unsuppressible: ``__exit__`` sees it, but its return
+    # value is ignored.
+    try:
+        resource_scope.__exit__(*_sink_exc_info(sink_error))
+    except BaseException as cleanup_exc:
+        if cleanup_exc is sink_error:
+            raise
+        raise cleanup_exc from sink_error
+    raise sink_error
+
+
+def _run_engine(
+    runner: Engine,
+    ctx: ProcessContext,
+    run_kwargs: _EngineRunKwargs,
+) -> Exception | None:
+    """Run the engine; return the caller's sink exception instead of raising it.
+
+    Returning it lets the caller raise the original object outside any
+    ``except`` clause, so no rpacore wrapper enters its context chain.
+    """
+    try:
+        runner.run(ctx, **run_kwargs)
+    except _TransitionSinkError as exc:
+        return exc.original
+    return None
 
 
 def _save_transaction_with_retries(

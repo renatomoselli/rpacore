@@ -475,31 +475,44 @@ def test_sink_error_fails_item_for_retry_never_completes(
 
 
 @pytest.mark.parametrize("case", [pytest.param("after-item", id="SINK-24")])
-def test_sink_error_passed_to_after_item(tmp_path: Path, case: str) -> None:
+def test_sink_error_passed_to_after_item(
+    tmp_path: Path, caplog: pytest.LogCaptureFixture, case: str
+) -> None:
     queue = _sqlite_queue(tmp_path, [_item("after-item-sink")])
     boom = RuntimeError("sink failed")
     after_calls: list[tuple[QueueItem, Transaction | None, Exception | None]] = []
+    logger = logging.getLogger("test.runner.sink-24")
 
     def sink(fact: ExecutionTransition) -> None:
         raise boom
 
-    with pytest.raises(RuntimeError) as excinfo:
-        run_queue_loop(
-            queue=queue,
-            engine=Engine(),
-            build_transaction=_build_success,
-            config={},
-            credentials=_CREDS,
-            worker_id="worker-1",
-            after_item=lambda item, tx, error: after_calls.append((item, tx, error)),
-            transition_sink=sink,
-        )
+    with caplog.at_level(logging.ERROR, logger=logger.name):
+        with pytest.raises(RuntimeError) as excinfo:
+            run_queue_loop(
+                queue=queue,
+                engine=Engine(),
+                build_transaction=_build_success,
+                config={},
+                credentials=_CREDS,
+                worker_id="worker-1",
+                logger=logger,
+                after_item=lambda item, tx, error: after_calls.append((item, tx, error)),
+                transition_sink=sink,
+            )
 
     assert excinfo.value is boom
     _assert_no_sink_wrapper(excinfo.value)
     assert len(after_calls) == 1
     assert after_calls[0][0].id == "after-item-sink"
     assert after_calls[0][2] is boom
+    item_errors = [
+        record
+        for record in caplog.records
+        if getattr(record, "event", None) == "queue_item_error"
+    ]
+    assert len(item_errors) == 1
+    assert item_errors[0].exc_info is not None
+    assert item_errors[0].exc_info[1] is boom
 
 
 @pytest.mark.parametrize(
@@ -616,6 +629,47 @@ def test_sink_error_with_failing_scope_exit_notes_cleanup_on_original(
         "resource_scope cleanup also raised RuntimeError: "
         "scope cleanup unavailable"
     ]
+    _assert_no_sink_wrapper(excinfo.value)
+    assert len(summaries) == 1
+
+
+@pytest.mark.parametrize(
+    "case", [pytest.param("fatal-exit", id="SINK-28-fatal-scope-exit")]
+)
+def test_fatal_scope_exit_after_sink_error_is_not_swallowed(
+    tmp_path: Path, case: str
+) -> None:
+    queue = _sqlite_queue(tmp_path, [_item("scope-fatal-item")], max_retries=1)
+    boom = RuntimeError("sink failed")
+    interrupt = KeyboardInterrupt()
+    summaries: list[QueueRunSummary] = []
+
+    class _InterruptingScope:
+        def __enter__(self) -> dict[str, object]:
+            return {}
+
+        def __exit__(self, exc_type, exc, tb) -> bool:
+            raise interrupt
+
+    def sink(fact: ExecutionTransition) -> None:
+        raise boom
+
+    with pytest.raises(KeyboardInterrupt) as excinfo:
+        run_queue_loop(
+            queue=queue,
+            engine=Engine(),
+            build_transaction=_build_success,
+            config={},
+            credentials=_CREDS,
+            worker_id="worker-1",
+            resource_scope=_InterruptingScope(),
+            on_finish=summaries.append,
+            transition_sink=sink,
+        )
+
+    assert excinfo.value is interrupt
+    assert excinfo.value.__cause__ is boom
+    assert getattr(boom, "__notes__", []) == []
     _assert_no_sink_wrapper(excinfo.value)
     assert len(summaries) == 1
 
@@ -900,6 +954,8 @@ def test_fatal_on_finish_signal_supersedes_pending_sink_error(
         )
 
     assert excinfo.value is fatal
+    assert excinfo.value.__context__ is boom
+    _assert_no_sink_wrapper(excinfo.value)
     assert len(summaries) == 1
 
 

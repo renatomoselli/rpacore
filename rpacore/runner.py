@@ -238,111 +238,115 @@ def run_queue_loop(
     _notifiers: list[Notifier] = notifiers if notifiers is not None else []
     summary = QueueRunSummary()
     run_error: BaseException | None = None
-    sink_error_to_raise: Exception | None = None
 
     try:
-        fields_tuple = _validate_transition_args(
-            transition_sink, transition_state_fields
-        )
-        if transaction_db_path is not None:
-            _require_checkpoint_provider(queue)
-            try:
-                _run_preparation_with_retries(
-                    lambda: _prepare_transaction_database(transaction_db_path),
-                    max_attempts=_TRANSACTION_PREPARE_ATTEMPTS,
-                    delay_seconds=_TRANSACTION_PREPARE_RETRY_DELAY_SECONDS,
-                    clock=_clock_for_queue(queue),
-                    log_source=lambda: log,
-                    event="transaction_prepare_retry",
-                    operation="prepare_transaction_database",
-                    worker_id=worker_id,
-                    queue_item_id="",
-                    should_stop=stop_event.is_set if stop_event is not None else None,
-                )
-            except _PreparationStopped:
-                return summary
-        shared_resources: dict[str, object] = {}
-        if resource_scope is None:
-            return _run_items(
-                queue,
-                engine,
-                build_transaction,
-                config,
-                credentials,
-                worker_id=worker_id,
-                notifiers=_notifiers,
-                log=log,
-                after_item=after_item,
-                stop_event=stop_event,
-                retry_business_failures=retry_business_failures,
-                transaction_db_path=transaction_db_path,
-                shared_resources=shared_resources,
-                summary=summary,
-                transition_sink=transition_sink,
-                transition_state_fields=fields_tuple,
-            )
-
-        scope_resources = resource_scope.__enter__()
-        deferred_sink: Exception | None = None
         try:
-            if scope_resources is not None:
-                if not isinstance(scope_resources, dict):
-                    raise type_error("resource_scope yield", "dict | None", scope_resources)
-                shared_resources = dict(scope_resources)
-            _log_resource_scope(log, "resource_scope_acquired", worker_id, shared_resources)
-            result = _run_items(
-                queue,
-                engine,
-                build_transaction,
-                config,
-                credentials,
-                worker_id=worker_id,
-                notifiers=_notifiers,
-                log=log,
-                after_item=after_item,
-                stop_event=stop_event,
-                retry_business_failures=retry_business_failures,
-                transaction_db_path=transaction_db_path,
-                shared_resources=shared_resources,
-                summary=summary,
-                transition_sink=transition_sink,
-                transition_state_fields=fields_tuple,
+            fields_tuple = _validate_transition_args(
+                transition_sink, transition_state_fields
             )
-        except BaseException as error:
-            exc_info = sys.exc_info()
-            if isinstance(error, _TransitionSinkError):
-                # Defer __exit__ until after this handler so a cleanup
-                # failure (or a scope re-raising the sink exception) is
-                # not born with the wrapper as its context.
-                deferred_sink = error.original
-            elif isinstance(error, _FATAL_SIGNALS):
+            if transaction_db_path is not None:
+                _require_checkpoint_provider(queue)
                 try:
-                    resource_scope.__exit__(*exc_info)
-                except BaseException as cleanup_error:
-                    if cleanup_error is not error:
-                        _add_cleanup_failure_note(
-                            error, "resource_scope", cleanup_error
-                        )
-                raise
-            elif not resource_scope.__exit__(*exc_info):
-                raise
-            result = summary
-        else:
-            resource_scope.__exit__(None, None, None)
-        if deferred_sink is not None:
-            try:
-                resource_scope.__exit__(*_sink_exc_info(deferred_sink))
-            except BaseException as cleanup_error:
-                if cleanup_error is not deferred_sink:
-                    _add_cleanup_failure_note(
-                        deferred_sink, "resource_scope", cleanup_error
+                    _run_preparation_with_retries(
+                        lambda: _prepare_transaction_database(transaction_db_path),
+                        max_attempts=_TRANSACTION_PREPARE_ATTEMPTS,
+                        delay_seconds=_TRANSACTION_PREPARE_RETRY_DELAY_SECONDS,
+                        clock=_clock_for_queue(queue),
+                        log_source=lambda: log,
+                        event="transaction_prepare_retry",
+                        operation="prepare_transaction_database",
+                        worker_id=worker_id,
+                        queue_item_id="",
+                        should_stop=stop_event.is_set if stop_event is not None else None,
                     )
-            raise _TransitionSinkError(deferred_sink)
-        _log_resource_scope(log, "resource_scope_released", worker_id, shared_resources)
-        return result
-    except _TransitionSinkError as exc:
-        run_error = exc.original
-        sink_error_to_raise = exc.original
+                except _PreparationStopped:
+                    return summary
+            shared_resources: dict[str, object] = {}
+            if resource_scope is None:
+                return _run_items(
+                    queue,
+                    engine,
+                    build_transaction,
+                    config,
+                    credentials,
+                    worker_id=worker_id,
+                    notifiers=_notifiers,
+                    log=log,
+                    after_item=after_item,
+                    stop_event=stop_event,
+                    retry_business_failures=retry_business_failures,
+                    transaction_db_path=transaction_db_path,
+                    shared_resources=shared_resources,
+                    summary=summary,
+                    transition_sink=transition_sink,
+                    transition_state_fields=fields_tuple,
+                )
+
+            scope_resources = resource_scope.__enter__()
+            deferred_sink: Exception | None = None
+            try:
+                if scope_resources is not None:
+                    if not isinstance(scope_resources, dict):
+                        raise type_error("resource_scope yield", "dict | None", scope_resources)
+                    shared_resources = dict(scope_resources)
+                _log_resource_scope(log, "resource_scope_acquired", worker_id, shared_resources)
+                result = _run_items(
+                    queue,
+                    engine,
+                    build_transaction,
+                    config,
+                    credentials,
+                    worker_id=worker_id,
+                    notifiers=_notifiers,
+                    log=log,
+                    after_item=after_item,
+                    stop_event=stop_event,
+                    retry_business_failures=retry_business_failures,
+                    transaction_db_path=transaction_db_path,
+                    shared_resources=shared_resources,
+                    summary=summary,
+                    transition_sink=transition_sink,
+                    transition_state_fields=fields_tuple,
+                )
+            except BaseException as error:
+                exc_info = sys.exc_info()
+                if isinstance(error, _TransitionSinkError):
+                    # Defer __exit__ until after this handler so a cleanup
+                    # failure (or a scope re-raising the sink exception) is
+                    # not born with the wrapper as its context.
+                    deferred_sink = error.original
+                elif isinstance(error, _FATAL_SIGNALS):
+                    try:
+                        resource_scope.__exit__(*exc_info)
+                    except BaseException as cleanup_error:
+                        if cleanup_error is not error:
+                            _add_cleanup_failure_note(
+                                error, "resource_scope", cleanup_error
+                            )
+                    raise
+                elif not resource_scope.__exit__(*exc_info):
+                    raise
+                result = summary
+            else:
+                resource_scope.__exit__(None, None, None)
+            if deferred_sink is not None:
+                try:
+                    resource_scope.__exit__(*_sink_exc_info(deferred_sink))
+                except _FATAL_SIGNALS as cleanup_error:
+                    raise cleanup_error from deferred_sink
+                except Exception as cleanup_error:
+                    if cleanup_error is not deferred_sink:
+                        _add_cleanup_failure_note(
+                            deferred_sink, "resource_scope", cleanup_error
+                        )
+                raise _TransitionSinkError(deferred_sink)
+            _log_resource_scope(log, "resource_scope_released", worker_id, shared_resources)
+            return result
+        except _TransitionSinkError as exc:
+            sink_error = exc.original
+        # The one unwrap point: raised after the except clause, so the caller
+        # sees its own exception with no rpacore wrapper in its context chain.
+        raise sink_error
     except BaseException as error:
         run_error = error
         raise
@@ -383,11 +387,6 @@ def run_queue_loop(
                 exc_info=(type(run_error), run_error, run_error.__traceback__)
                 if run_error is not None else None,
             )
-        # Raise after the except clause so the wrapper is not its context,
-        # unless a fatal signal is already propagating (e.g. from on_finish).
-        if sink_error_to_raise is not None and sys.exception() is None:
-            raise sink_error_to_raise
-    return summary
 
 
 def _add_cleanup_failure_note(
@@ -617,15 +616,16 @@ def _run_claimed_item_with_context(
         raise
     except Exception as exc:
         if isinstance(exc, _TransitionSinkError):
+            # Classify by origin, not class: a sink error never means lease loss.
             sink_error = exc.original
             error = outcome_error = sink_error
         else:
-            error = exc
-            outcome_error = exc
+            error = outcome_error = exc
             lease_lost = isinstance(exc, (QueueLeaseLostError, TransactionFenceError))
-        log.exception(
+        log.error(
             "Unexpected error processing queue item",
             extra={"event": "queue_item_error", "queue_item_id": item.id, "queue_reference": item.reference, "worker_id": worker_id},
+            exc_info=(type(error), error, error.__traceback__),
         )
 
     if not lease_lost:
@@ -693,12 +693,12 @@ def _run_claimed_item_with_context(
             if outcome_error is None:
                 outcome_error = exc
 
-    result: bool | None = None
+    should_continue: bool
     if lease_lost:
         summary.failed += 1
         summary.lease_lost += 1
         _log_lease_lost(log, item, worker_id, error)
-        result = False
+        should_continue = False
     elif originally_intended_complete:
         with heartbeat.operation_lock:
             transition_error = _complete_queue_item_with_retries(
@@ -711,7 +711,7 @@ def _run_claimed_item_with_context(
             summary.failed += 1
             summary.lease_lost += 1
             _log_lease_lost(log, item, worker_id, transition_error)
-            result = False
+            should_continue = False
         elif transition_error is not None:
             raise transition_error
         else:
@@ -722,10 +722,9 @@ def _run_claimed_item_with_context(
                 "Completed queue item",
                 extra={"event": "queue_item_complete", "queue_item_id": item.id, "queue_reference": item.reference, "worker_id": worker_id},
             )
-            result = True
-
-    if result is None:
-        result = _fail_claimed_item_disposition(
+            should_continue = True
+    else:
+        should_continue = _fail_claimed_item(
             queue,
             item,
             worker_id=worker_id,
@@ -741,11 +740,12 @@ def _run_claimed_item_with_context(
             retry_business_failures=retry_business_failures,
         )
     if sink_error is not None:
+        # The item is settled (or its lease is lost); now stop the worker.
         raise _TransitionSinkError(sink_error)
-    return result if result is not None else False
+    return should_continue
 
 
-def _fail_claimed_item_disposition(
+def _fail_claimed_item(
     queue: QueueProvider,
     item: QueueItem,
     *,

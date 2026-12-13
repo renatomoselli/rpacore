@@ -107,8 +107,9 @@ class Engine:
         transitions: _TransitionEmitter,
     ) -> None:
         """Run the transaction while its correlation context is bound."""
-        transitions.emit_resume_block(ctx.transaction)
         transaction = ctx.transaction
+        # Before validation and reset, so the facts carry the resume snapshot.
+        transitions.emit_resume_block(transaction)
         try:
             transaction.validate_for_execution()
         except ExecutionValidationError:
