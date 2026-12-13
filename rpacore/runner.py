@@ -1334,7 +1334,22 @@ def _transaction_for_queue_item(
         if fencing_queue_db_path is None:
             _bind_local_transaction(queue, item, transaction.id)
     item.transaction_id = transaction.id
-    return transaction, revision, False
+    fresh = bool(getattr(item, "fresh_attempt", False))
+    consumable = isinstance(queue, SqliteQueue) or callable(
+        getattr(queue, "consume_fresh_attempt", None)
+    )
+    if fresh and not consumable:
+        _log_fresh_attempt_ignored(
+            log,
+            item,
+            worker_id=worker_id,
+            reason="provider has no consume_fresh_attempt",
+        )
+    return (
+        transaction,
+        revision,
+        fresh and consumable and not isinstance(queue, SqliteQueue),
+    )
 
 
 def _bind_local_transaction(

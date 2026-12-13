@@ -1062,3 +1062,102 @@ def test_fresh_flag_on_already_successful_transaction_is_left_behind(tmp_path, _
     stored = ctx["queue"].get_item(ctx["item"].id)
     assert stored.status is QueueStatus.SUCCESSFUL
     assert stored.fresh_attempt is True
+
+
+def _unbound_fresh_build(counters, delivered_fresh):
+    def build(_item):
+        delivered_fresh.append(bool(getattr(_item, "fresh_attempt", False)))
+
+        class S1(Step):
+            def execute(self, ctx):
+                counters["s1"] += 1
+
+        class S2(Step):
+            def execute(self, ctx):
+                counters["s2"] += 1
+                raise BusinessException("bad data", action=self.name)
+
+        class S3(Step):
+            def execute(self, ctx):
+                counters["s3"] += 1
+                raise SystemException("temporary failure", action=self.name)
+
+        return _Tx(
+            reference=_item.reference,
+            steps=[S1("s1", 1), S2("s2", 2), S3("s3", 3)],
+        )
+
+    return build
+
+
+@pytest.mark.parametrize("_rq_id", [0], ids=["RQ-24-unbound"])
+def test_flagged_unbound_custom_item_consumed_in_first_attempt(tmp_path, _rq_id):
+    item = QueueItem(
+        id="unbound-fresh", reference="unbound-fresh", payload={}, fresh_attempt=True
+    )
+    queue = FakeRemoteQueue([item], max_retries=1)
+    counters = {"s1": 0, "s2": 0, "s3": 0}
+    delivered_fresh: list[bool] = []
+
+    summary = _run_fake(
+        queue,
+        _unbound_fresh_build(counters, delivered_fresh),
+        str(tmp_path / "transactions.db"),
+    )
+
+    # Attempt 1 consumes the flag at its transaction_started checkpoint, so
+    # attempt 2 resumes under the configured policy (retry_business_failures
+    # off): s2 is not re-run, s3 retries once and the item ends FAILED.
+    assert summary.terminal_failed == 1
+    assert counters == {"s1": 1, "s2": 1, "s3": 2}
+    assert delivered_fresh == [True, False]
+    consume_calls = queue.calls_for("consume_fresh_attempt")
+    assert len(consume_calls) == 1
+    delivery_tokens = [
+        call.claim_token for call in queue.calls_for("next_item") if call.claim_token
+    ]
+    assert consume_calls[0].claim_token == delivery_tokens[0]
+    stored = queue.get_item(item.id)
+    assert stored.status is QueueStatus.FAILED
+    assert stored.fresh_attempt is False
+    assert stored.transaction_id
+
+
+@pytest.mark.parametrize("_rq_id", [0], ids=["RQ-26-unbound"])
+def test_flagged_unbound_item_without_consume_logs_ignored_per_attempt(
+    tmp_path, caplog, _rq_id
+):
+    item = QueueItem(
+        id="unbound-no-consume",
+        reference="unbound-no-consume",
+        payload={},
+        fresh_attempt=True,
+    )
+    queue = _NoConsumeFakeQueue([item], max_retries=1)
+    counters = {"s1": 0, "s2": 0, "s3": 0}
+    delivered_fresh: list[bool] = []
+
+    with caplog.at_level(logging.WARNING):
+        summary = _run_fake(
+            queue,
+            _unbound_fresh_build(counters, delivered_fresh),
+            str(tmp_path / "transactions.db"),
+            logger=logging.getLogger("test.requeue.fake"),
+        )
+
+    assert summary.terminal_failed == 1
+    assert counters == {"s1": 1, "s2": 1, "s3": 2}
+    assert delivered_fresh == [True, True]
+    records = [
+        record
+        for record in caplog.records
+        if getattr(record, "event", None) == "queue_fresh_attempt_ignored"
+    ]
+    assert len(records) == 2
+    assert all(
+        record.reason == "provider has no consume_fresh_attempt"
+        for record in records
+    )
+    stored = queue.get_item(item.id)
+    assert stored.status is QueueStatus.FAILED
+    assert stored.fresh_attempt is True
