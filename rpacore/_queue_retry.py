@@ -29,22 +29,39 @@ def retry_policy(config: dict[str, object]) -> tuple[float, float]:
     return values[0], values[1]
 
 
-def available_at_text(value: datetime | None) -> str | None:
+def _aware_text(value: datetime | None, field: str) -> str | None:
     if value is None:
         return None
     if not isinstance(value, datetime):
-        raise type_error("queue.available_at", "aware datetime | None", value)
+        raise type_error(field, "aware datetime | None", value)
     if value.utcoffset() is None:
-        raise value_error("queue.available_at", "aware datetime", value)
+        raise value_error(field, "aware datetime", value)
     return value.astimezone(timezone.utc).isoformat(timespec="microseconds")
+
+
+def available_at_text(value: datetime | None) -> str | None:
+    return _aware_text(value, "queue.available_at")
+
+
+def deadline_text(value: datetime | None) -> str | None:
+    return _aware_text(value, "queue.deadline")
+
+
+def _parse_aware(raw: str | None, field: str, text) -> datetime | None:
+    value = datetime.fromisoformat(raw) if raw is not None else None
+    if text(value) != raw:
+        raise ValueError(f"{field} must use canonical UTC microseconds")
+    return value
 
 
 def parse_available_at(raw: str | None) -> datetime | None:
     """Reject stored deadlines that cannot safely use UTC text comparisons."""
-    value = datetime.fromisoformat(raw) if raw is not None else None
-    if available_at_text(value) != raw:
-        raise ValueError("queue.available_at must use canonical UTC microseconds")
-    return value
+    return _parse_aware(raw, "queue.available_at", available_at_text)
+
+
+def parse_deadline(raw: str | None) -> datetime | None:
+    """Reject stored deadlines that cannot safely use UTC text comparisons."""
+    return _parse_aware(raw, "queue.deadline", deadline_text)
 
 
 def retry_available_at(

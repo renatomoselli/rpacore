@@ -13,7 +13,7 @@ from typing import Iterable, Protocol, runtime_checkable
 
 from rpacore._clock import _Clock, _SYSTEM_CLOCK
 from rpacore._json_state import JsonStateError, validate_json_object
-from rpacore._queue_retry import available_at_text, parse_available_at, retry_available_at, retry_policy
+from rpacore._queue_retry import available_at_text, deadline_text, parse_available_at, retry_available_at, retry_policy
 from rpacore._queue_read import (
     ATTEMPT_SELECT,
     ATTEMPT_ORDER,
@@ -117,6 +117,8 @@ class QueueItem:
     transaction_id: str = ""
     available_at: datetime | None = None
     fresh_attempt: bool = False
+    priority: int = 0
+    deadline: datetime | None = None
 
 
 @runtime_checkable
@@ -277,6 +279,17 @@ def _migrate_queue_to_v6(conn: sqlite3.Connection) -> None:
     _record_queue_schema_version(conn, 6)
 
 
+def _migrate_queue_to_v7(conn: sqlite3.Connection) -> None:
+    """Persist claim priority/deadline without rewriting existing items/history."""
+    conn.execute("ALTER TABLE queue_items ADD COLUMN priority INTEGER NOT NULL DEFAULT 0")
+    conn.execute("ALTER TABLE queue_items ADD COLUMN deadline TEXT")
+    conn.execute(
+        "CREATE INDEX idx_queue_items_claim_order ON queue_items "
+        "(status, priority DESC, deadline IS NULL, deadline, created_at, id)"
+    )
+    _record_queue_schema_version(conn, 7)
+
+
 def _ensure_schema(conn: sqlite3.Connection) -> None:
     """Run sequential queue migrations after rejecting future schemas."""
     with conn:
@@ -314,6 +327,9 @@ def _ensure_schema(conn: sqlite3.Connection) -> None:
         if current_version < 6:
             _migrate_queue_to_v6(conn)
             current_version = 6
+        if current_version < 7:
+            _migrate_queue_to_v7(conn)
+            current_version = 7
         if current_version != _QUEUE_SCHEMA_VERSION:
             raise RuntimeError(
                 f"Unsupported queue schema version {current_version}; "
@@ -361,8 +377,8 @@ def _insert_item(conn: sqlite3.Connection, item: QueueItem) -> None:
     conn.execute(
         "INSERT INTO queue_items "
         "(id, reference, payload, status, retry_count, created_at, claimed_by, claimed_at, "
-        "claim_token, transaction_id, available_at, fresh_attempt) "
-        "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+        "claim_token, transaction_id, available_at, fresh_attempt, priority, deadline) "
+        "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
         (
             item.id,
             item.reference,
@@ -376,6 +392,8 @@ def _insert_item(conn: sqlite3.Connection, item: QueueItem) -> None:
             item.transaction_id,
             available_at_text(item.available_at),
             1 if item.fresh_attempt else 0,
+            item.priority,
+            deadline_text(item.deadline),
         ),
     )
 
@@ -682,7 +700,7 @@ class SqliteQueue:
                 row = conn.execute(
                     "SELECT * FROM queue_items WHERE status = 'pending' "
                     "AND (available_at IS NULL OR available_at <= ?) "
-                    "ORDER BY created_at ASC, id ASC LIMIT 1", (now_text,),
+                    "ORDER BY priority DESC, deadline IS NULL, deadline, created_at ASC, id ASC LIMIT 1", (now_text,),
                 ).fetchone()
 
                 if row is None:

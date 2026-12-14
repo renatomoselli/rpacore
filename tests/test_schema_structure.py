@@ -22,7 +22,7 @@ from tests.test_queue_retry import legacy_database
 
 
 ENUMERATION_ANCHORS = {
-    "queue": {"queue_items.claim_token", "queue_items.available_at", "queue_items.fresh_attempt", "queue_poison_events"},
+    "queue": {"queue_items.claim_token", "queue_items.available_at", "queue_items.fresh_attempt", "queue_items.priority", "queue_items.deadline", "queue_poison_events"},
     "transactions": {"transaction_artifacts", "transactions.definition_identity"},
 }
 
@@ -93,9 +93,9 @@ def test_every_dropped_reference_object_is_detected(tmp_path: Path, component: S
     assert undetected == []
 
 
-def test_queue_reference_matches_hand_written_v6_oracle(tmp_path: Path) -> None:
+def test_queue_reference_matches_hand_written_v7_oracle(tmp_path: Path) -> None:
     db_path = tmp_path / "legacy.db"
-    legacy_database(db_path, 6)
+    legacy_database(db_path, 7)
 
     with closing(sqlite3.connect(db_path)) as connection:
         assert catalogue(connection) == _reference_structure("queue")
@@ -145,20 +145,20 @@ def test_reference_build_failure_is_runtime_error_and_not_cached(
 
 
 @pytest.mark.parametrize("_rq_id", [0], ids=["RQ-39"])
-def test_doctor_fails_v6_queue_missing_fresh_attempt(
+def test_doctor_fails_v7_queue_missing_priority_and_deadline(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, _rq_id: int
 ) -> None:
     db_path = tmp_path / "queue.db"
-    # A v5-shaped database (all v5 objects, no fresh_attempt) marked as v6.
-    legacy_database(db_path, 5)
+    # A v6-shaped database (all v6 objects, no priority/deadline) marked as v7.
+    legacy_database(db_path, 6)
     with closing(sqlite3.connect(db_path)) as connection, connection:
         connection.execute(
-            "UPDATE rpacore_schema_versions SET version = 6 WHERE component = 'queue'"
+            "UPDATE rpacore_schema_versions SET version = 7 WHERE component = 'queue'"
         )
-        assert "fresh_attempt" not in {
+        assert {"priority", "deadline"}.isdisjoint({
             row[0]
             for row in connection.execute("SELECT name FROM pragma_table_info('queue_items')")
-        }
+        })
         assert missing_schema_objects(connection, "queue") is True
     before = {p: p.read_bytes() for p in tmp_path.rglob("*") if p.is_file()}
     monkeypatch.chdir(tmp_path)

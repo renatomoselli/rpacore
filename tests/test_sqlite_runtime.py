@@ -750,7 +750,7 @@ def test_killed_queue_migration_leaves_pre_upgrade_file_and_migrates_on_reopen(
     with closing(sqlite3.connect(queue_path)) as connection:
         assert connection.execute(
             "SELECT version FROM rpacore_schema_versions WHERE component = 'queue'"
-        ).fetchone()[0] == 6
+        ).fetchone()[0] == 7
         assert connection.execute("PRAGMA journal_mode").fetchone()[0] == "delete"
 
 
