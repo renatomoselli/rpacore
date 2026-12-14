@@ -865,19 +865,7 @@ def _claimed_item_checkpoint(
 
     consume: Callable[[], None] | None = None
     if consume_owed:
-
-        def consume() -> None:
-            try:
-                getattr(queue, "consume_fresh_attempt")(
-                    item.id,
-                    claimed_by=item.claimed_by,
-                    claim_token=item.claim_token,
-                )
-            except (QueueLeaseLostError, TransactionFenceError, MemoryError):
-                raise
-            except Exception as error:
-                raise _CheckpointError(error, retry=True) from error
-
+        consume = lambda: _consume_fresh_attempt(queue, item)  # noqa: E731
     return _lease_first_checkpoint(
         heartbeat, renew, save, item_id=item.id, consume=consume
     )
@@ -1225,8 +1213,15 @@ def _transaction_for_queue_item(
     summary: QueueRunSummary,
     operation_lock: threading.RLock,
 ) -> tuple[Transaction, int, bool]:
+    """Return the attempt's transaction, its revision and whether a consume is owed.
+
+    A consume is owed when a flagged item comes from a custom provider that
+    offers ``consume_fresh_attempt``; ``SqliteQueue`` clears the flag in its
+    first fenced checkpoint commit instead.
+    """
+    fresh = bool(getattr(item, "fresh_attempt", False))
     if transaction_db_path is None:
-        if bool(getattr(item, "fresh_attempt", False)):
+        if fresh:
             _log_fresh_attempt_ignored(
                 log, item, worker_id=worker_id, reason="no transaction_db_path"
             )
@@ -1240,6 +1235,12 @@ def _transaction_for_queue_item(
         raise TransactionFenceError(
             f"Queue item {item.id!r} has no claim credential"
         )
+    consume_owed = (
+        fresh
+        and fencing_queue_db_path is None
+        and callable(getattr(queue, "consume_fresh_attempt", None))
+    )
+    honour_fresh = fresh and (fencing_queue_db_path is not None or consume_owed)
 
     if item.transaction_id:
         # User build errors and SQLite errors stay outside the binding guard:
@@ -1248,7 +1249,7 @@ def _transaction_for_queue_item(
         # wrapped as terminal binding errors.
         candidate = build_transaction(item)
         try:
-            transaction, recovered_revision = _load_bound_transaction_with_retries(
+            transaction, revision = _load_bound_transaction_with_retries(
                 item.transaction_id,
                 db_path=transaction_db_path,
                 log=log,
@@ -1256,29 +1257,13 @@ def _transaction_for_queue_item(
                 worker_id=worker_id,
                 clock=_clock_for_queue(queue),
             )
-            fresh = bool(getattr(item, "fresh_attempt", False))
-            consumable = isinstance(queue, SqliteQueue) or callable(
-                getattr(queue, "consume_fresh_attempt", None)
-            )
+            # A fresh attempt resets business-failed steps for this resume
+            # only; the attempt's own outcome keeps the configured policy.
             transaction = _prepare_resumed_transaction(
                 transaction,
                 candidate.steps,
-                retry_business_failures=(
-                    retry_business_failures or (fresh and consumable)
-                ),
+                retry_business_failures=retry_business_failures or honour_fresh,
                 definition_identity=candidate.definition_identity,
-            )
-            if fresh and not consumable:
-                _log_fresh_attempt_ignored(
-                    log,
-                    item,
-                    worker_id=worker_id,
-                    reason="provider has no consume_fresh_attempt",
-                )
-            return (
-                transaction,
-                recovered_revision,
-                fresh and consumable and not isinstance(queue, SqliteQueue),
             )
         except (
             KeyError,
@@ -1290,7 +1275,41 @@ def _transaction_for_queue_item(
                 f"Queue item {item.id!r} is bound to transaction "
                 f"{item.transaction_id!r}, but it cannot be resumed: {exc}"
             ) from exc
+    else:
+        transaction, revision = _save_initial_queue_transaction(
+            queue,
+            item,
+            build_transaction,
+            transaction_db_path=transaction_db_path,
+            fencing_queue_db_path=fencing_queue_db_path,
+            worker_id=worker_id,
+            log=log,
+            summary=summary,
+            operation_lock=operation_lock,
+        )
+    if fresh and not honour_fresh:
+        _log_fresh_attempt_ignored(
+            log,
+            item,
+            worker_id=worker_id,
+            reason="provider has no consume_fresh_attempt",
+        )
+    return transaction, revision, consume_owed
 
+
+def _save_initial_queue_transaction(
+    queue: QueueProvider,
+    item: QueueItem,
+    build_transaction: Callable[[QueueItem], Transaction],
+    *,
+    transaction_db_path: str,
+    fencing_queue_db_path: str | None,
+    worker_id: str,
+    log: logging.Logger,
+    summary: QueueRunSummary,
+    operation_lock: threading.RLock,
+) -> tuple[Transaction, int]:
+    """Build, persist and bind a new transaction for an unbound queue item."""
     transaction = build_transaction(item)
     _seed_transaction_state_from_payload(transaction, item, worker_id=worker_id, log=log)
     transaction.validate_for_execution()
@@ -1334,22 +1353,7 @@ def _transaction_for_queue_item(
         if fencing_queue_db_path is None:
             _bind_local_transaction(queue, item, transaction.id)
     item.transaction_id = transaction.id
-    fresh = bool(getattr(item, "fresh_attempt", False))
-    consumable = isinstance(queue, SqliteQueue) or callable(
-        getattr(queue, "consume_fresh_attempt", None)
-    )
-    if fresh and not consumable:
-        _log_fresh_attempt_ignored(
-            log,
-            item,
-            worker_id=worker_id,
-            reason="provider has no consume_fresh_attempt",
-        )
-    return (
-        transaction,
-        revision,
-        fresh and consumable and not isinstance(queue, SqliteQueue),
-    )
+    return transaction, revision
 
 
 def _bind_local_transaction(
@@ -1369,6 +1373,23 @@ def _bind_local_transaction(
             claim_token=item.claim_token,
         )
     except (QueueLeaseLostError, MemoryError):
+        raise
+    except Exception as error:
+        raise _CheckpointError(error, retry=True) from error
+
+
+def _consume_fresh_attempt(queue: QueueProvider, item: QueueItem) -> None:
+    """Ask a custom provider to clear the item's fresh-attempt flag for this claim.
+
+    Lease loss, fence errors and ``MemoryError`` propagate unchanged. Any other
+    provider error schedules a retry before any step starts; the steps are
+    already persisted pending, so the redelivery resumes the same way.
+    """
+    # Optional method: not part of the QueueProvider protocol.
+    consume = getattr(queue, "consume_fresh_attempt")
+    try:
+        consume(item.id, claimed_by=item.claimed_by, claim_token=item.claim_token)
+    except (QueueLeaseLostError, TransactionFenceError, MemoryError):
         raise
     except Exception as error:
         raise _CheckpointError(error, retry=True) from error

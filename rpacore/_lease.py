@@ -61,7 +61,11 @@ def _lease_first_checkpoint(
     item_id: str,
     consume: Callable[[], None] | None = None,
 ) -> Callable[[Transaction], None]:
-    """Return the custom-provider checkpoint: confirm the claim, then save."""
+    """Return the custom-provider checkpoint: confirm the claim, then save.
+
+    When ``consume`` is given, it runs once per attempt, under the operation
+    lock, right after the ``transaction_started`` save and before any step.
+    """
 
     consumed = False
 

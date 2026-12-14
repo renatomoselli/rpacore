@@ -411,6 +411,13 @@ def _close_attempt(
     )
 
 
+def _admin_reason(reason: object) -> str:
+    """Return the stripped administrative reason, refusing a blank or non-str one."""
+    if not isinstance(reason, str) or not reason.strip():
+        raise value_error("queue.admin.reason", "non-empty str", reason)
+    return reason.strip()
+
+
 def _record_admin_event(
     conn: sqlite3.Connection,
     *,
@@ -421,6 +428,7 @@ def _record_admin_event(
     new_status: QueueStatus | str,
     created_at: datetime,
 ) -> None:
+    """Append one audited administrative transition in the caller's transaction."""
     conn.execute(
         "INSERT INTO queue_admin_events "
         "(item_id, action, reason, previous_status, new_status, created_at) "
@@ -902,9 +910,12 @@ class SqliteQueue:
     def requeue(
         self, item_id: str, *, reason: str, reset_retries: bool = True
     ) -> None:
-        """Return a FAILED item to PENDING under its bound transaction, audited."""
-        if not isinstance(reason, str) or not reason.strip():
-            raise value_error("queue.admin.reason", "non-empty str", reason)
+        """Return a FAILED item to PENDING under its bound transaction, audited.
+
+        ``reset_retries=False`` keeps ``retry_count``. A bound item is flagged
+        ``fresh_attempt`` so its next resume re-runs business-failed steps once.
+        """
+        reason = _admin_reason(reason)
         now = self._clock.now_utc()
         conn = _connect(self.db_path)
         try:
@@ -945,7 +956,7 @@ class SqliteQueue:
                     conn,
                     item_id=item_id,
                     action="requeue",
-                    reason=reason.strip(),
+                    reason=reason,
                     previous_status=QueueStatus.FAILED,
                     new_status=QueueStatus.PENDING,
                     created_at=now,
@@ -961,8 +972,7 @@ class SqliteQueue:
         reason: str,
         retry: bool,
     ) -> None:
-        if not isinstance(reason, str) or not reason.strip():
-            raise value_error("queue.admin.reason", "non-empty str", reason)
+        reason = _admin_reason(reason)
         now = self._clock.now_utc()
         conn = _connect(self.db_path)
         try:
@@ -981,14 +991,15 @@ class SqliteQueue:
                 retry_count = int(row["retry_count"])
                 new_status = requested_status
                 if requested_status == QueueStatus.FAILED:
+                    if retry and retry_count + 1 > self.max_retries:
+                        # Raising inside the locked block rolls back: nothing is written.
+                        raise ValueError(
+                            f"Queue item {item_id!r} retry budget is exhausted "
+                            f"(retry_count {retry_count}, max_retries {self.max_retries}); "
+                            "use requeue to give it a fresh attempt"
+                        )
                     retry_count += 1
                     if retry:
-                        if retry_count > self.max_retries:
-                            raise ValueError(
-                                f"Queue item {item_id!r} retry budget is exhausted "
-                                f"({retry_count} of {self.max_retries}); "
-                                "use requeue to give it a fresh attempt"
-                            )
                         new_status = QueueStatus.PENDING
                 due = retry_available_at(now, retry_count, self.retry_delay, self.retry_backoff) if new_status == QueueStatus.PENDING else None
                 conn.execute(
@@ -1012,7 +1023,7 @@ class SqliteQueue:
                         if requested_status == QueueStatus.SUCCESSFUL
                         else "force_fail"
                     ),
-                    reason=reason.strip(),
+                    reason=reason,
                     previous_status=row["status"],
                     new_status=new_status,
                     created_at=now,

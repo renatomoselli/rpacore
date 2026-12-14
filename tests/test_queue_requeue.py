@@ -358,6 +358,8 @@ def test_force_fail_retry_past_budget_raises_and_writes_nothing(tmp_path, _rq_id
         queue.force_fail(failed.id, reason="try again", retry=True)
 
     assert "requeue" in str(excinfo.value)
+    # The message reports the stored count, not the refused increment.
+    assert "retry_count 2, max_retries 1" in str(excinfo.value)
     stored = queue.get_item(failed.id)
     assert stored == before
     assert stored.status is QueueStatus.FAILED

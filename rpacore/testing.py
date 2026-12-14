@@ -81,18 +81,22 @@ def _new_item(
     )
 
 
-def _claim_first(provider: QueueProvider, n: int, worker: str) -> _Claim:
-    """Add item ``n`` and claim it; a bad delivery is a ``claim`` violation."""
-
-    def broken(detail: str) -> _Violation:
-        return _Violation(detail, obligation="claim", label="first delivery")
-
-    item = _new_item(n)
+def _deliver_added(
+    provider: QueueProvider,
+    item: QueueItem,
+    worker: str,
+    *,
+    broken: Callable[[str], _Violation],
+    flagged: bool = False,
+) -> tuple[_Claim, QueueItem]:
+    """Add ``item`` and claim it as ``worker``; a bad delivery raises ``broken(detail)``."""
+    kind = "flagged" if flagged else "first"
     expected = (item.id, item.reference, dict(item.payload))
     provider.add(item)
     delivered = provider.next_item(worker)
     if delivered is None:
-        raise broken("next_item returned None for a pending item")
+        pending = "flagged pending" if flagged else "pending"
+        raise broken(f"next_item returned None for a {pending} item")
     actual = (
         getattr(delivered, "id", None),
         getattr(delivered, "reference", None),
@@ -105,10 +109,20 @@ def _claim_first(provider: QueueProvider, n: int, worker: str) -> _Claim:
         )
     token = getattr(delivered, "claim_token", None)
     if not isinstance(token, str) or not token:
-        raise broken("first delivery claim_token is not a non-empty str")
+        raise broken(f"{kind} delivery claim_token is not a non-empty str")
     if getattr(delivered, "transaction_id", ""):
-        raise broken("first delivery transaction_id is non-empty")
-    return _Claim(delivered.id, delivered.claimed_by, token)
+        raise broken(f"{kind} delivery transaction_id is non-empty")
+    return _Claim(delivered.id, delivered.claimed_by, token), delivered
+
+
+def _claim_first(provider: QueueProvider, n: int, worker: str) -> _Claim:
+    """Add item ``n`` and claim it; a bad delivery is a ``claim`` violation."""
+
+    def broken(detail: str) -> _Violation:
+        return _Violation(detail, obligation="claim", label="first delivery")
+
+    claim, _delivered = _deliver_added(provider, _new_item(n), worker, broken=broken)
+    return claim
 
 
 def _redeliver(
@@ -533,28 +547,13 @@ def _case_due_probe_delayed_item(provider: QueueProvider) -> None:
 
 def _claim_flagged(provider: QueueProvider) -> tuple[_Claim, QueueItem]:
     """Add a flagged item and claim it; the flag itself is judged by the caller."""
-    item = _new_item(1, fresh_attempt=True)
-    expected = (item.id, item.reference, dict(item.payload))
-    provider.add(item)
-    delivered = provider.next_item(_WORKER_A)
-    if delivered is None:
-        raise _Violation("next_item returned None for a flagged pending item")
-    actual = (
-        getattr(delivered, "id", None),
-        getattr(delivered, "reference", None),
-        getattr(delivered, "payload", None),
+    return _deliver_added(
+        provider,
+        _new_item(1, fresh_attempt=True),
+        _WORKER_A,
+        broken=_Violation,
+        flagged=True,
     )
-    if actual != expected:
-        raise _Violation(
-            "next_item delivered a different item than the one added "
-            "(id, reference or payload differs)"
-        )
-    token = getattr(delivered, "claim_token", None)
-    if not isinstance(token, str) or not token:
-        raise _Violation("flagged delivery claim_token is not a non-empty str")
-    if getattr(delivered, "transaction_id", ""):
-        raise _Violation("flagged delivery transaction_id is non-empty")
-    return _Claim(delivered.id, delivered.claimed_by, token), delivered
 
 
 def _consume_fresh(provider: QueueProvider, claim: _Claim) -> None:
