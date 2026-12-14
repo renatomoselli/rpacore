@@ -514,6 +514,7 @@ def test_pri_03_boundary_priorities_accepted(tmp_path, priority, method):
     assert queue.get_item("edge").priority == priority
 
 
+@pytest.mark.parametrize("method", ["add", "add_once"])
 @pytest.mark.parametrize(
     "value,error",
     [
@@ -524,7 +525,6 @@ def test_pri_03_boundary_priorities_accepted(tmp_path, priority, method):
     ],
     ids=["PRI-10-naive", "PRI-10-str", "PRI-10-int", "PRI-10-date"],
 )
-@pytest.mark.parametrize("method", ["add", "add_once"])
 def test_pri_10_invalid_deadline_rejected_and_nothing_stored(tmp_path, value, error, method):
     queue = queue_at(tmp_path)
 
