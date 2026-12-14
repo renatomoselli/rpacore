@@ -91,6 +91,11 @@ def row_to_item(
     if payload is None:
         payload = load_payload(row["payload"])
     available_at = parse_available_at(row["available_at"])
+    priority = row["priority"]
+    if isinstance(priority, bool) or not isinstance(priority, int):
+        raise type_error("queue.priority", "int", priority)
+    if not -100 <= priority <= 100:
+        raise value_error("queue.priority", "int between -100 and 100", priority)
     return QueueItem(
         id=row["id"],
         reference=row["reference"],
@@ -104,7 +109,7 @@ def row_to_item(
         transaction_id=row["transaction_id"],
         available_at=available_at,
         fresh_attempt=bool(row["fresh_attempt"]),
-        priority=int(row["priority"]),
+        priority=priority,
         deadline=parse_deadline(row["deadline"]),
     )
 

@@ -377,6 +377,8 @@ def _insert_item(conn: sqlite3.Connection, item: QueueItem) -> None:
         raise type_error("queue.priority", "int", item.priority)
     if not -100 <= item.priority <= 100:
         raise value_error("queue.priority", "int between -100 and 100", item.priority)
+    available_text = available_at_text(item.available_at)
+    deadline = deadline_text(item.deadline)
     validate_json_object(item.payload, path="queue item payload")
     conn.execute(
         "INSERT INTO queue_items "
@@ -394,10 +396,10 @@ def _insert_item(conn: sqlite3.Connection, item: QueueItem) -> None:
             item.claimed_at.isoformat() if item.claimed_at else None,
             item.claim_token,
             item.transaction_id,
-            available_at_text(item.available_at),
+            available_text,
             1 if item.fresh_attempt else 0,
             item.priority,
-            deadline_text(item.deadline),
+            deadline,
         ),
     )
 

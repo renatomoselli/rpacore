@@ -757,3 +757,26 @@ def test_pri_13_fields_preserved_through_terminal_transitions(tmp_path, _pri_id)
     stored = queue.get_item("exhausted")
     assert stored.status is QueueStatus.FAILED
     assert (stored.priority, stored.deadline) == (42, _DEADLINE)
+
+
+@pytest.mark.parametrize(
+    "stored,error",
+    [(500, ValueError), (1.9, TypeError), ("abc", TypeError)],
+    ids=["out-of-range", "float", "text"],
+)
+def test_stored_corrupt_priority_refused_on_read_and_claim(tmp_path, stored, error):
+    queue = queue_at(tmp_path)
+    queue.add(QueueItem(id="item-1", reference="job", payload={}, priority=3, deadline=_DEADLINE))
+    with closing(sqlite3.connect(queue.db_path)) as conn, conn:
+        conn.execute("UPDATE queue_items SET priority = ? WHERE id = 'item-1'", (stored,))
+
+    with pytest.raises(error, match=r"queue\.priority"):
+        queue.get_item("item-1")
+    with pytest.raises(error, match=r"queue\.priority"):
+        queue.next_item("worker")
+
+    with closing(sqlite3.connect(queue.db_path)) as conn:
+        assert conn.execute(
+            "SELECT status FROM queue_items WHERE id = 'item-1'"
+        ).fetchone()[0] == "pending"
+    assert queue.list_attempts() == []

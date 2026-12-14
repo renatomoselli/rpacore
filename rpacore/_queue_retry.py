@@ -61,12 +61,12 @@ def _parse_aware(raw: str | None, field: str, text) -> datetime | None:
 
 
 def parse_available_at(raw: str | None) -> datetime | None:
-    """Reject stored deadlines that cannot safely use UTC text comparisons."""
+    """Reject stored available_at values that cannot safely use UTC text comparisons."""
     return _parse_aware(raw, "queue.available_at", available_at_text)
 
 
 def parse_deadline(raw: str | None) -> datetime | None:
-    """Reject stored deadlines that cannot safely use UTC text comparisons."""
+    """Reject stored deadline values that cannot safely use UTC text comparisons."""
     return _parse_aware(raw, "queue.deadline", deadline_text)
 
 
