@@ -373,6 +373,10 @@ def _limit_offset_clause(*, limit: int | None, offset: int) -> tuple[str, list[i
 
 
 def _insert_item(conn: sqlite3.Connection, item: QueueItem) -> None:
+    if isinstance(item.priority, bool) or not isinstance(item.priority, int):
+        raise type_error("queue.priority", "int", item.priority)
+    if not -100 <= item.priority <= 100:
+        raise value_error("queue.priority", "int between -100 and 100", item.priority)
     validate_json_object(item.payload, path="queue item payload")
     conn.execute(
         "INSERT INTO queue_items "

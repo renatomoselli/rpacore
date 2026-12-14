@@ -3,12 +3,13 @@
 import json
 import sqlite3
 from contextlib import closing
-from datetime import datetime, timedelta, timezone
+from datetime import date, datetime, timedelta, timezone
 
 import pytest
 
 import rpacore.queue as queue_module
 from rpacore import QueueItem, QueueStatus, SqliteQueue, get_queue_item, query_queue_items
+from rpacore.cli import main
 from tests.test_queue_retry import STAMP, legacy_database, queue_at
 
 _DEADLINE = datetime(2026, 10, 28, 13, 30, 15, 123456, tzinfo=timezone.utc)
@@ -459,3 +460,300 @@ def test_poison_at_priority_head_quarantined_then_next_priority_claimed(tmp_path
     assert len(events) == 1 and events[0].item_id == "poison"
     remaining = queue.get_item("low")
     assert remaining.priority == 0 and remaining.deadline is None
+
+
+@pytest.mark.parametrize(
+    "priority",
+    [True, False, 1.5, "3", None],
+    ids=[
+        "PRI-02-bool-true",
+        "PRI-02-bool-false",
+        "PRI-02-float",
+        "PRI-02-str",
+        "PRI-02-none",
+    ],
+)
+@pytest.mark.parametrize("method", ["add", "add_once"])
+def test_pri_02_non_int_priority_rejected_and_nothing_stored(tmp_path, priority, method):
+    queue = queue_at(tmp_path)
+
+    with pytest.raises(TypeError, match=r"queue\.priority"):
+        getattr(queue, method)(
+            QueueItem(id="bad", reference="bad", payload={}, priority=priority)
+        )
+
+    assert queue.list_items() == []
+
+
+@pytest.mark.parametrize(
+    "priority", [-101, 101], ids=["PRI-03-below-range", "PRI-03-above-range"]
+)
+@pytest.mark.parametrize("method", ["add", "add_once"])
+def test_pri_03_out_of_range_priority_rejected_and_nothing_stored(tmp_path, priority, method):
+    queue = queue_at(tmp_path)
+
+    with pytest.raises(ValueError, match=r"queue\.priority"):
+        getattr(queue, method)(
+            QueueItem(id="bad", reference="bad", payload={}, priority=priority)
+        )
+
+    assert queue.list_items() == []
+
+
+@pytest.mark.parametrize(
+    "priority", [-100, 100], ids=["PRI-03-boundary-minus-100", "PRI-03-boundary-plus-100"]
+)
+@pytest.mark.parametrize("method", ["add", "add_once"])
+def test_pri_03_boundary_priorities_accepted(tmp_path, priority, method):
+    queue = queue_at(tmp_path)
+
+    getattr(queue, method)(
+        QueueItem(id="edge", reference="edge", payload={}, priority=priority)
+    )
+
+    assert queue.get_item("edge").priority == priority
+
+
+@pytest.mark.parametrize(
+    "value,error",
+    [
+        (STAMP.replace(tzinfo=None), ValueError),
+        ("2026-10-28T13:30:15+00:00", TypeError),
+        (123, TypeError),
+        (date(2026, 10, 28), TypeError),
+    ],
+    ids=["PRI-10-naive", "PRI-10-str", "PRI-10-int", "PRI-10-date"],
+)
+@pytest.mark.parametrize("method", ["add", "add_once"])
+def test_pri_10_invalid_deadline_rejected_and_nothing_stored(tmp_path, value, error, method):
+    queue = queue_at(tmp_path)
+
+    with pytest.raises(error, match=r"queue\.deadline"):
+        getattr(queue, method)(
+            QueueItem(id="bad", reference="bad", payload={}, deadline=value)
+        )
+
+    assert queue.list_items() == []
+
+
+@pytest.mark.parametrize("_pri_id", [0], ids=["PRI-07"])
+def test_pri_07_future_available_at_never_claimed_whatever_priority(tmp_path, _pri_id):
+    queue = queue_at(tmp_path)
+    due = STAMP + timedelta(minutes=5)
+    queue.add(QueueItem(
+        id="low", reference="l", payload={}, created_at=STAMP, priority=0,
+        deadline=_DEADLINE + timedelta(days=1),
+    ))
+    queue.add(QueueItem(
+        id="top", reference="t", payload={}, created_at=STAMP, priority=100,
+        deadline=_DEADLINE, available_at=due,
+    ))
+
+    first = queue.next_item("worker")
+    assert first is not None and first.id == "low"
+    top = queue.get_item("top")
+    assert top.status is QueueStatus.PENDING and top.available_at == due
+    assert top.priority == 100 and top.deadline == _DEADLINE
+
+    # Only the future item remains pending: nothing is eligible.
+    assert queue.next_item("worker") is None
+    queue._clock.now = due - timedelta(microseconds=1)
+    assert queue.next_item("worker") is None
+
+    queue._clock.now = due
+    claimed = queue.next_item("worker")
+    assert claimed is not None and claimed.id == "top"
+    assert claimed.priority == 100 and claimed.deadline == _DEADLINE
+    assert claimed.available_at is None
+
+
+@pytest.mark.parametrize("_pri_id", [0], ids=["PRI-13-fail-retry"])
+def test_pri_13_fields_preserved_through_fail_retry(tmp_path, _pri_id):
+    queue = queue_at(tmp_path)
+    queue.add(QueueItem(
+        id="item-1", reference="job", payload={}, created_at=STAMP,
+        priority=42, deadline=_DEADLINE,
+    ))
+    claimed = queue.next_item("worker")
+    assert claimed is not None
+    assert (claimed.priority, claimed.deadline) == (42, _DEADLINE)
+
+    queue.fail(
+        claimed.id, retry=True,
+        claimed_by=claimed.claimed_by, claim_token=claimed.claim_token,
+    )
+
+    stored = queue.get_item("item-1")
+    assert stored.status is QueueStatus.PENDING
+    assert (stored.priority, stored.deadline) == (42, _DEADLINE)
+
+
+@pytest.mark.parametrize("_pri_id", [0], ids=["PRI-13-stale-reclaim"])
+def test_pri_13_fields_preserved_through_stale_reclaim(tmp_path, _pri_id):
+    queue = queue_at(tmp_path, retry_delay=0)
+    queue.add(QueueItem(
+        id="item-1", reference="job", payload={}, created_at=STAMP,
+        priority=42, deadline=_DEADLINE,
+    ))
+    claimed = queue.next_item("worker")
+    assert claimed is not None
+    assert (claimed.priority, claimed.deadline) == (42, _DEADLINE)
+
+    # Past the default 30s lease; the reclaiming call reclaims and, with
+    # retry_delay=0, immediately reclaims it for the new worker.
+    queue._clock.now += timedelta(seconds=31)
+    reclaimed = queue.next_item("replacement")
+
+    assert reclaimed is not None and reclaimed.id == "item-1"
+    assert reclaimed.status is QueueStatus.IN_PROGRESS
+    assert (reclaimed.priority, reclaimed.deadline) == (42, _DEADLINE)
+    stored = queue.get_item("item-1")
+    assert (stored.priority, stored.deadline) == (42, _DEADLINE)
+
+
+@pytest.mark.parametrize("_pri_id", [0], ids=["PRI-13-requeue"])
+def test_pri_13_fields_preserved_through_requeue(tmp_path, _pri_id):
+    queue = queue_at(tmp_path)
+    queue.add(QueueItem(
+        id="item-1", reference="job", payload={}, created_at=STAMP,
+        priority=42, deadline=_DEADLINE,
+    ))
+    claimed = queue.next_item("worker")
+    assert claimed is not None
+    queue.fail(
+        claimed.id, retry=False,
+        claimed_by=claimed.claimed_by, claim_token=claimed.claim_token,
+    )
+    failed = queue.get_item("item-1")
+    assert failed.status is QueueStatus.FAILED
+    assert (failed.priority, failed.deadline) == (42, _DEADLINE)
+
+    queue.requeue("item-1", reason="operator retry")
+
+    stored = queue.get_item("item-1")
+    assert stored.status is QueueStatus.PENDING
+    assert (stored.priority, stored.deadline) == (42, _DEADLINE)
+
+
+@pytest.mark.parametrize("_pri_id", [0], ids=["PRI-13-force-fail-retry"])
+def test_pri_13_fields_preserved_through_force_fail_retry(tmp_path, _pri_id):
+    queue = queue_at(tmp_path)
+    queue.add(QueueItem(
+        id="item-1", reference="job", payload={}, created_at=STAMP,
+        priority=42, deadline=_DEADLINE,
+    ))
+    claimed = queue.next_item("worker")
+    assert claimed is not None
+    assert (claimed.priority, claimed.deadline) == (42, _DEADLINE)
+
+    queue.force_fail("item-1", reason="operator retry", retry=True)
+
+    stored = queue.get_item("item-1")
+    assert stored.status is QueueStatus.PENDING
+    assert (stored.priority, stored.deadline) == (42, _DEADLINE)
+
+
+@pytest.mark.parametrize("_pri_id", [0], ids=["PRI-16"])
+def test_pri_16_future_schema_version_refused_before_any_change(tmp_path, _pri_id):
+    path = tmp_path / "queue.db"
+    legacy_database(path, 7)
+    with closing(sqlite3.connect(path)) as conn, conn:
+        conn.execute(
+            "UPDATE rpacore_schema_versions SET version = 8 WHERE component = 'queue'"
+        )
+    before = path.read_bytes()
+
+    with pytest.raises(RuntimeError, match="Unsupported queue schema version 8"):
+        SqliteQueue({"db_path": str(path)})
+
+    assert path.read_bytes() == before
+
+
+@pytest.mark.parametrize("_pri_id", [0], ids=["PRI-17"])
+def test_pri_17_v6_inspection_refused_and_file_unchanged(tmp_path, capsys, _pri_id):
+    path = tmp_path / "queue.db"
+    legacy_database(path, 6)
+    before = {p.name: p.read_bytes() for p in tmp_path.iterdir() if p.is_file()}
+
+    with pytest.raises(RuntimeError, match="inspection does not migrate databases"):
+        get_queue_item(f"{0:032x}", str(path))
+    with pytest.raises(RuntimeError, match="inspection does not migrate databases"):
+        query_queue_items(str(path))
+
+    assert main(["queue", "list", "--db", str(path)]) == 1
+    result = capsys.readouterr()
+    assert result.out == ""
+    assert "RuntimeError" in result.err
+
+    assert {p.name: p.read_bytes() for p in tmp_path.iterdir() if p.is_file()} == before
+    assert sorted(p.name for p in tmp_path.iterdir()) == sorted(before)
+
+
+def test_add_once_duplicate_short_circuits_insert_validation(tmp_path):
+    # PRI-02/03/10 mandate SqliteQueue.add; add_once checks the duplicate
+    # before _insert_item validation, as it already did for payload checks.
+    queue = queue_at(tmp_path)
+    queue.add(QueueItem(id="original", reference="job", payload={}, priority=3, deadline=_DEADLINE))
+
+    assert queue.add_once(
+        QueueItem(id="copy", reference="job", payload={}, priority=True)
+    ) is False
+    assert queue.add_once(
+        QueueItem(id="copy", reference="job", payload={}, deadline=STAMP.replace(tzinfo=None))
+    ) is False
+
+    stored = queue.get_item("original")
+    assert (stored.priority, stored.deadline) == (3, _DEADLINE)
+    assert queue.get_item("copy") is None
+
+
+@pytest.mark.parametrize(
+    "priority,error",
+    [(True, TypeError), (101, ValueError)],
+    ids=["PRI-02-before-payload", "PRI-03-before-payload"],
+)
+def test_priority_validated_before_payload(tmp_path, priority, error):
+    queue = queue_at(tmp_path)
+
+    with pytest.raises(error, match=r"queue\.priority"):
+        queue.add(QueueItem(
+            id="bad", reference="bad", payload={"bad": object()}, priority=priority
+        ))
+
+    assert queue.list_items() == []
+
+
+@pytest.mark.parametrize("_pri_id", [0], ids=["PRI-13-terminal-transitions"])
+def test_pri_13_fields_preserved_through_terminal_transitions(tmp_path, _pri_id):
+    queue = queue_at(tmp_path, max_retries=0)
+    for item_id, priority in (("done", 44), ("forced", 43), ("exhausted", 42)):
+        queue.add(QueueItem(
+            id=item_id, reference=item_id, payload={}, created_at=STAMP,
+            priority=priority, deadline=_DEADLINE,
+        ))
+
+    claimed = queue.next_item("worker")
+    assert claimed is not None and claimed.id == "done"
+    queue.complete(
+        claimed.id, claimed_by=claimed.claimed_by, claim_token=claimed.claim_token
+    )
+    stored = queue.get_item("done")
+    assert stored.status is QueueStatus.SUCCESSFUL
+    assert (stored.priority, stored.deadline) == (44, _DEADLINE)
+
+    claimed = queue.next_item("worker")
+    assert claimed is not None and claimed.id == "forced"
+    queue.force_fail(claimed.id, reason="operator stop", retry=False)
+    stored = queue.get_item("forced")
+    assert stored.status is QueueStatus.FAILED
+    assert (stored.priority, stored.deadline) == (43, _DEADLINE)
+
+    claimed = queue.next_item("worker")
+    assert claimed is not None and claimed.id == "exhausted"
+    queue.fail(
+        claimed.id, retry=True,
+        claimed_by=claimed.claimed_by, claim_token=claimed.claim_token,
+    )
+    stored = queue.get_item("exhausted")
+    assert stored.status is QueueStatus.FAILED
+    assert (stored.priority, stored.deadline) == (42, _DEADLINE)
