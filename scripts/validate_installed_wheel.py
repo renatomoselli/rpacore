@@ -439,7 +439,7 @@ for command in ("list", "show", "attempts", "poison"):
         assert "payload-secret" not in result.stdout and claimed.claim_token not in result.stdout
         if json_flag:
             payload = json.loads(result.stdout)
-            assert payload["schema_version"] == 2 and payload["command"] == "queue:" + command
+            assert payload["schema_version"] == 3 and payload["command"] == "queue:" + command
             assert payload["item"] if command == "show" else payload["records"]
 assert {p: p.read_bytes() for p in root.glob("inspection-queue.db*")} == before_queue
 for arguments, expected_code in (
@@ -475,7 +475,7 @@ for command, item_id, selector, as_json in (
     assert applied.stderr == "", applied
     if as_json:
         assert json.loads(applied.stdout) == {
-            "schema_version": 2, "command": "queue:" + command, "item_id": item_id, "applied": True,
+            "schema_version": 3, "command": "queue:" + command, "item_id": item_id, "applied": True,
         }, applied
     else:
         assert applied.stdout == f"Administrative {command} applied for queue item {item_id!r}\n", applied

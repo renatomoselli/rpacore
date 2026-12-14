@@ -88,7 +88,7 @@ def test_override_preserves_data_and_audits_exact_transition(storage, capsys, co
         assert claim.claim_token not in result.out
     if as_json:
         assert json.loads(result.out) == {
-            "schema_version": 2, "command": f"queue:{command}", "item_id": ITEM_ID, "applied": True,
+            "schema_version": 3, "command": f"queue:{command}", "item_id": ITEM_ID, "applied": True,
         }
     else:
         assert command in result.out and ITEM_ID in result.out
@@ -289,7 +289,7 @@ def test_success_does_not_query_item_or_audit_after_override(storage, monkeypatc
     output = capsys.readouterr()
     assert not output.err
     assert json.loads(output.out) == {
-        "schema_version": 2, "command": f"queue:{command}", "item_id": ITEM_ID, "applied": True,
+        "schema_version": 3, "command": f"queue:{command}", "item_id": ITEM_ID, "applied": True,
     }
 
 
@@ -368,7 +368,7 @@ def test_requeue_json_acknowledgement_is_exactly_one_line(tmp_path, capsys, _rq_
     assert result.err == ""
     assert result.out == (
         f'{{"applied":true,"command":"queue:requeue",'
-        f'"item_id":"{failed.id}","schema_version":2}}\n'
+        f'"item_id":"{failed.id}","schema_version":3}}\n'
     )
     assert queue.get_item(failed.id).status is QueueStatus.PENDING
 

@@ -1,7 +1,9 @@
 """Operator selection, privacy, exit codes and buffered queue output."""
 
+import base64
 import json
 import sqlite3
+from datetime import datetime, timedelta, timezone
 
 import pytest
 
@@ -34,7 +36,7 @@ def test_empty_item_list_in_human_and_json_output(tmp_path, capsys):
         assert not result.err
         if json_flag:
             assert json.loads(result.out) == {
-                "schema_version": 2, "command": "queue:list", "limit": 100,
+                "schema_version": 3, "command": "queue:list", "limit": 100,
                 "records": [], "has_more": False, "next_cursor": None,
             }
         else:
@@ -54,7 +56,7 @@ def test_allowlisted_output_and_nonmutation(storage, capsys, command, as_json):
     assert {p: p.read_bytes() for p in storage.parent.iterdir() if p.is_file()} == before
     if as_json:
         data = json.loads(result.out)
-        assert data["schema_version"] == 2 and data["command"] == f"queue:{command[0]}"
+        assert data["schema_version"] == 3 and data["command"] == f"queue:{command[0]}"
         records = [data["item"]] if command[0] == "show" else data["records"]
         assert records  # In particular, an omitted --status means all items.
 
@@ -211,3 +213,204 @@ def test_later_decode_and_serialization_failures_are_buffered(storage, capsys, m
     assert main(args) == 1
     result = capsys.readouterr()
     assert not result.out and result.err and "serialization-secret" not in result.err
+
+
+_PRI_CREATED = datetime(2026, 10, 28, 12, 0, 0, tzinfo=timezone.utc)
+_PRI_DEADLINE = datetime(2026, 10, 28, 13, 30, 15, 123456, tzinfo=timezone.utc)
+_PRI_DEADLINE_ISO = "2026-10-28T13:30:15.123456+00:00"
+_PRI_WHOLE_DEADLINE = datetime(2026, 10, 28, 13, 30, 15, tzinfo=timezone.utc)
+_PRI_WHOLE_DEADLINE_ISO = "2026-10-28T13:30:15.000000+00:00"
+_ITEM_KEYS = {
+    "id", "reference", "status", "retry_count", "created_at", "claimed_at",
+    "claimed_by", "transaction_id", "available_at", "priority", "deadline",
+}
+
+
+def _pri_db(tmp_path):
+    path = tmp_path / "pri.db"
+    queue = SqliteQueue({"db_path": str(path)})
+    queue.add(QueueItem(
+        id="dated", reference="dated", payload={}, created_at=_PRI_CREATED,
+        priority=7, deadline=_PRI_DEADLINE,
+    ))
+    queue.add(QueueItem(
+        id="undated", reference="undated", payload={},
+        created_at=_PRI_CREATED + timedelta(seconds=1), priority=-2,
+    ))
+    queue.add(QueueItem(
+        id="whole", reference="whole", payload={},
+        created_at=_PRI_CREATED + timedelta(seconds=2), priority=1,
+        deadline=_PRI_WHOLE_DEADLINE,
+    ))
+    with sqlite3.connect(path) as conn:
+        conn.execute(
+            "INSERT INTO queue_attempts (item_id, claim_token, claimed_by, started_at) VALUES (?, ?, ?, ?)",
+            ("dated", "token-secret", "fixture-worker", _PRI_CREATED.isoformat()),
+        )
+        conn.execute(
+            "INSERT INTO queue_poison_events (item_id, error_type, created_at) VALUES (?, ?, ?)",
+            ("dated", "JSONDecodeError", _PRI_CREATED.isoformat()),
+        )
+    return path
+
+
+def _cli_json(capsys, *args):
+    assert main(list(args)) == 0
+    result = capsys.readouterr()
+    assert not result.err
+    return json.loads(result.out)
+
+
+@pytest.mark.parametrize("_pri_id", [0], ids=["PRI-18"])
+def test_pri_18_json_projection_has_priority_and_deadline(tmp_path, capsys, _pri_id):
+    path = _pri_db(tmp_path)
+
+    shown = _cli_json(capsys, "queue", "show", "dated", "--db", str(path), "--json")
+    assert shown["item"]["priority"] == 7 and type(shown["item"]["priority"]) is int
+    assert shown["item"]["deadline"] == _PRI_DEADLINE_ISO
+
+    listed = _cli_json(capsys, "queue", "list", "--db", str(path), "--json")
+    by_id = {record["id"]: record for record in listed["records"]}
+    assert by_id["dated"]["priority"] == 7
+    assert by_id["dated"]["deadline"] == _PRI_DEADLINE_ISO
+    assert by_id["undated"]["priority"] == -2
+    assert by_id["undated"]["deadline"] is None
+    assert by_id["whole"]["priority"] == 1
+    assert by_id["whole"]["deadline"] == _PRI_WHOLE_DEADLINE_ISO
+
+    shown_whole = _cli_json(capsys, "queue", "show", "whole", "--db", str(path), "--json")
+    assert shown_whole["item"]["deadline"] == _PRI_WHOLE_DEADLINE_ISO
+
+
+@pytest.mark.parametrize(
+    "command", ["list", "show", "attempts", "poison", "complete", "fail"],
+    ids=[f"PRI-19-{command}" for command in ("list", "show", "attempts", "poison", "complete", "fail")],
+)
+def test_pri_19_every_queue_json_command_is_schema_3(tmp_path, capsys, command):
+    path = _pri_db(tmp_path)
+    if command in ("complete", "fail"):
+        payload = _cli_json(capsys, "queue", command, "undated", "--db", str(path),
+                             "--reason", "operator verified outcome", "--confirm", "--json")
+        assert payload == {
+            "schema_version": 3, "command": f"queue:{command}",
+            "item_id": "undated", "applied": True,
+        }
+        return
+
+    selector = ["dated"] if command == "show" else []
+    payload = _cli_json(capsys, "queue", command, *selector, "--db", str(path), "--json")
+    assert payload["schema_version"] == 3
+    if command == "show":
+        assert set(payload["item"]) == _ITEM_KEYS
+    elif command == "list":
+        assert payload["records"] and all(set(record) == _ITEM_KEYS for record in payload["records"])
+    elif command == "attempts":
+        assert [set(record) for record in payload["records"]] == [
+            {"sequence", "item_id", "claimed_by", "started_at", "finished_at", "outcome"}
+        ]
+    else:
+        assert [set(record) for record in payload["records"]] == [
+            {"sequence", "item_id", "error_type", "created_at"}
+        ]
+
+
+@pytest.mark.parametrize("_pri_id", [0], ids=["PRI-20"])
+def test_pri_20_human_output_shows_priority_and_deadline(tmp_path, capsys, _pri_id):
+    path = _pri_db(tmp_path)
+
+    assert main(["queue", "show", "dated", "--db", str(path)]) == 0
+    shown = capsys.readouterr().out
+    assert "Priority:      7" in shown
+    assert f"Deadline:      {_PRI_DEADLINE_ISO}" in shown
+
+    assert main(["queue", "show", "undated", "--db", str(path)]) == 0
+    shown = capsys.readouterr().out
+    assert "Priority:      -2" in shown
+    assert "Deadline:      (none)" in shown
+
+    assert main(["queue", "list", "--db", str(path)]) == 0
+    lines = {line.split()[0]: line for line in capsys.readouterr().out.splitlines()
+             if line.split()[:1] in (["dated"], ["undated"], ["whole"])}
+    assert "priority=7" in lines["dated"] and f"deadline={_PRI_DEADLINE_ISO}" in lines["dated"]
+    assert "priority=-2" in lines["undated"] and "deadline=(none)" in lines["undated"]
+    assert "priority=1" in lines["whole"]
+    assert "deadline=2026-10-28T13:30:15+00:00" in lines["whole"]
+
+
+@pytest.mark.parametrize("_pri_id", [0], ids=["PRI-20-claimed"])
+def test_pri_20_human_output_for_claimed_item(tmp_path, capsys, _pri_id):
+    path = tmp_path / "pri-claimed.db"
+    queue = SqliteQueue({"db_path": str(path)})
+    queue.add(QueueItem(
+        id="claimed", reference="claimed", payload={}, created_at=_PRI_CREATED,
+        priority=9, deadline=_PRI_WHOLE_DEADLINE,
+    ))
+    claimed = queue.next_item("fixture-worker")
+    assert claimed is not None and claimed.status.name == "IN_PROGRESS"
+
+    assert main(["queue", "show", "claimed", "--db", str(path)]) == 0
+    shown = capsys.readouterr().out
+    assert "Status:        in_progress" in shown
+    assert "Claimed by:    fixture-worker" in shown
+    assert "Priority:      9" in shown
+    assert "Deadline:      2026-10-28T13:30:15+00:00" in shown
+
+    assert main(["queue", "list", "--db", str(path)]) == 0
+    listed = capsys.readouterr().out
+    assert "priority=9" in listed and "deadline=2026-10-28T13:30:15+00:00" in listed
+
+
+@pytest.mark.parametrize("_pri_id", [0], ids=["PRI-21"])
+def test_pri_21_schema_2_era_cursor_still_pages_in_creation_order(tmp_path, capsys, _pri_id):
+    path = tmp_path / "pri-cursor.db"
+    queue = SqliteQueue({"db_path": str(path)})
+    # Insertion and priority order both differ from (created_at, id) order.
+    for item_id, offset, priority in (("third", 2, 100), ("first", 0, 0), ("second", 1, 50)):
+        queue.add(QueueItem(
+            id=item_id, reference=item_id, payload={},
+            created_at=_PRI_CREATED + timedelta(seconds=offset), priority=priority,
+        ))
+
+    first = _cli_json(capsys, "queue", "list", "--db", str(path), "--limit", "1", "--json")
+    assert first["schema_version"] == 3
+    assert [record["id"] for record in first["records"]] == ["first"] and first["has_more"]
+    cursor_payload = json.loads(base64.urlsafe_b64decode(
+        first["next_cursor"] + "=" * (-len(first["next_cursor"]) % 4)))
+    assert cursor_payload["version"] == 1
+
+    seen = ["first"]
+    cursor = first["next_cursor"]
+    while cursor is not None:
+        page = _cli_json(capsys, "queue", "list", "--db", str(path), "--limit", "1",
+                          "--cursor", cursor, "--json")
+        assert page["schema_version"] == 3
+        seen.extend(record["id"] for record in page["records"])
+        cursor = page["next_cursor"]
+    assert seen == ["first", "second", "third"]
+
+
+# Cursor minted by the schema-2-era encoder for position
+# (created_at="2026-10-28T12:00:00+00:00", id="first") of the unfiltered list.
+_PRI_LITERAL_CURSOR = (
+    "eyJmaWx0ZXJzIjoiYjY0ZTgxM2Q3MDNhODBhYzk3ODgwNDBjZGY3YTNkN2ViZTFhYTAxZGFhNGIwYWNhY2U0YzdlZTQzMTVmZjhhMCIs"
+    "ImtpbmQiOiJxdWV1ZV9pdGVtcyIsInBvc2l0aW9uIjp7ImNyZWF0ZWRfYXQiOiIyMDI2LTEwLTI4VDEyOjAwOjAwKzAwOjAwIiwiaWQiOiJmaXJzdCJ9"
+    "LCJ2ZXJzaW9uIjoxfQ"
+)
+
+
+@pytest.mark.parametrize("_pri_id", [0], ids=["PRI-21-literal-cursor"])
+def test_pri_21_literal_preexisting_cursor_accepted(tmp_path, capsys, _pri_id):
+    path = tmp_path / "pri-literal.db"
+    queue = SqliteQueue({"db_path": str(path)})
+    for item_id, offset, priority in (("third", 2, 100), ("first", 0, 0), ("second", 1, 50)):
+        queue.add(QueueItem(
+            id=item_id, reference=item_id, payload={},
+            created_at=_PRI_CREATED + timedelta(seconds=offset), priority=priority,
+        ))
+
+    page = _cli_json(capsys, "queue", "list", "--db", str(path),
+                     "--cursor", _PRI_LITERAL_CURSOR, "--json")
+
+    assert page["schema_version"] == 3
+    assert [record["id"] for record in page["records"]] == ["second", "third"]
+    assert page["has_more"] is False and page["next_cursor"] is None

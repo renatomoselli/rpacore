@@ -32,7 +32,7 @@ from rpacore.queue import QueueAttempt, QueueItem, QueuePoisonEvent, QueueStatus
 SUCCESS = 0
 EXECUTION_ERROR = 1
 USAGE_ERROR = 2
-CLI_QUEUE_FORMAT_VERSION = 2
+CLI_QUEUE_FORMAT_VERSION = 3
 CONFIG_NAME = "config.toml"
 STATUS_VOCABULARY = tuple(status.value for status in QueueStatus)
 
@@ -159,6 +159,8 @@ def _item_projection(item: QueueItem) -> dict[str, object]:
         "claimed_by": item.claimed_by,
         "transaction_id": item.transaction_id,
         "available_at": None if item.available_at is None else item.available_at.isoformat(timespec="microseconds"),
+        "priority": item.priority,
+        "deadline": None if item.deadline is None else item.deadline.isoformat(timespec="microseconds"),
     }
 
 
@@ -193,6 +195,8 @@ def _item_lines(item: QueueItem) -> list[str]:
         f"Claimed at:    {_optional_timestamp(item.claimed_at)}",
         f"Transaction:   {item.transaction_id or '(unbound)'}",
         f"Available at:  {_optional_timestamp(item.available_at)}",
+        f"Priority:      {item.priority}",
+        f"Deadline:      {_optional_timestamp(item.deadline)}",
     ]
 
 
@@ -207,6 +211,7 @@ def _item_page_lines(
             f"{item.id}  {item.status.value}  retries={item.retry_count}  "
             f"created={item.created_at.isoformat()}  reference={item.reference}"
             f"  available_at={_optional_timestamp(item.available_at)}"
+            f"  priority={item.priority}  deadline={_optional_timestamp(item.deadline)}"
         )
     lines.extend(_continuation_lines(has_more=has_more, next_cursor=next_cursor))
     return lines

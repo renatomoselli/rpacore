@@ -300,7 +300,7 @@ def test_inspection_exposes_due_without_mutation(tmp_path, capsys):
             assert "2026-10-28T12:00:01" in output.out
             if flags:
                 record = json.loads(output.out)
-                assert record["schema_version"] == 2
+                assert record["schema_version"] == 3
                 item = record["item"] if command[0] == "show" else record["records"][0]
                 assert item["available_at"] == "2026-10-28T12:00:01.000000+00:00"
     assert {p.name: p.read_bytes() for p in tmp_path.iterdir()} == before

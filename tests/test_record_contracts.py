@@ -166,18 +166,19 @@ def test_cli_list_and_show_v3_fixtures_match_live_output(tmp_path: Path, capsys:
     assert json.loads(capsys.readouterr().out) == _json_fixture("cli-transaction-show-v3.json")
 
 
-def test_queue_v2_fixtures_match_all_live_commands(tmp_path: Path, capsys: pytest.CaptureFixture[str]) -> None:
+def test_queue_v3_fixtures_match_all_live_commands(tmp_path: Path, capsys: pytest.CaptureFixture[str]) -> None:
     db_path = tmp_path / "queue.db"
     stamp = datetime(2026, 10, 22, 12, tzinfo=timezone.utc)
     SqliteQueue({"db_path": str(db_path)}).add(QueueItem(
         id="queue-fixture", reference="fixture", payload={"secret": "payload-secret"},
         status=QueueStatus.IN_PROGRESS, retry_count=1, created_at=stamp,
         claimed_at=stamp, claimed_by="fixture-worker", claim_token="token-secret",
-        transaction_id="transaction-fixture",
+        transaction_id="transaction-fixture", priority=9,
+        deadline=datetime(2026, 10, 22, 13, tzinfo=timezone.utc),
     ))
     SqliteQueue({"db_path": str(db_path)}).add(QueueItem(
         id="queue-delayed", reference="fixture-delayed", payload={},
-        created_at=stamp + timedelta(seconds=1),
+        created_at=stamp + timedelta(seconds=1), priority=-3,
         available_at=stamp + timedelta(seconds=2),
     ))
     with sqlite3.connect(db_path) as conn:
@@ -195,16 +196,20 @@ def test_queue_v2_fixtures_match_all_live_commands(tmp_path: Path, capsys: pytes
         assert cli_module.main(["queue", command, *selector, "--db", str(db_path), "--json"]) == 0
         output = capsys.readouterr()
         assert not output.err
-        assert json.loads(output.out) == _json_fixture(f"cli-queue-{command}-v2.json")
+        assert json.loads(output.out) == _json_fixture(f"cli-queue-{command}-v3.json")
         historical = _json_fixture(f"cli-queue-{command}-v1.json")
         assert historical["schema_version"] == 1
         old_items = [historical["item"]] if command == "show" else historical.get("records", [])
         assert all("available_at" not in item for item in old_items)
+        previous = _json_fixture(f"cli-queue-{command}-v2.json")
+        assert previous["schema_version"] == 2
+        previous_items = [previous["item"]] if command == "show" else previous.get("records", [])
+        assert all("priority" not in item and "deadline" not in item for item in previous_items)
         assert db_path.read_bytes() == before
 
 
 @pytest.mark.parametrize("command", ["complete", "fail"])
-def test_queue_admin_v2_fixtures_match_live_output(tmp_path: Path, capsys: pytest.CaptureFixture[str], command: str) -> None:
+def test_queue_admin_v3_fixtures_match_live_output(tmp_path: Path, capsys: pytest.CaptureFixture[str], command: str) -> None:
     db_path = tmp_path / "queue.db"
     SqliteQueue({"db_path": str(db_path)}).add(QueueItem(id="queue-fixture", reference="fixture", payload={}))
     assert cli_module.main([
@@ -213,7 +218,8 @@ def test_queue_admin_v2_fixtures_match_live_output(tmp_path: Path, capsys: pytes
     ]) == 0
     output = capsys.readouterr()
     assert not output.err
-    assert json.loads(output.out) == _json_fixture(f"cli-queue-{command}-v2.json")
+    assert json.loads(output.out) == _json_fixture(f"cli-queue-{command}-v3.json")
+    assert _json_fixture(f"cli-queue-{command}-v2.json")["schema_version"] == 2
 
 
 def test_export_v2_fixtures_match_live_output(capsys: pytest.CaptureFixture[str]) -> None:
