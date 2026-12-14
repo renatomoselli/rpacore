@@ -1085,9 +1085,11 @@ Selected `available_at` values are validated before claiming or quarantining
 the item, and the write is fenced to the same stored value that was validated.
 Noncanonical stored `available_at` UTC text raises `ValueError` without erasing
 that item's `available_at` or recording a claim/quarantine event. The same rule
-applies to the new `deadline`: a noncanonical stored deadline on the selected
-item raises `ValueError` naming `queue.deadline` and makes the claim raise until
-the stored value is repaired, leaving the item unchanged. Inspect and repair
+applies to `deadline` and `priority`: a noncanonical stored deadline on the
+selected item raises `ValueError` naming `queue.deadline`, and a stored priority
+that is not an integer from -100 to 100 raises naming `queue.priority`; either
+makes the claim raise until the stored value is repaired, leaving the item
+unchanged. Inspect and repair
 externally edited storage offline; queue operations do not silently normalize it.
 
 `run_queue_loop()` drains currently eligible work and returns normally when

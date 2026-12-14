@@ -420,8 +420,8 @@ after every dated item at the same priority, then to the earliest `created_at`,
 then to the lowest `id`. A queue in which every pending item has priority 0 and
 no deadline therefore claims in the same `(created_at, id)` order as before.
 `priority` and `deadline` persist in queue schema v7. `run_queue_loop()` still
-drains once and can
-return with delayed pending work; schedule a later invocation to process it.
+drains once and can return with delayed pending work; schedule a later
+invocation to process it.
 The queue clock is UTC wall time, so clock adjustments affect eligibility. This
 adds no exactly-once guarantee and does not change Engine retry behavior.
 Stored `available_at` and `deadline` values must use canonical UTC text with six

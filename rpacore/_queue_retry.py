@@ -1,4 +1,4 @@
-"""Queue delivery timing, independent from Engine's in-claim retry policy."""
+"""Queue delivery timing and claim-order values, independent from Engine's in-claim retry policy."""
 
 from __future__ import annotations
 
@@ -9,6 +9,8 @@ from rpacore._validation import type_error, value_error
 
 
 MAX_RETRY_DELAY = 86_400.0
+_MIN_PRIORITY = -100
+_MAX_PRIORITY = 100
 
 
 def retry_policy(config: dict[str, object]) -> tuple[float, float]:
@@ -47,29 +49,38 @@ def deadline_text(value: datetime | None) -> str | None:
     return _aware_text(value, "queue.deadline")
 
 
-def _parse_aware(raw: str | None, field: str, text) -> datetime | None:
+def _parse_aware(raw: object, field: str) -> datetime | None:
+    """Return a stored timestamp only when it is exactly its canonical UTC text."""
     if raw is None:
-        value = None
-    elif not isinstance(raw, str):
-        raise ValueError(f"{field} must use canonical UTC microseconds")
-    else:
+        return None
+    if isinstance(raw, str):
         try:
             value = datetime.fromisoformat(raw)
         except ValueError:
-            raise ValueError(f"{field} must use canonical UTC microseconds") from None
-    if text(value) != raw:
-        raise ValueError(f"{field} must use canonical UTC microseconds")
-    return value
+            pass
+        else:
+            if value.utcoffset() is not None and _aware_text(value, field) == raw:
+                return value
+    raise ValueError(f"{field} must use canonical UTC microseconds")
 
 
 def parse_available_at(raw: str | None) -> datetime | None:
     """Reject stored available_at values that cannot safely use UTC text comparisons."""
-    return _parse_aware(raw, "queue.available_at", available_at_text)
+    return _parse_aware(raw, "queue.available_at")
 
 
 def parse_deadline(raw: str | None) -> datetime | None:
     """Reject stored deadline values that cannot safely use UTC text comparisons."""
-    return _parse_aware(raw, "queue.deadline", deadline_text)
+    return _parse_aware(raw, "queue.deadline")
+
+
+def checked_priority(value: object) -> int:
+    """Return a claim priority, refusing bools, non-ints and values outside -100..100."""
+    if isinstance(value, bool) or not isinstance(value, int):
+        raise type_error("queue.priority", "int", value)
+    if not _MIN_PRIORITY <= value <= _MAX_PRIORITY:
+        raise value_error("queue.priority", f"int between {_MIN_PRIORITY} and {_MAX_PRIORITY}", value)
+    return value
 
 
 def retry_available_at(

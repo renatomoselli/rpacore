@@ -782,6 +782,23 @@ def test_stored_corrupt_priority_refused_on_read_and_claim(tmp_path, stored, err
     assert queue.list_attempts() == []
 
 
+def test_stored_corrupt_priority_refused_before_poison_quarantine(tmp_path):
+    queue = queue_at(tmp_path)
+    queue.add(QueueItem(id="item-1", reference="job", payload={}, priority=3))
+    with closing(sqlite3.connect(queue.db_path)) as conn, conn:
+        conn.execute("UPDATE queue_items SET priority = 'abc', payload = 'not-json' WHERE id = 'item-1'")
+
+    with pytest.raises(TypeError, match=r"queue\.priority"):
+        queue.next_item("worker")
+
+    with closing(sqlite3.connect(queue.db_path)) as conn:
+        assert conn.execute(
+            "SELECT status, priority, payload FROM queue_items WHERE id = 'item-1'"
+        ).fetchone() == ("pending", "abc", "not-json")
+    assert queue.list_attempts() == []
+    assert queue.list_poison_events() == []
+
+
 @pytest.mark.parametrize(
     "poison", [False, True], ids=["PRI-04-stale-priority", "PRI-04-stale-priority-poison"]
 )

@@ -1,4 +1,4 @@
-"""Queue — SQLite-backed FIFO work queue with atomic claiming."""
+"""Queue — SQLite-backed, priority-ordered work queue with atomic claiming."""
 
 from __future__ import annotations
 
@@ -13,7 +13,15 @@ from typing import Iterable, Protocol, runtime_checkable
 
 from rpacore._clock import _Clock, _SYSTEM_CLOCK
 from rpacore._json_state import JsonStateError, validate_json_object
-from rpacore._queue_retry import available_at_text, deadline_text, parse_available_at, parse_deadline, retry_available_at, retry_policy
+from rpacore._queue_retry import (
+    available_at_text,
+    checked_priority,
+    deadline_text,
+    parse_available_at,
+    parse_deadline,
+    retry_available_at,
+    retry_policy,
+)
 from rpacore._queue_read import (
     ATTEMPT_SELECT,
     ATTEMPT_ORDER,
@@ -372,11 +380,28 @@ def _limit_offset_clause(*, limit: int | None, offset: int) -> tuple[str, list[i
     return " LIMIT ? OFFSET ?", [limit, offset]
 
 
+# Claim selection: eligible pending items by priority, deadline (none last),
+# creation time and id. idx_queue_items_claim_order (schema v7) serves it.
+_CLAIM_SELECT = (
+    "SELECT * FROM queue_items WHERE status = 'pending' "
+    "AND (available_at IS NULL OR available_at <= ?) "
+    "ORDER BY priority DESC, deadline IS NULL, deadline, created_at ASC, id ASC LIMIT 1"
+)
+# A claim or quarantine write applies only while the selected row is still
+# pending, due, and holds the validated available_at, deadline and priority.
+_SELECTED_ROW_FENCE = (
+    "WHERE id = ? AND status = 'pending' "
+    "AND available_at IS ? AND deadline IS ? AND priority = ? "
+    "AND (available_at IS NULL OR available_at <= ?)"
+)
+
+
+def _selected_row_fence_params(row: sqlite3.Row, now: datetime) -> tuple[object, ...]:
+    return (row["id"], row["available_at"], row["deadline"], row["priority"], available_at_text(now))
+
+
 def _insert_item(conn: sqlite3.Connection, item: QueueItem) -> None:
-    if isinstance(item.priority, bool) or not isinstance(item.priority, int):
-        raise type_error("queue.priority", "int", item.priority)
-    if not -100 <= item.priority <= 100:
-        raise value_error("queue.priority", "int between -100 and 100", item.priority)
+    priority = checked_priority(item.priority)
     available_text = available_at_text(item.available_at)
     deadline = deadline_text(item.deadline)
     validate_json_object(item.payload, path="queue item payload")
@@ -398,7 +423,7 @@ def _insert_item(conn: sqlite3.Connection, item: QueueItem) -> None:
             item.transaction_id,
             available_text,
             1 if item.fresh_attempt else 0,
-            item.priority,
+            priority,
             deadline,
         ),
     )
@@ -703,17 +728,15 @@ class SqliteQueue:
                 # Validate outside the write lock. A guarded UPDATE below keeps
                 # claiming atomic when multiple workers race for the same row.
                 now_text = available_at_text(self._clock.now_utc())
-                row = conn.execute(
-                    "SELECT * FROM queue_items WHERE status = 'pending' "
-                    "AND (available_at IS NULL OR available_at <= ?) "
-                    "ORDER BY priority DESC, deadline IS NULL, deadline, created_at ASC, id ASC LIMIT 1", (now_text,),
-                ).fetchone()
+                row = conn.execute(_CLAIM_SELECT, (now_text,)).fetchone()
 
                 if row is None:
                     return None
 
+                # Refuse corrupt ordering fields before any claim or quarantine write.
                 parse_available_at(row["available_at"])
                 parse_deadline(row["deadline"])
+                checked_priority(row["priority"])
                 try:
                     payload = load_payload(row["payload"])
                 except (json.JSONDecodeError, JsonStateError) as exc:
@@ -722,10 +745,8 @@ class SqliteQueue:
                     result = conn.execute(
                         "UPDATE queue_items SET status = 'failed', claimed_by = '', "
                         "claimed_at = NULL, claim_token = '', available_at = NULL "
-                        "WHERE id = ? AND status = 'pending' "
-                        "AND available_at IS ? AND deadline IS ? AND priority = ? "
-                        "AND (available_at IS NULL OR available_at <= ?)",
-                        (row["id"], row["available_at"], row["deadline"], row["priority"], available_at_text(self._clock.now_utc())),
+                        + _SELECTED_ROW_FENCE,
+                        _selected_row_fence_params(row, self._clock.now_utc()),
                     )
                     if result.rowcount == 1:
                         _record_poison_event(
@@ -745,10 +766,8 @@ class SqliteQueue:
                 result = conn.execute(
                     "UPDATE queue_items SET status = 'in_progress', claimed_by = ?, claimed_at = ?, "
                     "claim_token = ?, available_at = NULL "
-                    "WHERE id = ? AND status = 'pending' "
-                    "AND available_at IS ? AND deadline IS ? AND priority = ? "
-                    "AND (available_at IS NULL OR available_at <= ?)",
-                    (worker_id, now.isoformat(), claim_token, row["id"], row["available_at"], row["deadline"], row["priority"], available_at_text(now)),
+                    + _SELECTED_ROW_FENCE,
+                    (worker_id, now.isoformat(), claim_token, *_selected_row_fence_params(row, now)),
                 )
                 if result.rowcount != 1:
                     conn.execute("COMMIT")

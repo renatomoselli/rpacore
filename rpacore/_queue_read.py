@@ -19,7 +19,7 @@ from datetime import datetime
 from typing import TYPE_CHECKING, Generic, TypeVar
 
 from rpacore._json_state import validate_json_object
-from rpacore._queue_retry import parse_available_at, parse_deadline
+from rpacore._queue_retry import checked_priority, parse_available_at, parse_deadline
 from rpacore._sqlite import (
     QUEUE_SCHEMA_VERSION,
     connect_sqlite,
@@ -90,12 +90,6 @@ def row_to_item(
         claimed_at = datetime.fromisoformat(row["claimed_at"])
     if payload is None:
         payload = load_payload(row["payload"])
-    available_at = parse_available_at(row["available_at"])
-    priority = row["priority"]
-    if isinstance(priority, bool) or not isinstance(priority, int):
-        raise type_error("queue.priority", "int", priority)
-    if not -100 <= priority <= 100:
-        raise value_error("queue.priority", "int between -100 and 100", priority)
     return QueueItem(
         id=row["id"],
         reference=row["reference"],
@@ -107,9 +101,9 @@ def row_to_item(
         claimed_at=claimed_at,
         claim_token=row["claim_token"],
         transaction_id=row["transaction_id"],
-        available_at=available_at,
+        available_at=parse_available_at(row["available_at"]),
         fresh_attempt=bool(row["fresh_attempt"]),
-        priority=priority,
+        priority=checked_priority(row["priority"]),
         deadline=parse_deadline(row["deadline"]),
     )
 

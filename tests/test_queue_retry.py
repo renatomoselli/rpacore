@@ -847,7 +847,7 @@ def test_retry_after_denied_statement_matches_never_failed_upgrade(tmp_path, ver
     assert _schema_shape(retried) == canonical_v7_schema
 
 
-_STEP_BOUNDARIES = [(version, target) for version in range(5) for target in range(version + 1, 8)]
+_STEP_BOUNDARIES = [(version, target) for version in range(7) for target in range(version + 1, 8)]
 
 
 @pytest.mark.parametrize(
