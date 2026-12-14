@@ -282,16 +282,16 @@ durable audit and is never echoed in acknowledgements or application errors.
 `complete` wraps `force_complete()`: it marks the item `successful` and preserves
 its retry count. `fail` wraps `force_fail(retry=False)`: it marks the item
 terminally `failed` and increments that count; it does not requeue work. Both
-preserve payload and transaction binding, clear claim ownership/token and any
-delivery deadline, close an active attempt as `admin_override`, and append one
+preserve payload and transaction binding, clear claim ownership/token and
+`available_at`, close an active attempt as `admin_override`, and append one
 reasoned administrative event. They need no worker token. Invalidating a claim
 cannot stop already-running step code or undo external side effects; these
 commands do not rewrite a transaction's checkpoint or certify external success.
 
 `requeue` wraps `SqliteQueue.requeue(...)`: it returns a `failed` item to
 `pending`, always resetting `retry_count` to 0 and clearing claim ownership,
-claim token and any delivery deadline, while preserving its payload and
-transaction binding, and appends one reasoned administrative event. Only a
+claim token and `available_at`, while preserving its payload, priority, deadline
+and transaction binding, and appends one reasoned administrative event. Only a
 `failed` item can be requeued: an item whose status is not `failed` fails with
 exit `1` and `is not failed` on stderr, and a failed item whose stored payload
 cannot be decoded fails with exit `1` and `payload is poisoned` on stderr; in
@@ -341,11 +341,12 @@ retrying an unacknowledged call. There is no admin-event CLI command;
 
 ### Queue machine-readable compatibility
 
-Queue JSON has its own `schema_version: 2`, independent of transaction/export
-formats. Page envelopes have exactly these fields:
+Queue JSON has its own `schema_version: 3`, independent of transaction/export
+formats; every queue command (inspection and administrative acknowledgements)
+emits schema 3. Page envelopes have exactly these fields:
 
 ```json
-{"schema_version":2,"command":"queue:list","limit":100,"records":[],"has_more":false,"next_cursor":null}
+{"schema_version":3,"command":"queue:list","limit":100,"records":[],"has_more":false,"next_cursor":null}
 ```
 
 `command` is `queue:list`, `queue:attempts` or `queue:poison`; `limit` is an
@@ -353,11 +354,11 @@ integer, `records` an array, `has_more` a boolean and `next_cursor` a string whe
 more records exist, otherwise null. Show has exactly `schema_version`,
 `command: "queue:show"`, and `item` (one item projection).
 
-Administrative acknowledgements add three command-specific schema-2 shapes;
-existing inspection envelopes are unchanged. They contain exactly these fields:
+Administrative acknowledgements are three command-specific schema-3 shapes.
+They contain exactly these fields:
 
 ```json
-{"schema_version":2,"command":"queue:complete","item_id":"ITEM_ID","applied":true}
+{"schema_version":3,"command":"queue:complete","item_id":"ITEM_ID","applied":true}
 ```
 
 `queue:fail` and `queue:requeue` use the same fields with their own
@@ -367,7 +368,7 @@ payload, claim token, reason or subsequent audit-record projection.
 
 | Record | Exact fields and types |
 | --- | --- |
-| Item (`list` and `show`) | `id`, `reference`, `status`, `created_at`, `claimed_by`, `transaction_id`: strings; `retry_count`: integer; `claimed_at`, `available_at`: string or null. `status` is `pending`, `in_progress`, `successful` or `failed`. Empty worker/transaction strings mean unassigned/unbound. |
+| Item (`list` and `show`) | `id`, `reference`, `status`, `created_at`, `claimed_by`, `transaction_id`: strings; `retry_count`, `priority`: integers; `claimed_at`, `available_at`, `deadline`: string or null. `status` is `pending`, `in_progress`, `successful` or `failed`. Empty worker/transaction strings mean unassigned/unbound. `priority` ranges from -100 to 100; `deadline` is an ISO-8601 string or null. |
 | Attempt | `sequence`: integer; `item_id`, `claimed_by`, `started_at`: strings; `finished_at`: string or null; `outcome`: string or null. Outcomes are `successful`, `retry_scheduled`, `failed`, `lease_expired`, `admin_override`; null denotes an open attempt. |
 | Poison event | `sequence`: integer; `item_id`, `error_type`, `created_at`: strings. `error_type` is the recorded parser error type, not an error message. |
 
@@ -378,14 +379,19 @@ protect captured output. Full library records carry payloads/tokens. Cursors
 contain no payload or token and are versioned continuation positions, not
 authorization or completeness guarantees. Framework fields are closed for each
 version; consumers should check `schema_version`. Checked compatibility examples
-live under `tests/fixtures/record-contracts/cli-queue-*-v2.json`; v1 files remain
-historical examples. Consumers upgrading from v1 must accept schema 2 for all
-four inspection commands and read the added nullable item `available_at` field.
-Attempt/poison fields and envelope structure are unchanged. Cursor format remains
-v1, so saved query positions remain usable; library pages report format 2.
+live under `tests/fixtures/record-contracts/cli-queue-*-v3.json`; v2 and v1 files
+remain historical examples. Consumers upgrading from v2 must accept
+`schema_version: 3` from every queue command, read the added item `priority`
+(integer) and `deadline` (ISO-8601 string or null) fields, and keep their
+attempt, poison-event and acknowledgement handling unchanged — those fields are
+identical to schema 2. The cursor format is unchanged and compatible: cursors
+saved under schema 2 (cursor format v1) are still accepted, `queue list` keeps
+`(created_at, id)` order, and library pages still report format 2.
 
 Human list/show output includes `available_at` (the next eligible UTC instant),
-or `(none)` when no delay is outstanding. A pending item can be delayed: it is
+`priority`, and `deadline`, with `(none)` when no delay or deadline is
+outstanding (`Priority:`/`Deadline:` lines in `queue show`; `priority=`/
+`deadline=` on each `queue list` line). A pending item can be delayed: it is
 still listed and does not become claimed merely because inspection observes it.
 A drain-once worker may have returned normally while delayed work remains;
 invoke it again at or after this instant through your scheduler or supervisor.

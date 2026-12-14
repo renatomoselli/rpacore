@@ -371,18 +371,32 @@ finite and at least 1) in its config dictionary. Boolean values are invalid.
 Retryable failures, expired leases and retrying administrative overrides that stay within the retry budget persist
 `min(86400, retry_delay * retry_backoff ** (retry_count - 1))` seconds of delay,
 rounded up to whole microseconds, with a minimum of one for positive delays. Zero selects immediate
-redelivery. Terminal transitions clear the deadline. Settings apply to newly
-scheduled retries; reopening with different settings retains stored deadlines.
+redelivery. Terminal transitions clear `available_at`. Settings apply to newly
+scheduled retries; reopening with different settings retains stored `available_at` values.
 Queue construction retries transient lock/busy errors during storage
 preparation within the bounded policy; other direct `SqliteQueue` methods
 remain single-attempt.
+
+`QueueItem.priority: int` (default `0`) and `QueueItem.deadline: datetime | None`
+(default `None`) are appended after the existing constructor fields, below
+`fresh_attempt`. Priority is an integer from -100 to 100 inclusive; a `bool` or
+non-`int` raises `TypeError` naming `queue.priority`, and a value outside that
+range raises `ValueError` naming `queue.priority`, storing nothing. Deadline
+must be an aware `datetime` or `None`; a naive value raises `ValueError` naming
+`queue.deadline` and any other type raises `TypeError` naming `queue.deadline`,
+storing nothing. Aware deadlines are stored as canonical UTC text with six
+fractional digits and read back as an equal aware `datetime`. A deadline is an
+ordering cutoff only: it never expires an item, so an item whose deadline has
+passed stays claimable with its status, `retry_count` and `available_at`
+unchanged. Retry, lease reclaim, requeue and retrying administrative overrides
+keep an item's priority and deadline.
 
 `QueueItem.fresh_attempt: bool` (default `False`) marks an item returned for a
 fresh attempt. `SqliteQueue.requeue(item_id, *, reason, reset_retries=True)`
 returns a `failed` item to `pending` in one transaction with an audited
 `requeue` admin event: by default it resets `retry_count` to 0 and clears claim
-ownership, claim token and any delivery deadline, keeping the transaction
-binding; `reset_retries=False` keeps the count, so the remaining budget applies (an
+ownership, claim token and `available_at`, keeping the transaction
+binding, priority and deadline; `reset_retries=False` keeps the count, so the remaining budget applies (an
 item already at the budget gets one more attempt). Requeue sets `fresh_attempt` only when the item is bound to a
 transaction. In a `run_queue_loop` run with `transaction_db_path` and a
 provider that can consume the flag (`SqliteQueue`, or a custom provider
@@ -398,14 +412,24 @@ an unknown id (`KeyError`), leaving the item and admin events unchanged.
 naming `requeue` instead of incrementing the counter; use `requeue` to give an
 exhausted item a fresh attempt.
 
-`next_item()` claims the oldest currently eligible pending item, allowing later
-ready work to bypass delayed items. `run_queue_loop()` still drains once and can
+`next_item()` claims among eligible pending items only — pending items whose
+`available_at` is due (`None`, or at or before the queue clock's now); a delayed
+item is never claimed, whatever its priority or deadline. Among eligible items,
+highest `priority` wins; ties go to the earliest `deadline`, with no deadline
+after every dated item at the same priority, then to the earliest `created_at`,
+then to the lowest `id`. A queue in which every pending item has priority 0 and
+no deadline therefore claims in the same `(created_at, id)` order as before.
+`priority` and `deadline` persist in queue schema v7. `run_queue_loop()` still
+drains once and can
 return with delayed pending work; schedule a later invocation to process it.
 The queue clock is UTC wall time, so clock adjustments affect eligibility. This
 adds no exactly-once guarantee and does not change Engine retry behavior.
-Stored deadlines must use canonical UTC text with six fractional digits. A
-selected noncanonical deadline raises `ValueError` before claiming or
-quarantining that item; the queue never repairs it by erasing the deadline.
+Stored `available_at` and `deadline` values must use canonical UTC text with six
+fractional digits. A selected noncanonical `available_at` raises `ValueError`
+before claiming or quarantining that item, and a noncanonical stored `deadline`
+on the selected item raises `ValueError` naming `queue.deadline`, leaving the
+item unchanged until the stored value is repaired; the queue never repairs
+either by erasing it.
 
 With `transaction_db_path` and `SqliteQueue`, the runner creates the initial
 pending snapshot and queue binding in one commit, before executing steps; that
@@ -448,7 +472,9 @@ Items sort by persisted `(created_at, id)` text ascending; events sort by
 sequence ascending. Cursors are opaque, versioned and bound to the query kind
 and normalized filters; malformed, unsupported or mismatched cursors raise
 `ValueError`. Pass them back to the same query with the same filters. Each call
-returns one page and closes its connection. Page format 2 adds the item deadline;
+returns one page and closes its connection. Page format 2 adds the item
+`available_at`; `priority` and `deadline` ride along on item records without a
+format-version bump, so `format_version` stays 2 and
 cursor format remains 1 because query positions and ordering are unchanged.
 Saved v1 cursors remain accepted. Pages are current reads, not a
 global snapshot: filter changes or new/backdated rows behind the cursor require

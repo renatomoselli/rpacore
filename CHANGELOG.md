@@ -30,6 +30,14 @@ All notable user-facing changes are recorded here.
   `consume_fresh_attempt` method checked by the conformance kit's
   `fresh-attempt` obligation. Queue schema v6; no examples-repository update
   is required.
+- `QueueItem.priority` (integer, -100 to 100, default 0) and
+  `QueueItem.deadline` (aware `datetime` or `None`) order queue claims:
+  `next_item` claims among eligible pending items by priority descending, then
+  deadline ascending with no deadline last, then `created_at`, then `id`; a
+  deadline never expires an item. Queue schema v7 migrates existing items with
+  priority 0 and no deadline, keeping the previous claim order when neither is
+  set. Queue JSON is now `schema_version` 3 with `priority` and `deadline` item
+  fields; no examples-repository update is required.
 - `execute_transaction` and `run_queue_loop` now accept optional
   `transition_sink` and `transition_state_fields` arguments, like
   `Engine.run`, forwarding each run's execution-transition facts to the

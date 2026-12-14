@@ -88,7 +88,7 @@ budget persist the next eligible UTC instant; past the budget,
 `force_fail(retry=True)` raises `ValueError` naming `requeue`, and `requeue`
 returns the failed item to pending immediately. Changing the constructor
 settings does not alter existing
-deadlines. A drain-once runner returns when no work is currently eligible; arrange
+`available_at` values. A drain-once runner returns when no work is currently eligible; arrange
 a later invocation through your external scheduler or supervisor. It does not
 wait for delayed pending items. Queue-backed examples and applications that
 previously drained all retries in one invocation must adopt later invocations or

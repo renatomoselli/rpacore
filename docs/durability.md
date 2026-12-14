@@ -749,7 +749,7 @@ Invalid payloads fail item decoding without quarantine; attempts and poison
 events remain independently readable. Existing `SqliteQueue` construction and
 read methods retain their writable schema-assurance policy and unbounded list
 defaults; use the explicit read-only functions for nonmutating inspection.
-Existing queue databases must be migrated offline to schema v6 with the current
+Existing queue databases must be migrated offline to schema v7 with the current
 writable runtime before these current-schema reads are used. Inspection itself
 never migrates. Queue applications adopting the new retry timing must arrange
 later invocations or explicitly select zero delay.
@@ -903,7 +903,7 @@ The SQLite queue records its own component version:
 
 ```text
 component = "queue"
-version   = 6
+version   = 7
 ```
 
 This lets transaction and queue tables safely coexist in one SQLite file if a
@@ -1022,10 +1022,16 @@ records for older rows. Version 5 adds nullable `available_at` UTC timestamps;
 existing items retain NULL (immediately eligible when pending), unchanged IDs,
 bindings and history. Version 6 adds the `fresh_attempt` flag
 (`INTEGER NOT NULL DEFAULT 0`) backing `requeue`; existing items default to
-unflagged, with items, attempts, admin events and poison events unchanged. The
+unflagged, with items, attempts, admin events and poison events unchanged.
+Version 7 adds `priority` (`INTEGER NOT NULL DEFAULT 0`) and a nullable
+`deadline` UTC timestamp, plus the `idx_queue_items_claim_order` index on
+`(status, priority DESC, deadline IS NULL, deadline, created_at, id)` backing
+the claim order; existing items get priority 0 and no deadline, so a queue that
+sets neither keeps its previous `(created_at, id)` claim order, with items,
+attempts, admin events and poison events unchanged. The
 whole sequential upgrade from any supported version
 (every schema change, data update and version-marker write from the starting
-schema through version 6) commits or rolls back as one transaction. If a
+schema through version 7) commits or rolls back as one transaction. If a
 statement is rejected before execution, an exception occurs between
 statements, or the process is killed before commit, the next writable open can
 retry from the prior schema, rows, and version marker. The queue sets journal
@@ -1059,18 +1065,30 @@ Delay defaults to 1 second with backoff 2, capped at one day; see
 [queue configuration](config.md#which-code-consumes-a-setting). Set queue
 `retry_delay=0` explicitly for immediate redelivery. Positive delays have a
 minimum of one microsecond. Terminal transitions and successful claims clear
-the field. Reopening or changing worker settings does not recompute a deadline.
+the field. Reopening or changing worker settings does not recompute `available_at`.
 
-Claims choose the oldest eligible pending item, bypassing delayed older items,
-and recheck eligibility under the write lock. Other workers cannot bypass a
-stored deadline by reusing a stale selection or claim token. Eligibility uses
-UTC wall time; clock adjustments can lengthen or shorten the elapsed wait.
-Queue retries and external effects remain at least once.
-Selected deadlines are validated before claiming or quarantining the item,
-and the write is fenced to the same stored deadline that was validated.
-Noncanonical UTC text raises `ValueError` without erasing that item's deadline
-or recording a claim/quarantine event. Inspect and repair externally edited
-storage offline; queue operations do not silently normalize it.
+Claims choose among eligible pending items only — pending items whose
+`available_at` is due — bypassing delayed older items, and recheck eligibility
+under the write lock. Priority is strict: it ranges from -100 to 100 (default
+0), and the eligible item with the highest priority is claimed first, then the
+earliest `deadline` among items at that priority (no deadline ranks after every
+deadline at the same priority), then the earliest `created_at`, then the lowest
+`id`. A deadline is an ordering cutoff, not an expiry: an item whose deadline
+has passed stays claimable with its status, `retry_count` and `available_at`
+unchanged by the queue. Strict priority has an accepted starvation consequence:
+a lower-priority eligible item can stay unclaimed for as long as higher-priority
+items keep arriving; there is no aging or bounded promotion. Other workers
+cannot bypass a stored `available_at` by reusing a stale selection or claim
+token. Eligibility uses UTC wall time; clock adjustments can lengthen or shorten
+the elapsed wait. Queue retries and external effects remain at least once.
+Selected `available_at` values are validated before claiming or quarantining
+the item, and the write is fenced to the same stored value that was validated.
+Noncanonical stored `available_at` UTC text raises `ValueError` without erasing
+that item's `available_at` or recording a claim/quarantine event. The same rule
+applies to the new `deadline`: a noncanonical stored deadline on the selected
+item raises `ValueError` naming `queue.deadline` and makes the claim raise until
+the stored value is repaired, leaving the item unchanged. Inspect and repair
+externally edited storage offline; queue operations do not silently normalize it.
 
 `run_queue_loop()` drains currently eligible work and returns normally when
 none remains. Delayed pending work can remain after that return. Arrange a later
@@ -1079,7 +1097,7 @@ OS-scheduled or supervised invocation, inspect `available_at` with
 transaction persistence, the due item resumes its existing bound transaction;
 this does not create a daemon or register a schedule. Existing queue applications
 and examples must arrange later invocations or select zero delay; no examples
-files are modified automatically. Queue JSON consumers must adopt schema v2 and
+files are modified automatically. Queue JSON consumers must adopt schema v3 and
 library pages format 2; cursor v1, transaction records and Engine policy remain
 unchanged. See [queue compatibility](cli.md#queue-machine-readable-compatibility).
 
