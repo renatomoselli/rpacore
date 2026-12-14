@@ -50,6 +50,8 @@ def deadline_text(value: datetime | None) -> str | None:
 def _parse_aware(raw: str | None, field: str, text) -> datetime | None:
     if raw is None:
         value = None
+    elif not isinstance(raw, str):
+        raise ValueError(f"{field} must use canonical UTC microseconds")
     else:
         try:
             value = datetime.fromisoformat(raw)

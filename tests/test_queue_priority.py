@@ -780,3 +780,60 @@ def test_stored_corrupt_priority_refused_on_read_and_claim(tmp_path, stored, err
             "SELECT status FROM queue_items WHERE id = 'item-1'"
         ).fetchone()[0] == "pending"
     assert queue.list_attempts() == []
+
+
+@pytest.mark.parametrize(
+    "poison", [False, True], ids=["PRI-04-stale-priority", "PRI-04-stale-priority-poison"]
+)
+def test_pri_04_stale_priority_change_reselects_in_new_order(tmp_path, monkeypatch, poison):
+    queue = queue_at(tmp_path)
+    queue.add(QueueItem(id="selected", reference="s", payload={}, created_at=STAMP, priority=10))
+    queue.add(QueueItem(id="other", reference="o", payload={}, created_at=STAMP, priority=0))
+    original_decode = queue_module.load_payload
+    swapped = False
+
+    def swap_priorities(raw):
+        nonlocal swapped
+        if not swapped:
+            swapped = True
+            with closing(sqlite3.connect(queue.db_path)) as conn, conn:
+                conn.execute(
+                    "UPDATE queue_items SET priority = CASE id WHEN 'selected' THEN -100 ELSE 100 END"
+                )
+            if poison:
+                raise json.JSONDecodeError("stale payload", raw, 0)
+        return original_decode(raw)
+
+    monkeypatch.setattr(queue_module, "load_payload", swap_priorities)
+    claimed = queue.next_item("worker")
+
+    assert claimed is not None and claimed.id == "other" and claimed.priority == 100
+    selected = queue.get_item("selected")
+    assert selected.status is QueueStatus.PENDING and selected.priority == -100
+    assert len(queue.list_attempts()) == 1
+    assert queue.list_poison_events() == []
+
+
+@pytest.mark.parametrize("_pri_id", [0], ids=["PRI-12-blob"])
+def test_pri_12_blob_deadline_refused_with_named_value_error(tmp_path, _pri_id):
+    queue = queue_at(tmp_path)
+    queue.add(QueueItem(id="item-1", reference="job", payload={}, priority=3, deadline=_DEADLINE))
+    with closing(sqlite3.connect(queue.db_path)) as conn, conn:
+        conn.execute(
+            "UPDATE queue_items SET deadline = ? WHERE id = 'item-1'",
+            (b"2026-10-28T13:30:15.000000+00:00",),
+        )
+        assert conn.execute(
+            "SELECT typeof(deadline) FROM queue_items WHERE id = 'item-1'"
+        ).fetchone()[0] == "blob"
+
+    with pytest.raises(ValueError, match=r"queue\.deadline must use canonical UTC microseconds"):
+        queue.get_item("item-1")
+    with pytest.raises(ValueError, match=r"queue\.deadline must use canonical UTC microseconds"):
+        queue.next_item("worker")
+
+    with closing(sqlite3.connect(queue.db_path)) as conn:
+        assert conn.execute(
+            "SELECT status FROM queue_items WHERE id = 'item-1'"
+        ).fetchone()[0] == "pending"
+    assert queue.list_attempts() == []

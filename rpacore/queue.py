@@ -475,7 +475,7 @@ def _record_poison_event(
 
 
 class SqliteQueue:
-    """FIFO work queue backed by SQLite.
+    """Priority-ordered work queue backed by SQLite.
 
     Multi-worker safe: uses BEGIN IMMEDIATE to atomically claim items so
     two workers cannot claim the same item simultaneously.
@@ -653,7 +653,7 @@ class SqliteQueue:
             conn.close()
 
     def next_item(self, worker_id: str = "") -> QueueItem | None:
-        """Atomically claim the oldest eligible PENDING item, or None if none is due.
+        """Atomically claim the highest-priority eligible PENDING item, or None if none is due.
 
         Also reclaims stale IN_PROGRESS items (older than lease_timeout seconds)
         back to delayed PENDING before selecting. No delivery wait is performed.
@@ -723,9 +723,9 @@ class SqliteQueue:
                         "UPDATE queue_items SET status = 'failed', claimed_by = '', "
                         "claimed_at = NULL, claim_token = '', available_at = NULL "
                         "WHERE id = ? AND status = 'pending' "
-                        "AND available_at IS ? AND deadline IS ? "
+                        "AND available_at IS ? AND deadline IS ? AND priority = ? "
                         "AND (available_at IS NULL OR available_at <= ?)",
-                        (row["id"], row["available_at"], row["deadline"], available_at_text(self._clock.now_utc())),
+                        (row["id"], row["available_at"], row["deadline"], row["priority"], available_at_text(self._clock.now_utc())),
                     )
                     if result.rowcount == 1:
                         _record_poison_event(
@@ -746,9 +746,9 @@ class SqliteQueue:
                     "UPDATE queue_items SET status = 'in_progress', claimed_by = ?, claimed_at = ?, "
                     "claim_token = ?, available_at = NULL "
                     "WHERE id = ? AND status = 'pending' "
-                    "AND available_at IS ? AND deadline IS ? "
+                    "AND available_at IS ? AND deadline IS ? AND priority = ? "
                     "AND (available_at IS NULL OR available_at <= ?)",
-                    (worker_id, now.isoformat(), claim_token, row["id"], row["available_at"], row["deadline"], available_at_text(now)),
+                    (worker_id, now.isoformat(), claim_token, row["id"], row["available_at"], row["deadline"], row["priority"], available_at_text(now)),
                 )
                 if result.rowcount != 1:
                     conn.execute("COMMIT")
