@@ -1,5 +1,5 @@
 # Normalize text while keeping binary release and evidence artifacts untouched.
-* text=auto
+* text=auto eol=lf
 
 # Common binary assets and generated archives.
 *.db binary
