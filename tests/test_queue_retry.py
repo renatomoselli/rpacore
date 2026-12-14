@@ -340,6 +340,32 @@ def test_inspection_rejects_noncanonical_deadline_without_writes(tmp_path, store
     assert {p.name: p.read_bytes() for p in tmp_path.iterdir()} == before
 
 
+def test_inspection_rejects_garbage_available_at_without_writes(tmp_path):
+    queue = queue_at(tmp_path)
+    queue.add(QueueItem(id="bad", reference="bad-time", payload={}))
+    with sqlite3.connect(queue.db_path) as conn:
+        conn.execute("UPDATE queue_items SET available_at=?", ("not-a-time",))
+    before = {p.name: p.read_bytes() for p in tmp_path.iterdir()}
+    for query in (lambda: get_queue_item("bad", queue.db_path), lambda: query_queue_items(queue.db_path)):
+        with pytest.raises(ValueError, match=r"queue\.available_at must use canonical UTC microseconds"):
+            query()
+    assert {p.name: p.read_bytes() for p in tmp_path.iterdir()} == before
+
+
+def test_claim_rejects_garbage_available_at_before_claim_or_quarantine(tmp_path):
+    queue = queue_at(tmp_path)
+    queue.add(QueueItem(id="bad", reference="bad-time", payload={}))
+    # Lexicographically eligible garbage: the claim SELECT picks the row, then parsing refuses it.
+    with sqlite3.connect(queue.db_path) as conn:
+        conn.execute("UPDATE queue_items SET available_at=?", ("2020-not-a-time",))
+    with pytest.raises(ValueError, match=r"queue\.available_at must use canonical UTC microseconds"):
+        queue.next_item("worker")
+    with sqlite3.connect(queue.db_path) as conn:
+        assert conn.execute("SELECT status,available_at FROM queue_items").fetchone() == ("pending", "2020-not-a-time")
+    assert queue.list_attempts() == []
+    assert queue.list_poison_events() == []
+
+
 @pytest.mark.parametrize("payload", ["{}", "not-json"])
 def test_claim_rejects_noncanonical_deadline_before_claim_or_quarantine(tmp_path, payload):
     queue = queue_at(tmp_path)

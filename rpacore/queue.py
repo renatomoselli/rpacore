@@ -13,7 +13,7 @@ from typing import Iterable, Protocol, runtime_checkable
 
 from rpacore._clock import _Clock, _SYSTEM_CLOCK
 from rpacore._json_state import JsonStateError, validate_json_object
-from rpacore._queue_retry import available_at_text, deadline_text, parse_available_at, retry_available_at, retry_policy
+from rpacore._queue_retry import available_at_text, deadline_text, parse_available_at, parse_deadline, retry_available_at, retry_policy
 from rpacore._queue_read import (
     ATTEMPT_SELECT,
     ATTEMPT_ORDER,
@@ -707,6 +707,7 @@ class SqliteQueue:
                     return None
 
                 parse_available_at(row["available_at"])
+                parse_deadline(row["deadline"])
                 try:
                     payload = load_payload(row["payload"])
                 except (json.JSONDecodeError, JsonStateError) as exc:
@@ -716,9 +717,9 @@ class SqliteQueue:
                         "UPDATE queue_items SET status = 'failed', claimed_by = '', "
                         "claimed_at = NULL, claim_token = '', available_at = NULL "
                         "WHERE id = ? AND status = 'pending' "
-                        "AND available_at IS ? "
+                        "AND available_at IS ? AND deadline IS ? "
                         "AND (available_at IS NULL OR available_at <= ?)",
-                        (row["id"], row["available_at"], available_at_text(self._clock.now_utc())),
+                        (row["id"], row["available_at"], row["deadline"], available_at_text(self._clock.now_utc())),
                     )
                     if result.rowcount == 1:
                         _record_poison_event(
@@ -739,9 +740,9 @@ class SqliteQueue:
                     "UPDATE queue_items SET status = 'in_progress', claimed_by = ?, claimed_at = ?, "
                     "claim_token = ?, available_at = NULL "
                     "WHERE id = ? AND status = 'pending' "
-                    "AND available_at IS ? "
+                    "AND available_at IS ? AND deadline IS ? "
                     "AND (available_at IS NULL OR available_at <= ?)",
-                    (worker_id, now.isoformat(), claim_token, row["id"], row["available_at"], available_at_text(now)),
+                    (worker_id, now.isoformat(), claim_token, row["id"], row["available_at"], row["deadline"], available_at_text(now)),
                 )
                 if result.rowcount != 1:
                     conn.execute("COMMIT")
