@@ -618,6 +618,37 @@ def test_EXC_30_raising_cause_property_ends_walk(_exc_id, tmp_path) -> None:
     )
 
 
+@pytest.mark.parametrize(
+    "fmt",
+    [
+        pytest.param("json", id="EXC-30-hostile-cause-json-logger"),
+        pytest.param("text", id="EXC-30-hostile-cause-text-logger"),
+    ],
+)
+def test_EXC_30_hostile_cause_checkpoints_despite_real_logger(tmp_path, fmt) -> None:
+    db_path = str(tmp_path / "tx.db")
+    stream = io.StringIO()
+    logger = configure_logger(
+        name=f"rpacore.test.exception_classes.hostile.{fmt}", fmt=fmt, stream=stream
+    )
+    tx = Transaction(reference="T1", steps=[_BadCauseChainStep("a", 1)])
+    Engine(logger=logger).run(
+        ProcessContext(transaction=tx),
+        checkpoint=lambda current: save_transaction(current, db_path),
+    )
+
+    assert tx.steps[0].status is Status.FAILED
+    loaded = load_transaction(tx.id, db_path, readonly=True)
+    loaded_recorded = _recorded(loaded)
+    assert loaded.steps[0].status is Status.FAILED
+    assert loaded_recorded.original_exception_class == (
+        "tests.test_exception_classes.ApiError"
+    )
+    assert loaded_recorded.cause_exception_classes == (
+        "tests.test_exception_classes.BadCause",
+    )
+
+
 @pytest.mark.parametrize("_exc_id", [0], ids=["EXC-30"])
 def test_EXC_30_raising_qualname_records_unknown(_exc_id, tmp_path) -> None:
     db_path = str(tmp_path / "tx.db")

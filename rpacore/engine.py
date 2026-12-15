@@ -496,17 +496,21 @@ class Engine:
         level: Literal["warning", "error"],
         cause: Exception | None = None,
     ) -> None:
-        getattr(self.logger, level)(
-            f"Step failed: {exc}",
-            extra={
-                "event": "step_failed",
-                "transaction_id": transaction.id,
-                "step_name": step.name,
-                "step_execution_order": step.execution_order,
-                "step_status": step.status,
-                "retry_count": transaction.retry_count,
-                "retry_number": exc.retry_number,
-                "exception_type": type(exc).__name__,
-            },
-            exc_info=cause,
-        )
+        # A formatter re-reading a hostile exception must never lose the checkpoint.
+        try:
+            getattr(self.logger, level)(
+                f"Step failed: {exc}",
+                extra={
+                    "event": "step_failed",
+                    "transaction_id": transaction.id,
+                    "step_name": step.name,
+                    "step_execution_order": step.execution_order,
+                    "step_status": step.status,
+                    "retry_count": transaction.retry_count,
+                    "retry_number": exc.retry_number,
+                    "exception_type": type(exc).__name__,
+                },
+                exc_info=cause,
+            )
+        except Exception:
+            pass
