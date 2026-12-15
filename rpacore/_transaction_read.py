@@ -102,8 +102,15 @@ def _transaction_from_rows(rows: _TransactionRows) -> Transaction:
                     screenshot_path=screenshot,
                     code=er["code"],
                 )
-            exc.original_exception_class = er["original_exception_class"]
-            exc.cause_exception_classes = tuple(json.loads(er["cause_exception_classes"]))
+            (
+                exc.original_exception_class,
+                exc.cause_exception_classes,
+            ) = _load_exception_classes(
+                transaction_id,
+                sr["name"],
+                er["original_exception_class"],
+                er["cause_exception_classes"],
+            )
             step.exceptions.append(exc)
         steps.append(step)
 
@@ -167,6 +174,36 @@ def _load_step_arguments(
             action="repair step arguments in the persistence database",
         ) from exc
     return arguments
+
+
+def _load_exception_classes(
+    transaction_id: str,
+    step_name: str,
+    original_raw: object,
+    causes_raw: object,
+) -> tuple[str, tuple[str, ...]]:
+    """Load one exception's recorded classes or raise actionable repair guidance."""
+    try:
+        if not isinstance(original_raw, str):
+            raise TypeError(
+                f"original_exception_class must be str, got {type(original_raw).__name__}"
+            )
+        if not isinstance(causes_raw, (str, bytes, bytearray)):
+            raise TypeError(
+                f"cause_exception_classes must be JSON text, got {type(causes_raw).__name__}"
+            )
+        causes = json.loads(causes_raw)
+        if not isinstance(causes, list) or not all(
+            isinstance(cause, str) for cause in causes
+        ):
+            raise TypeError("cause_exception_classes must be a JSON array of strings")
+    except (TypeError, ValueError, RecursionError) as exc:
+        raise SystemException(
+            f"Persisted transaction exceptions are invalid for transaction "
+            f"{transaction_id!r} step {step_name!r}: {exc}",
+            action="repair transaction exceptions in the persistence database",
+        ) from exc
+    return original_raw, tuple(causes)
 
 
 def _load_metadata(transaction_id: str, rows: list[sqlite3.Row]) -> dict[str, object]:

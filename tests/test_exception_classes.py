@@ -5,21 +5,30 @@ from __future__ import annotations
 import io
 import json
 import logging
+import sqlite3
 import threading
 
 import pytest
 
 from rpacore.cli import main
 from rpacore.context import ProcessContext
+from rpacore.credentials import EnvCredentialProvider
 from rpacore.engine import Engine
 from rpacore.exceptions import BusinessException, SystemException
 from rpacore.logger import configure_logger
 from rpacore.outcome import OutcomeCategory, RetryDisposition
 from rpacore.persistence import load_transaction, save_transaction
+from rpacore.queue import QueueItem, SqliteQueue
+from rpacore.recovery import resume_transaction
+from rpacore.runner import run_queue_loop
 from rpacore.serialization import serialize_transaction
 from rpacore.status import Status
 from rpacore.step import Step
 from rpacore.transaction import Transaction
+from tests.test_transaction_schema_v11 import (
+    _downgrade_current_db_to_v10,
+    _raw_exception_columns,
+)
 
 
 class ApiError(Exception):
@@ -190,6 +199,37 @@ class _DualStep(Step):
         except ConnectionResetError as exc:
             raise DualFailure("dual category", code="test.dual") from exc
 
+
+class _FailOnceChainedStep(Step):
+    def __init__(self, name: str, execution_order: int, counter: list[int]) -> None:
+        super().__init__(name, execution_order)
+        self._counter = counter
+
+    def execute(self, ctx: ProcessContext) -> None:
+        self._counter[0] += 1
+        if self._counter[0] == 1:
+            try:
+                raise OSError("disk")
+            except OSError as exc:
+                raise ApiError("boom") from exc
+
+
+class _FailTwiceChainedStep(Step):
+    def __init__(self, name: str, execution_order: int, counter: list[int]) -> None:
+        super().__init__(name, execution_order)
+        self._counter = counter
+
+    def execute(self, ctx: ProcessContext) -> None:
+        self._counter[0] += 1
+        if self._counter[0] == 1:
+            try:
+                raise OSError("disk")
+            except OSError as exc:
+                raise ApiError("first") from exc
+        try:
+            raise ConnectionResetError("reset")
+        except ConnectionResetError as exc:
+            raise ApiError("second") from exc
 
 
 _DEEP_CYCLE = (RuntimeError, ValueError, TypeError, OSError)
@@ -672,3 +712,368 @@ def test_EXC_12_failure_fields_unchanged_by_class_recording(kind) -> None:
     assert record["action"] == action
     assert recorded.retry_number == 0
     assert record["retry_number"] == 0
+
+
+def test_EXC_18_resaving_legacy_exception_keeps_empty_classes(tmp_path) -> None:
+    db_path = str(tmp_path / "tx.db")
+    step = Step("lookup", 1)
+    step.status = Status.FAILED
+    step.exceptions.append(
+        SystemException("legacy failure", code="acme.old", screenshot_path="shot.png")
+    )
+    tx = Transaction(id="exc18-tx", reference="T1", status=Status.FAILED, steps=[step])
+    save_transaction(tx, db_path)
+    _downgrade_current_db_to_v10(db_path)
+
+    loaded = load_transaction(tx.id, db_path, readonly=False)
+    legacy = loaded.steps[0].exceptions[0]
+    assert legacy.original_exception_class == ""
+    assert legacy.cause_exception_classes == ()
+
+    new = SystemException("KeyError: 'missing_key'", code="rpacore.system.unexpected")
+    new.original_exception_class = "builtins.KeyError"
+    new.cause_exception_classes = ("builtins.OSError",)
+    loaded.steps[0].exceptions.append(new)
+    save_transaction(loaded, db_path)
+
+    assert _raw_exception_columns(db_path) == [
+        ("", "[]"),
+        ("builtins.KeyError", '["builtins.OSError"]'),
+    ]
+    reloaded = load_transaction(tx.id, db_path, readonly=True)
+    assert [
+        (exc.original_exception_class, exc.cause_exception_classes)
+        for exc in reloaded.steps[0].exceptions
+    ] == [("", ()), ("builtins.KeyError", ("builtins.OSError",))]
+
+
+def _assert_first_attempt_preserved(loaded: Transaction, db_path: str) -> None:
+    assert len(loaded.steps[0].exceptions) == 1
+    assert loaded.steps[0].exceptions[0].original_exception_class == (
+        "tests.test_exception_classes.ApiError"
+    )
+    assert loaded.steps[0].exceptions[0].cause_exception_classes == ("builtins.OSError",)
+    assert _raw_exception_columns(db_path) == [
+        ("tests.test_exception_classes.ApiError", '["builtins.OSError"]')
+    ]
+
+
+def test_EXC_19_resume_transaction_preserves_first_attempt_classes(tmp_path) -> None:
+    db_path = str(tmp_path / "tx.db")
+    counter = [0]
+    tx = Transaction(
+        reference="T1",
+        steps=[_FailOnceChainedStep("a", 1, counter)],
+        definition_identity="tests.exception_classes/v1",
+    )
+    Engine(max_retries=0).run(
+        ProcessContext(transaction=tx),
+        checkpoint=lambda current: save_transaction(current, db_path),
+    )
+    first = tx.steps[0].exceptions[-1]
+    assert first.original_exception_class == "tests.test_exception_classes.ApiError"
+    assert first.cause_exception_classes == ("builtins.OSError",)
+
+    resumed = resume_transaction(
+        tx.id,
+        [_FailOnceChainedStep("a", 1, counter)],
+        db_path=db_path,
+        definition_identity="tests.exception_classes/v1",
+    )
+    copied = resumed.steps[0].exceptions[0]
+    assert copied.original_exception_class == "tests.test_exception_classes.ApiError"
+    assert copied.cause_exception_classes == ("builtins.OSError",)
+
+    Engine(max_retries=0).run(
+        ProcessContext(transaction=resumed),
+        checkpoint=lambda current: save_transaction(current, db_path),
+    )
+
+    loaded = load_transaction(tx.id, db_path, readonly=True)
+    _assert_first_attempt_preserved(loaded, db_path)
+
+
+def test_EXC_19_queue_bound_resume_preserves_first_attempt_classes(tmp_path) -> None:
+    transaction_db = str(tmp_path / "transactions.db")
+    queue = SqliteQueue(
+        {"db_path": str(tmp_path / "queue.db"), "max_retries": 1, "retry_delay": 0}
+    )
+    item = QueueItem(reference="exc19-queue", payload={})
+    queue.add(item)
+    counter = [0]
+
+    def build(queue_item: QueueItem) -> Transaction:
+        return Transaction(
+            reference=queue_item.reference,
+            steps=[_FailOnceChainedStep("a", 1, counter)],
+            definition_identity="tests.exception_classes/v1",
+        )
+
+    summary = run_queue_loop(
+        queue=queue,
+        engine=Engine(max_retries=0),
+        build_transaction=build,
+        config={},
+        credentials=EnvCredentialProvider(),
+        worker_id="test-worker",
+        transaction_db_path=transaction_db,
+    )
+
+    assert summary.processed == 2
+    assert summary.failed == 1
+    assert summary.completed == 1
+    assert counter == [2]
+    stored = queue.get_item(item.id)
+    assert stored is not None and stored.transaction_id
+    loaded = load_transaction(stored.transaction_id, transaction_db, readonly=True)
+    _assert_first_attempt_preserved(loaded, transaction_db)
+
+
+def test_EXC_19_resume_second_failure_preserves_both_attempts(tmp_path) -> None:
+    db_path = str(tmp_path / "tx.db")
+    counter = [0]
+    tx = Transaction(
+        reference="T1",
+        steps=[_FailTwiceChainedStep("a", 1, counter)],
+        definition_identity="tests.exception_classes/v1",
+    )
+    Engine(max_retries=0).run(
+        ProcessContext(transaction=tx),
+        checkpoint=lambda current: save_transaction(current, db_path),
+    )
+
+    resumed = resume_transaction(
+        tx.id,
+        [_FailTwiceChainedStep("a", 1, counter)],
+        db_path=db_path,
+        definition_identity="tests.exception_classes/v1",
+    )
+    Engine(max_retries=0).run(
+        ProcessContext(transaction=resumed),
+        checkpoint=lambda current: save_transaction(current, db_path),
+    )
+
+    loaded = load_transaction(tx.id, db_path, readonly=True)
+    assert [
+        (exc.original_exception_class, exc.cause_exception_classes, str(exc))
+        for exc in loaded.steps[0].exceptions
+    ] == [
+        (
+            "tests.test_exception_classes.ApiError",
+            ("builtins.OSError",),
+            "tests.test_exception_classes.ApiError: first",
+        ),
+        (
+            "tests.test_exception_classes.ApiError",
+            ("builtins.ConnectionResetError",),
+            "tests.test_exception_classes.ApiError: second",
+        ),
+    ]
+    assert _raw_exception_columns(db_path) == [
+        ("tests.test_exception_classes.ApiError", '["builtins.OSError"]'),
+        ("tests.test_exception_classes.ApiError", '["builtins.ConnectionResetError"]'),
+    ]
+
+
+def test_EXC_19_queue_second_failure_preserves_both_attempts(tmp_path) -> None:
+    transaction_db = str(tmp_path / "transactions.db")
+    queue = SqliteQueue(
+        {"db_path": str(tmp_path / "queue.db"), "max_retries": 1, "retry_delay": 0}
+    )
+    item = QueueItem(reference="exc19-queue-twice", payload={})
+    queue.add(item)
+    counter = [0]
+
+    def build(queue_item: QueueItem) -> Transaction:
+        return Transaction(
+            reference=queue_item.reference,
+            steps=[_FailTwiceChainedStep("a", 1, counter)],
+            definition_identity="tests.exception_classes/v1",
+        )
+
+    summary = run_queue_loop(
+        queue=queue,
+        engine=Engine(max_retries=0),
+        build_transaction=build,
+        config={},
+        credentials=EnvCredentialProvider(),
+        worker_id="test-worker",
+        transaction_db_path=transaction_db,
+    )
+
+    assert summary.processed == 2
+    assert summary.failed == 2
+    assert counter == [2]
+    stored = queue.get_item(item.id)
+    assert stored is not None and stored.transaction_id
+    loaded = load_transaction(stored.transaction_id, transaction_db, readonly=True)
+    assert [
+        (exc.original_exception_class, exc.cause_exception_classes, str(exc))
+        for exc in loaded.steps[0].exceptions
+    ] == [
+        (
+            "tests.test_exception_classes.ApiError",
+            ("builtins.OSError",),
+            "tests.test_exception_classes.ApiError: first",
+        ),
+        (
+            "tests.test_exception_classes.ApiError",
+            ("builtins.ConnectionResetError",),
+            "tests.test_exception_classes.ApiError: second",
+        ),
+    ]
+    assert _raw_exception_columns(transaction_db) == [
+        ("tests.test_exception_classes.ApiError", '["builtins.OSError"]'),
+        ("tests.test_exception_classes.ApiError", '["builtins.ConnectionResetError"]'),
+    ]
+
+
+@pytest.mark.parametrize(
+    ("column", "stored", "wording"),
+    [
+        pytest.param(
+            "cause_exception_classes",
+            "{}",
+            "cause_exception_classes must be a JSON array of strings",
+            id="EXC-26-causes-object",
+        ),
+        pytest.param(
+            "cause_exception_classes",
+            "[1]",
+            "cause_exception_classes must be a JSON array of strings",
+            id="EXC-26-causes-non-string",
+        ),
+        pytest.param(
+            "cause_exception_classes",
+            '["builtins.OSError", 1]',
+            "cause_exception_classes must be a JSON array of strings",
+            id="EXC-26-causes-mixed-list",
+        ),
+        pytest.param(
+            "cause_exception_classes",
+            '"builtins.OSError"',
+            "cause_exception_classes must be a JSON array of strings",
+            id="EXC-26-causes-bare-string",
+        ),
+        pytest.param(
+            "cause_exception_classes",
+            "null",
+            "cause_exception_classes must be a JSON array of strings",
+            id="EXC-26-causes-null",
+        ),
+        pytest.param(
+            "cause_exception_classes",
+            "not json",
+            "Expecting value",
+            id="EXC-26-causes-not-json",
+        ),
+        pytest.param(
+            "cause_exception_classes",
+            b'["\xff"]',
+            "codec can't decode",
+            id="EXC-26-causes-invalid-utf8-blob",
+        ),
+        pytest.param(
+            "cause_exception_classes",
+            "[" * 5000 + "]" * 5000,
+            "maximum recursion depth exceeded",
+            id="EXC-26-causes-deep-nesting",
+        ),
+        pytest.param(
+            "cause_exception_classes",
+            "9" * 5000,
+            "Exceeds the limit",
+            id="EXC-26-causes-oversized-int",
+        ),
+        pytest.param(
+            "original_exception_class",
+            b"builtins.KeyError",
+            "original_exception_class must be str",
+            id="EXC-26-original-blob",
+        ),
+    ],
+)
+def test_EXC_26_corrupt_exception_classes_raise_repair_error(
+    tmp_path, column, stored, wording
+) -> None:
+    db_path = str(tmp_path / "tx.db")
+    step = Step("lookup", 1)
+    step.status = Status.FAILED
+    recorded = SystemException("KeyError: 'missing_key'", code="rpacore.system.unexpected")
+    recorded.original_exception_class = "builtins.KeyError"
+    recorded.cause_exception_classes = ("builtins.OSError",)
+    step.exceptions.append(recorded)
+    tx = Transaction(id="exc26-tx", reference="T1", status=Status.FAILED, steps=[step])
+    save_transaction(tx, db_path)
+
+    conn = sqlite3.connect(db_path)
+    try:
+        conn.execute(f"UPDATE exceptions SET {column} = ?", (stored,))
+        conn.commit()
+    finally:
+        conn.close()
+
+    with pytest.raises(SystemException) as exc_info:
+        load_transaction(tx.id, db_path, readonly=True)
+
+    assert exc_info.value.action == "repair transaction exceptions in the persistence database"
+    message = str(exc_info.value)
+    assert "exc26-tx" in message
+    assert "lookup" in message
+    assert wording in message
+
+
+def test_EXC_26_corrupt_later_step_names_that_step(tmp_path) -> None:
+    db_path = str(tmp_path / "tx.db")
+    steps = []
+    for name, order in (("first", 1), ("second", 2)):
+        step = Step(name, order)
+        step.status = Status.FAILED
+        recorded = SystemException("boom", code="rpacore.system.unexpected")
+        recorded.original_exception_class = "builtins.KeyError"
+        recorded.cause_exception_classes = ()
+        step.exceptions.append(recorded)
+        steps.append(step)
+    tx = Transaction(id="exc26-later", reference="T1", status=Status.FAILED, steps=steps)
+    save_transaction(tx, db_path)
+
+    conn = sqlite3.connect(db_path)
+    try:
+        conn.execute(
+            "UPDATE exceptions SET cause_exception_classes = '{}' "
+            "WHERE step_id IN (SELECT id FROM steps WHERE name = 'second')"
+        )
+        conn.commit()
+    finally:
+        conn.close()
+
+    with pytest.raises(SystemException) as exc_info:
+        load_transaction(tx.id, db_path, readonly=True)
+
+    assert exc_info.value.action == "repair transaction exceptions in the persistence database"
+    assert "step 'second'" in str(exc_info.value)
+
+
+def test_EXC_26_blob_causes_with_valid_json_loads(tmp_path) -> None:
+    db_path = str(tmp_path / "tx.db")
+    step = Step("lookup", 1)
+    step.status = Status.FAILED
+    recorded = SystemException("KeyError: 'missing_key'", code="rpacore.system.unexpected")
+    recorded.original_exception_class = "builtins.KeyError"
+    recorded.cause_exception_classes = ("builtins.OSError",)
+    step.exceptions.append(recorded)
+    tx = Transaction(id="exc26-blob-ok", reference="T1", status=Status.FAILED, steps=[step])
+    save_transaction(tx, db_path)
+
+    conn = sqlite3.connect(db_path)
+    try:
+        conn.execute(
+            "UPDATE exceptions SET cause_exception_classes = ?",
+            (b'["builtins.OSError"]',),
+        )
+        conn.commit()
+    finally:
+        conn.close()
+
+    loaded = load_transaction(tx.id, db_path, readonly=True)
+    assert _recorded(loaded).cause_exception_classes == ("builtins.OSError",)
