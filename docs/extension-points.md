@@ -9,7 +9,9 @@ An external scheduler or orchestrator can drive rpacore without rpacore owning
 that scheduling process: work is enqueued through a queue provider, and a
 worker process invokes `run_queue_loop` again when it is next started. One
 invocation drains the items that are currently eligible and returns; it does
-not wait in-process for delayed items.
+not wait in-process for delayed items. `run_queue_worker` is the waiting
+counterpart: one call keeps claiming items as they are added and as delayed
+retries fall due, until a stop condition ends the run.
 
 ## Custom queue providers
 
@@ -36,17 +38,50 @@ a claim is kept; see the
 [lease timing](durability.md#lease-timing) guidance. The conformance kit does
 not test lease expiry or concurrency, and it cannot move a provider's clock.
 
+### Optional `next_due_at`
+
+A provider may define `next_due_at(self) -> datetime | None`. It is read-only,
+like `has_due_item` below: it must not claim an item, change any claim token,
+or change any lease. It returns an aware UTC `datetime`, or `None` when no
+item is pending or in progress. The result must never be later than the
+moment `next_item` would next deliver or reclaim an item: the earliest
+pending item's `available_at`, or the first moment an in-progress item's lease
+becomes reclaimable under `next_item`'s stale rule, whichever comes first —
+and a time not later than now when an item is already due.
+
+The conformance kit checks this contract as its `due-time` obligation, but
+only when the provider offers the method; where it is absent the kit skips
+those cases without reporting a failure. The `due-time` cases cover an empty
+provider (`None`), a pending item (an aware datetime, and `next_item` still
+delivers afterwards, so the probe took nothing), a delayed item and a delayed
+item beside a due one (never later than the delayed item's `available_at`),
+and a result that is never naive. The kit reads no clock — it uses a fixed
+far-future delayed item — so it cannot catch a future time returned for an
+item that is due now; a provider must still keep that case honest, because
+the worker trusts the answer.
+
 ### Optional `has_due_item`
 
 A provider may define `has_due_item(self) -> bool`. It returns `True` exactly
-when `next_item` would deliver an item if called now, and `False` otherwise.
-A delayed item that `next_item` would not yet deliver therefore does not
-count. The probe is read-only: it must not claim an item, change any claim
-token, or change any lease. It returns a `bool`.
+when `next_item` would deliver an item if called now, and `False` otherwise,
+judged by the row states it reads: a pending item whose `available_at` is
+`None` or not later than the queue clock's now counts, and a stale
+in-progress item counts only when `retry_delay` is 0, the item is stale
+under `next_item`'s rule, and its `retry_count` is below `max_retries` (retry
+budget left). A delayed item that `next_item` would not yet deliver therefore
+does not count. The probe is read-only: it must not claim an item, change any
+claim token, or change any lease, and it loads no payload — a due pending
+item whose payload `next_item` would quarantine still counts as due, because
+`next_item` quarantines it rather than skipping it. It returns a `bool`.
 
-The probe is optional. Providers without it keep working, and `run_queue_loop`
-does not call it yet; the conformance kit calls it only to check it when
-present.
+Both probes are optional. `SqliteQueue` implements both `next_due_at` and
+`has_due_item` read-only, so an idle worker on it takes no write lock until
+work is due. `run_queue_worker` calls `next_due_at` when the provider offers
+it, else `has_due_item` when offered (claiming on its first poll, whenever
+the probe reports due work, and once every `lease_timeout` seconds — 30
+seconds when the provider exposes none — so expired leases are reclaimed),
+else `next_item` on every poll. `run_queue_loop` calls
+neither probe. The conformance kit checks `has_due_item` only when present.
 
 ### Signal recipe for `run_queue_worker`
 
@@ -87,7 +122,9 @@ def run_until_signalled(*args, **kwargs) -> QueueWorkerSummary:
 ```
 
 Call `run_until_signalled` in the main thread: only the main thread can
-install signal handlers. Pass your own `stop_event` if you already have
+install signal handlers. On Windows, Ctrl+Break delivery arrives as
+`CTRL_BREAK_EVENT` and reaches the `SIGBREAK` handler; on POSIX, termination
+arrives as `SIGTERM`. Pass your own `stop_event` if you already have
 one; otherwise the recipe creates one.
 
 ### Optional `consume_fresh_attempt`
@@ -188,10 +225,10 @@ A direct `send` caller owns errors that `send` raises. Through `dispatch` or
 [Credentials, Logging, Reports, and Notifications](api.md#credentials-logging-reports-and-notifications)
 and the [Runner Failure Policy](durability.md#runner-failure-policy).
 
-## `transition_sink` on `Engine.run`, `execute_transaction`, and `run_queue_loop`
+## `transition_sink` on `Engine.run`, `execute_transaction`, `run_queue_loop`, and `run_queue_worker`
 
-All three runners — `Engine.run`, `execute_transaction`, and `run_queue_loop` —
-accept an optional keyword-only `transition_sink` (and
+All four runners — `Engine.run`, `execute_transaction`, `run_queue_loop`, and
+`run_queue_worker` — accept an optional keyword-only `transition_sink` (and
 `transition_state_fields`). The callable it names receives one
 `ExecutionTransition` after each lifecycle change. Where a fact falls
 relative to checkpoints — including resume facts, which replay entries
@@ -200,26 +237,32 @@ that may already be durable — is defined in
 send those facts to your own logs, metrics, or audit store; rpacore
 performs no I/O in the sink itself.
 
-In `run_queue_loop` the sink runs synchronously in the worker thread while the
-heartbeat thread renews the lease, so a sink that blocks stalls its item's
-progress. Keep it quick, or hand work to your own queue. The sink must not
-change the transaction: treat each fact as a read-only snapshot to forward,
-not as a handle for steering the run.
+In `run_queue_loop` and `run_queue_worker` the sink runs synchronously in the
+worker thread while the heartbeat thread renews the lease, so a sink that
+blocks stalls its item's progress. Keep it quick, or hand work to your own
+queue. The sink must not change the transaction: treat each fact as a
+read-only snapshot to forward, not as a handle for steering the run.
 
 The sink callable owns its errors. In `Engine.run` and `execute_transaction`,
 a raising sink propagates its exception — fatal signals (`MemoryError`,
 `KeyboardInterrupt`, `SystemExit`) keep their existing rules — as documented
 in the [Execution transition sink](api.md#execution-transition-sink)
-section. In `run_queue_loop`, a raising sink whose exception is an
+section. In both queue runners, a raising sink whose exception is an
 `Exception` other than `MemoryError` fails the item for retry (with no
 queue transition when the lease is lost), stops the worker, and raises the
-sink's exception; see the
+sink's exception — for `run_queue_worker` the factory scope's `__exit__`
+never suppresses it. See the
 [Runner Failure Policy](durability.md#runner-failure-policy).
 
 ## `run_queue_loop` arguments
 
 These arguments are supplied by the calling application for one invocation of
-`run_queue_loop`. An external scheduler or orchestrator starts the worker
+`run_queue_loop`. `run_queue_worker` accepts the shared ones among them
+(`worker_id`, `notifiers`, `logger`, `after_item`, `stop_event`,
+`retry_business_failures`, `transaction_db_path`, `on_finish`,
+`transition_sink`, `transition_state_fields`) plus its own scope and limit
+arguments; see the worker entry in [API](api.md). An external scheduler or
+orchestrator starts the worker
 invocation; it does not call these hooks across a process boundary. Error
 handling for the runner-owned dispositions is summarized in the
 [Runner Failure Policy](durability.md#runner-failure-policy).
@@ -259,14 +302,17 @@ and swallowed by the runner, as documented in the
 
 ### `resource_scope`
 
-The runner enters `resource_scope` before claiming any item and exits it
-after processing. Resources it yields are copied into each item's context.
+`run_queue_loop` enters `resource_scope` before claiming any item and exits
+it after processing. Resources it yields are copied into each item's context.
 Use it to open shared resources once per invocation and close them paired
-with that opening.
+with that opening. `run_queue_worker's` `resource_scope_factory` inverts the
+timing instead: a fresh scope is opened after a claim (the lease heartbeat
+already running) and before `build_transaction`, re-entered after recycles
+and idle releases; see [API](api.md).
 
-Your scope owns its setup and cleanup errors. Setup failures stop the run
-before any claim, and cleanup failures propagate after queue outcomes already
-decided, as documented in the
+Your scope owns its setup and cleanup errors. For `run_queue_loop`, setup
+failures stop the run before any claim, and cleanup failures propagate after
+queue outcomes already decided, as documented in the
 [Runner Failure Policy](durability.md#runner-failure-policy).
 
 ### `stop_event`

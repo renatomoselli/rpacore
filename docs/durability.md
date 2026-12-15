@@ -307,8 +307,10 @@ Transient SQLite `locked` or `busy` renewal errors are retried briefly before
 they are treated as renewal failures.
 
 If renewal proves the worker no longer owns the item, the runner records a
-`QueueLeaseLostError`, logs the item and worker identifiers, skips the final
-`complete()` or `fail()` call, and claims no further work. A step already
+`QueueLeaseLostError`, logs the item and worker identifiers, and skips the
+final `complete()` or `fail()` call; `run_queue_loop()` then claims no
+further work, while `run_queue_worker` continues with the next claim. A step
+already
 executing when the lease is lost cannot be safely terminated by RPA Core and may
 finish external side effects before the next checkpoint or final transition
 observes the loss. Queue delivery is therefore at least once; steps should be
@@ -368,6 +370,20 @@ shared runtime resources. It is entered before queue claims and exited after
 item processing. Setup failures prevent queue claims. Cleanup failures propagate
 after already-decided queue outcomes.
 
+`run_queue_worker` follows the same separation with two differences in scope
+and claiming. Its `resource_scope_factory` is entered after an item is
+claimed — the item's lease heartbeat is already running — and before
+`build_transaction`, and only when no scope is currently open, so an empty
+poll never opens a scope; each item in the scope receives a shallow copy of
+the yielded resources. The worker never treats a true `__exit__` return as
+suppression: an exception leaving item processing exits the scope once with
+that exception and propagates. The policies below are shared by both runners
+unless a row or paragraph names one runner. The named differences are: lease
+loss stops `run_queue_loop` but not `run_queue_worker`; exhausted claim
+retries stop `run_queue_loop` but become an empty poll in
+`run_queue_worker`; and scope entry timing and suppression differ as
+described above.
+
 For the built-in `SqliteQueue.next_item` method, the runner retries transient
 SQLite lock/busy claim failures with at most three total calls and two waits
 of 0.05 and 0.1 seconds. A subclass inheriting that method receives the same
@@ -379,9 +395,13 @@ busy timeout still applies; this attempt budget is not a hard elapsed-time limit
 
 Built-in claims prepare the returned item before committing the item and its
 attempt together. A failed read, decoding operation or commit rolls back that
-new claim. Exhausted lock errors and other claim failures propagate without
-counting an unclaimed item as processed or failed. `after_item` is not called
-for an unsuccessful claim; `on_finish` still receives counts for work already
+new claim. In `run_queue_loop`, exhausted lock errors and other claim
+failures propagate without counting an unclaimed item as processed or
+failed. The worker differs only at the contention boundary: when its
+built-in claim exhausts transient-lock retries, it logs a
+`queue_claim_contended` warning, treats the poll as empty and keeps running;
+any other claim error propagates. `after_item` is not called for an
+unsuccessful claim; `on_finish` still receives counts for work already
 claimed. Queue delivery and external effects remain at least once.
 
 Retry diagnostics use `queue_claim_retry`, with worker, attempt, maximum attempts
@@ -391,6 +411,12 @@ logs `queue_run_completed`. A propagating error, including a fatal `on_finish`
 error, logs `queue_run_aborted` at ERROR with the partial counts and exception.
 JSON log v3 names these new events `rpacore.queue.claim.retry` and
 `rpacore.queue.run.aborted`; completion retains `rpacore.queue.run_completed`.
+
+While idle, the worker claims according to the probe contract in
+[Extension Points](extension-points.md#optional-next_due_at): it prefers
+`next_due_at` when offered, then `has_due_item`, and claims on every poll
+only when the provider offers neither. On `SqliteQueue` both probes are
+read-only, so an idle worker takes no write lock until work is due.
 
 `after_item` is a per-item observer for ordinary item outcomes. It receives
 `(QueueItem, Transaction | None, Exception | None)` after execution,
@@ -417,14 +443,16 @@ exception. While the worker's lease holds, the item still produces its
 report and notifications and its `after_item` call (with the sink's
 exception as the error), and the item is failed with retry; the queue item
 is never completed. When the lease is confirmed lost, the item gets no queue
-transition — the usual lease-loss disposition — and counts as lease lost. Either way the worker claims no
-further item, stops, and the sink's exception is raised from `run_queue_loop`,
-after `on_finish` runs once, even when `resource_scope.__exit__` returns a
-truthy value: a suppressing `resource_scope` does not swallow a sink error.
+transition — the usual lease-loss disposition — and counts as lease lost. Either way both runners claim no
+further item and stop, and the sink's exception is raised after `on_finish`
+runs once — for `run_queue_loop` even when `resource_scope.__exit__` returns
+a truthy value, and for `run_queue_worker` the scope exit never suppresses
+it either: a suppressing scope does not swallow a sink error.
 Fatal signals (`MemoryError`, `KeyboardInterrupt`, `SystemExit`) keep the
 existing fatal-signal policy and propagate unwrapped, with no queue transition.
 
-`on_finish` is a final summary observer. It receives `QueueRunSummary` exactly
+`on_finish` is a final summary observer. It receives the run summary —
+`QueueRunSummary`, or `QueueWorkerSummary` from `run_queue_worker` — exactly
 once from the runner's finalization path, including empty-queue runs and
 `resource_scope` setup failures that happen before the item loop starts.
 Ordinary `on_finish` exceptions are logged as `on_finish_error`, increment
@@ -446,9 +474,12 @@ Runner failure dispositions:
 
 | Boundary | Ordinary outcome | Fatal signal outcome |
 | --- | --- | --- |
-| resource setup | propagates before queue claim | propagates |
+| resource setup (`run_queue_loop` `resource_scope`) | propagates before queue claim | propagates |
 | transaction storage preparation | transient lock/busy retried up to three total calls (0.05s and 0.10s waits); stop checked between attempts ends the run normally through `queue_run_completed`; exhaustion and other errors propagate through `queue_run_aborted` | propagates |
-| queue claim | built-in SQLite lock/busy retries up to three total calls; exhaustion, other errors and custom-provider errors propagate without item failure counts | propagates |
+| queue claim (`run_queue_loop`) | built-in SQLite lock/busy retries up to three total calls; exhaustion, other errors and custom-provider errors propagate without item failure counts | propagates |
+| queue claim (`run_queue_worker`) | built-in SQLite lock/busy retries up to three total calls; on exhaustion the worker logs `queue_claim_contended`, treats the poll as empty and keeps running; other errors propagate | propagates |
+| resource scope entry (`run_queue_worker` `resource_scope_factory`) | entered after the claim (heartbeat running) and before transaction build, only when no scope is open; on entry failure the item does not run — it is failed with retry (no transition when its lease is lost), the scope's `__exit__` runs exactly once when `__enter__` returned, the worker stops, and the exception propagates after `on_finish` | propagates |
+| idle wait and due probes (`run_queue_worker`) | per the probe contract in extension-points.md: `next_due_at` when callable, else `has_due_item` when callable (first poll claims without probing), else a claim on every poll; a `has_due_item`-only worker also claims once per `lease_timeout` (30 seconds when the provider exposes none) to reclaim expired leases; a lock-contended built-in probe counts as due | propagates |
 | transaction build | item fails with queue retry unless validation is terminal | propagates |
 | payload/state validation | terminal queue failure without retry | propagates |
 | engine system failure | queue failure with retry | propagates |
@@ -458,8 +489,12 @@ Runner failure dispositions:
 | reporting or notification | logged; intended queue outcome preserved | propagates |
 | `after_item` | logged; intended queue outcome preserved; skipped after confirmed lease loss | propagates |
 | final `complete()`/`fail()` transition | transient SQLite lock/busy is retried; non-transient errors propagate | propagates |
-| lease loss | increments `QueueRunSummary.failed`, logs `queue_item_lease_lost`, skips final transition, stops claiming work | propagates if heartbeat failure is fatal |
-| resource cleanup | propagates after already-decided queue outcomes | propagates |
+| lease loss (`run_queue_loop`) | increments `failed` and `lease_lost`, logs `queue_item_lease_lost`, skips final transition, stops claiming work | propagates if heartbeat failure is fatal |
+| lease loss (`run_queue_worker`) | increments `failed` and `lease_lost`, logs `queue_item_lease_lost` with a message that the worker continues, makes no `complete()` or `fail()` call for the lost item, and continues claiming | propagates if heartbeat failure is fatal |
+| resource scope exit and release (`run_queue_worker`) | a failing `__exit__` is not called again; the worker claims no further item and the exception propagates after `on_finish`, leaving settled queue outcomes unchanged | propagates |
+| scope health check (`run_queue_worker` `scope_check`) | returning `False` or raising logs `resource_scope_unhealthy` and exits the scope without changing the item's outcome | propagates |
+| idle scope release (`run_queue_worker` `release_scope_after_idle`) | `0.0` releases the open scope on the first empty poll; a positive value releases it that many seconds after the first empty poll following the last item; `None` keeps one scope for the whole run | propagates |
+| resource cleanup (`run_queue_loop`) | propagates after already-decided queue outcomes | propagates |
 | `on_finish` | logged and swallowed | propagates |
 
 The runner keeps a small number of broad `except Exception` boundaries to
@@ -471,7 +506,24 @@ boundaries do not suppress fatal process signals.
 After confirmed lease loss, the old worker records the item as failed in its run
 summary but leaves the queue row untouched. If another worker already claimed
 the item, that worker owns the next transition. If no worker owns it, normal
-lease expiry makes the item reclaimable later.
+lease expiry makes the item reclaimable later. `run_queue_loop()` stops
+claiming after the loss; `run_queue_worker` instead continues with the next
+claim, because a long-lived worker must outlast one item's override.
+
+Both runners renew a claimed item's lease from a heartbeat thread while the
+item runs, and both share one limitation: a step, callback, or sink that holds
+the GIL for longer than the lease can starve that heartbeat thread, so a
+renewal arrives late or the lease expires underneath a running item. This
+limit applies to every runner, not only to the custom-provider mode below.
+When a renewal lands more than twice the renewal interval after the claim or
+the previous renewal — capped at half the provider's `lease_timeout` when
+that is smaller — the runner logs a `queue_lease_renewal_late` warning with
+the gap and the `lease_timeout`, and the item's processing continues
+unchanged. Providers should expose `lease_timeout` in seconds and finish each
+renewal well within it, and steps should keep any GIL-holding section well
+inside the lease: choose a `lease_timeout` comfortably longer than the
+longest such section rather than expecting the heartbeat thread to preempt
+it. Only work in a separate process escapes this limit.
 
 ## Custom Queue Providers with Local Checkpoints
 
@@ -530,11 +582,11 @@ A provider used in this mode must meet all of these:
 | --- | --- |
 | A redelivered item's bound transaction is already saved as successful because the worker died before `complete()`, or its response was lost | The runner calls `complete()` without running a step. |
 | A claimed item's `transaction_id` is not in the local database | No step runs and nothing is saved; the binding is left unchanged and the runner calls `fail()` with `retry=False`. |
-| A claimed item, bound or not, has an empty `claim_token` | No step runs and nothing is saved; the runner makes a lease-lost stop: no `complete()` or `fail()` call, the item counts as `failed` and `lease_lost`, `after_item` is not called, and the loop claims no further item. |
-| A lease check or `bind_transaction` raises `QueueLeaseLostError` | No step starts and the runner makes a lease-lost stop. A checkpoint whose lease check was refused stays unsaved, so no step is left recorded as started. |
+| A claimed item, bound or not, has an empty `claim_token` | No step runs and nothing is saved; the runner makes a lease-lost stop: no `complete()` or `fail()` call, the item counts as `failed` and `lease_lost`, `after_item` is not called, and `run_queue_loop` claims no further item (`run_queue_worker` counts the loss and continues claiming). |
+| A lease check or `bind_transaction` raises `QueueLeaseLostError` | No step starts and the runner makes a lease-lost stop (`run_queue_loop` stops claiming; `run_queue_worker` counts the loss with no transition for that item and continues claiming). A checkpoint whose lease check was refused stays unsaved, so no step is left recorded as started. |
 | A lease check or `bind_transaction` raises any other ordinary exception | The step does not start and the runner calls `fail()` with `retry=True`. |
-| A step finishes after the heartbeat recorded a lost claim | The step's result is saved before the lease-lost stop, unless a stale revision rejects the save, so a redelivery on the same machine does not run that step again. |
-| Another worker saved the transaction after this worker loaded it | This worker's next save raises `TransactionFenceError`, changes no row, and makes a lease-lost stop. |
+| A step finishes after the heartbeat recorded a lost claim | The step's result is saved before the lease is recorded lost, unless a stale revision rejects the save, so a redelivery on the same machine does not run that step again. |
+| Another worker saved the transaction after this worker loaded it | This worker's next save raises `TransactionFenceError`, changes no row, and makes a lease-lost stop (`run_queue_loop` stops claiming; `run_queue_worker` counts the loss with no transition for that item and continues claiming). |
 | The worker died after the first local save and before the binding | Redelivery runs a new transaction once from its first step; the unbound record stays saved as pending. |
 | A local save fails for a reason other than a stale revision | The runner does not call `complete()`; it calls `fail()` with the same `retry` value the `SqliteQueue` mode uses for the same failure. The item is retried unless the step was a business failure, the data failed validation, or the database shows the save after a finished step did land. |
 | The binding was stored but its response was lost, or the worker died after the binding and before the first lease check | Redelivery resumes the bound transaction, runs each step once, and records no `step_interrupted` entry. |
@@ -544,7 +596,9 @@ A provider used in this mode must meet all of these:
 Four boundaries in this table deserve emphasis. First, the worker stopped by
 a rejected stale-revision save can be the current owner: the stale worker's
 saved step is the newer record, the owner's first save fails, and the owner
-makes a lease-lost stop without a queue transition. Its item returns after
+makes a lease-lost stop without a queue transition (`run_queue_loop` stops
+claiming there; `run_queue_worker` counts the loss and continues claiming).
+Its item returns after
 the lease expires, and the next delivery reads the step the stale worker
 saved, so no finished step is lost. Second, a step recorded as
 `step_interrupted` may never have run: `step_started` is saved before the step
@@ -566,10 +620,10 @@ step starts after that. The renewal interval is one third of the provider's
 when the provider exposes no `lease_timeout`. Providers should expose
 `lease_timeout` in seconds, or keep leases of at least 30 seconds, and finish
 each `renew_lease` call — its own bounded retries included — within one third
-of the lease. A step that holds the GIL for longer than the lease can starve
-the heartbeat thread past that bound; that is a known limitation of this
-mode, and such steps need a lease comfortably longer than their longest
-GIL-holding section.
+of the lease. The GIL-holding heartbeat limitation, the
+`queue_lease_renewal_late` warning, and the `lease_timeout` guidance for it
+apply to every runner and are stated once in the
+[Runner Failure Policy](#runner-failure-policy) above.
 
 ## Extension and Event API Decision
 
@@ -1140,8 +1194,9 @@ failed and the item is retried, unless the failure happened after a terminal
 business-failed step outcome, the work failed validation, or the database
 shows that the save after a finished step did land — in those cases a retry
 would replay work whose outcome is already decided or already saved. A stale
-claim or revision is a fencing failure instead: it stops the worker without a
-queue transition (see
+claim or revision is a fencing failure instead: `run_queue_loop` stops
+without a queue transition, while `run_queue_worker` counts the loss, makes
+no transition for that item, and continues claiming (see
 [Custom Queue Providers with Local Checkpoints](#custom-queue-providers-with-local-checkpoints)
 for the custom-provider case).
 

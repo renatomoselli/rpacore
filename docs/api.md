@@ -361,6 +361,7 @@ summary prose is for people rather than semantic parsing.
 | `QueuePage`, `query_queue_items(db_path, *, statuses=None, cursor=None, limit=100)`, `query_queue_attempts(db_path, *, item_id=None, cursor=None, limit=100)`, `query_queue_poison_events(db_path, *, item_id=None, cursor=None, limit=100)` | One typed page of items, claim attempts or poison events. | Always read-only; never creates, migrates, reclaims or quarantines. Requires existing current-schema storage and refuses WAL before opening SQLite. |
 | `QueueItem`, `QueueStatus`, `QueueLeaseLostError`, `QueueAdminEvent`, `QueueAttempt`, `QueueAttemptOutcome`, `QueuePoisonEvent`, `QueueProvider`, `SqliteQueue` | Queue item model, statuses, claim-loss error, audited overrides, attempt/disposition records, provider contract, and SQLite implementation. | `SqliteQueue` creates/migrates and mutates SQLite queue state. Every claim receives an opaque `claim_token`; claimed-worker mutations require the current token. Its `fail()` returns the durable `retry_scheduled` or `failed` attempt disposition; custom providers may return `None` when they cannot attest it. `list_attempts()` exposes one final outcome per post-v4 claim without fabricating history for older rows. |
 | `QueueRunSummary`, `run_queue_loop` | Process claimed queue items through user factories and `Engine`. Accepts optional keyword-only `transition_sink` and `transition_state_fields`, forwarded to `Engine.run()` when a sink is given (see [Execution transition sink](#execution-transition-sink)). Fatal `MemoryError`, `KeyboardInterrupt`, and `SystemExit` signals propagate after deterministic cleanup. | `processed` and `failed` remain compatibility aggregates. Use `retry_scheduled`, `terminal_failed`, `lease_lost`, and `transition_unknown` for disposition truth; unknown is never inferred from a requested retry flag. Mutates queue and transaction SQLite databases; renews leases; checkpoints transactions when `transaction_db_path` is configured. With `SqliteQueue`, durable checkpoints atomically validate its claim token plus transaction revision in one commit; with a custom `QueueProvider` the runner saves locally, binds through the provider, and lease-checks before each step starts — see [Custom Queue Providers with Local Checkpoints](durability.md#custom-queue-providers-with-local-checkpoints). Every post-claim exit stops and joins its lease heartbeat. |
+| `QueueWorkerSummary`, `QueueWorkerStopReason`, `run_queue_worker` | Long-running worker: claim and process items as they become due, waiting in-process for items added later and for delayed retries, then return a summary with the reason it stopped. | Carries every `QueueRunSummary` total for the whole run, plus `stop_reason` and `scopes_entered`; see [Long-running queue worker](#long-running-queue-worker). Mutates queue and transaction databases and renews leases as `run_queue_loop` does. |
 
 `QueueItem.available_at: datetime | None` exposes the persisted next eligible UTC
 instant; `None` means no outstanding delay. The field is appended after existing
@@ -486,6 +487,83 @@ and attempt **claim tokens**. Treat them as sensitive; the
 payloads fail item decoding without quarantine or partial results; attempts and
 poison events remain independently inspectable. No attempt history is invented
 for pre-tracking rows. Storage errors propagate without repair or migration.
+
+### Long-running queue worker
+
+`run_queue_worker(queue, engine, build_transaction, config, credentials, *, ...)`
+is the long-lived counterpart of `run_queue_loop`. Where `run_queue_loop`
+drains the items eligible now and returns, the worker keeps polling and
+processing items added later and delayed retries when they fall due, until a
+stop condition ends the run. It returns a `QueueWorkerSummary`, which carries
+every `QueueRunSummary` total for the whole run plus two worker fields:
+`stop_reason`, the `QueueWorkerStopReason` member that ended the run, and
+`scopes_entered`, the number of resource scopes entered during the run.
+`on_finish`, when given, is called exactly once with that summary.
+
+The stop reasons are `QueueWorkerStopReason.STOP_EVENT` (`"stop_event"`),
+`MAX_ITEMS` (`"max_items"`), and `MAX_DURATION` (`"max_duration"`). A stop
+request never abandons an item mid-run: the item in flight finishes with its
+queue transition, and no further item is claimed.
+
+Worker arguments (all keyword-only after `credentials`):
+
+- `resource_scope_factory=None`: zero-argument callable returning a context
+  manager; called to open a fresh scope when an item is claimed and none is
+  open.
+- `poll_interval=1.0`: seconds for the first idle wait; backoff doubles from
+  here after each empty poll.
+- `max_poll_interval=30.0`: cap, in seconds, on the idle backoff wait; must be
+  at least `poll_interval`.
+- `max_items=None`: claim at most this many items, then stop with
+  `"max_items"`.
+- `max_duration=None`: stop with `"max_duration"` once this many seconds have
+  passed since the worker started.
+- `release_scope_after_idle=0.0`: release the open scope after this many idle
+  seconds (`0.0` releases on the first empty poll); `None` keeps one scope for
+  the whole run.
+- `recycle_after_items=None`: exit the scope after this many items were
+  processed in it.
+- `recycle_after_seconds=None`: exit the scope once it has been open this many
+  seconds or more when an item settles.
+- `recycle_after_failures=None`: exit the scope after this many items in a row
+  settled without completing.
+- `scope_check=None`: callable receiving a copy of the scope resources;
+  returning `False` or raising exits the scope as unhealthy without changing
+  the item's outcome.
+- `worker_id=""`: claim identity; when empty, the machine hostname is used.
+- `stop_event=None`: a `threading.Event` the worker checks between polls;
+  setting it stops with `"stop_event"` after the item in flight.
+
+The other keyword arguments match `run_queue_loop` (`worker_id` is listed
+above; also `notifiers=None`, `logger=None`, `after_item=None`,
+`retry_business_failures=False`, `transaction_db_path=None`,
+`on_finish=None`, `transition_sink=None`, `transition_state_fields=()`).
+
+Differences from `run_queue_loop`:
+
+- The worker waits for later and delayed work instead of draining once and
+  returning; when the provider offers a due probe it asks when work next
+  falls due (see [Extension Points](extension-points.md) for the probe
+  contract) instead of claiming blindly, and with neither probe it claims
+  on every poll.
+- Resource scope comes from a `resource_scope_factory` callable rather than a
+  `resource_scope` instance, because a single context manager cannot be
+  re-entered after a recycle. The factory is called after an item is claimed
+  (its lease heartbeat is already running) and before `build_transaction`;
+  the yielded `dict` (or `None`) is shallow-copied into each item's resources,
+  so objects from a released or recycled scope never reach a later item.
+- The worker never suppresses an error through the scope's `__exit__`: when
+  item processing raises, the scope is exited once with that exception and
+  the exception propagates even if `__exit__` returns a true value.
+- One item's lease loss does not stop the worker: the item is counted as
+  failed and lease-lost, no `complete()` or `fail()` call is made for it, and
+  the worker claims the next item. Exhausted claim retries under SQLite lock
+  contention likewise become an empty poll with a `queue_claim_contended`
+  warning instead of ending the run. See the
+  [Runner Failure Policy](durability.md#runner-failure-policy).
+
+Concurrent workers on one queue need distinct `worker_id` values, so each
+worker's claims stay identifiable and its idle jitter stays spread out.
 
 ### Testing helpers
 

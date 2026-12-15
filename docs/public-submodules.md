@@ -21,6 +21,10 @@ Queue inspection follows the same boundary: import `QueuePage`, `get_queue_item`
 details. Delivery timing in `_queue_retry` is private as well; applications use
 `SqliteQueue` settings and the top-level `QueueItem.available_at` field.
 
+The long-running worker follows the same boundary: `rpacore._worker` is a
+private implementation detail. Import `run_queue_worker`, `QueueWorkerSummary`
+and `QueueWorkerStopReason` from `rpacore`.
+
 `rpacore.testing` is a public submodule even though it is not re-exported from
 the top-level package. Import `check_queue_provider` from `rpacore.testing` to
 check a custom `QueueProvider` against the obligations `run_queue_loop` relies

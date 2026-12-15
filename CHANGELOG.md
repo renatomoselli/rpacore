@@ -6,6 +6,14 @@ All notable user-facing changes are recorded here.
 
 ### Added
 
+- Added `run_queue_worker`, a long-running queue worker that waits for new and
+  delayed work and stops on a stop event, an item count, or a duration,
+  returning `QueueWorkerSummary` with a `QueueWorkerStopReason`.
+  `SqliteQueue.has_due_item` and the optional `next_due_at` provider hint,
+  checked by the conformance kit's `due-time` obligation, let it wait without
+  taking the write lock, and a late lease renewal is logged as
+  `queue_lease_renewal_late`. No schema change; no examples-repository update
+  is required.
 - `run_queue_loop` now checkpoints locally with any `QueueProvider`, not only
   `SqliteQueue`: passing a custom provider together with
   `transaction_db_path` saves the transaction to the worker's local database,
