@@ -440,6 +440,13 @@ def _uses_builtin_claim(queue: QueueProvider) -> bool:
     )
 
 
+def _is_builtin_probe(queue: QueueProvider, probe: object, method_name: str) -> bool:
+    """True when ``probe`` is SqliteQueue's own method on a built-in-claim queue."""
+    return _uses_builtin_claim(queue) and (
+        getattr(probe, "__func__", None) is getattr(SqliteQueue, method_name, None)
+    )
+
+
 def _add_cleanup_failure_note(
     active_error: BaseException,
     cleanup_name: str,
@@ -1041,15 +1048,23 @@ def _stop_lease_heartbeat_preserving_error(heartbeat: _LeaseHeartbeat) -> None:
         _add_cleanup_failure_note(active_error, "lease heartbeat", cleanup_error)
 
 
-def _lease_renewal_interval(queue: QueueProvider) -> float:
+def _lease_timeout_seconds(queue: QueueProvider) -> float | None:
+    """The provider's lease timeout when it is a real number above 0, else None."""
     lease_timeout = getattr(queue, "lease_timeout", None)
     if (
         isinstance(lease_timeout, (int, float))
         and not isinstance(lease_timeout, bool)
         and lease_timeout > 0
     ):
+        return float(lease_timeout)
+    return None
+
+
+def _lease_renewal_interval(queue: QueueProvider) -> float:
+    lease_timeout = _lease_timeout_seconds(queue)
+    if lease_timeout is not None:
         return min(
-            max(float(lease_timeout) / 3.0, 0.1),
+            max(lease_timeout / 3.0, 0.1),
             _DEFAULT_LEASE_RENEWAL_INTERVAL_SECONDS,
         )
     return _DEFAULT_LEASE_RENEWAL_INTERVAL_SECONDS

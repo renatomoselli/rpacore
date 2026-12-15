@@ -5,6 +5,7 @@ from __future__ import annotations
 import logging
 import random
 import socket
+import sqlite3
 import threading
 import time
 from collections.abc import Iterable
@@ -15,6 +16,7 @@ from typing import Callable
 
 from rpacore._clock import _Clock, _SYSTEM_CLOCK
 from rpacore._kernel import _TransitionSinkError
+from rpacore._sqlite_retry import is_transient_sqlite_lock
 from rpacore.credentials import CredentialProvider
 from rpacore.engine import Engine
 from rpacore.logger import get_logger
@@ -24,9 +26,12 @@ from rpacore.runner import (
     QueueRunSummary,
     _clock_for_queue,
     _finish_queue_run,
+    _is_builtin_probe,
+    _lease_timeout_seconds,
     _next_item_with_retries,
     _prepare_queue_run,
     _run_one_claimed_item,
+    _uses_builtin_claim,
 )
 from rpacore.transaction import Transaction
 from rpacore.transition import ExecutionTransition
@@ -63,13 +68,120 @@ class _IdleBackoff:
 def _idle_wait(clock: _Clock, wait_event: threading.Event, seconds: float) -> None:
     """Wait idle: interruptibly on the system clock, else via the fake clock.
 
-    S6 slices the system-clock wait to at most 1 s; with an injected clock
-    one ``sleep`` lets tests advance time and set the stop event.
+    The system-clock wait runs in slices of at most 1 s so a stop request
+    is honoured promptly even when the blocking wait is not interrupted;
+    with an injected clock one ``sleep`` lets tests advance time and set
+    the stop event.
     """
     if clock is _SYSTEM_CLOCK:
-        wait_event.wait(seconds)
+        deadline = _monotonic() + seconds
+        while True:
+            remaining = deadline - _monotonic()
+            if remaining <= 0:
+                return
+            if wait_event.wait(min(1.0, remaining)):
+                return
     else:
         clock.sleep(seconds)
+
+
+class _Poller:
+    """Decide claim-now vs idle-wait for one poll, owning probe state.
+
+    The wake-time probe is chosen once: ``next_due_at`` when callable, else
+    ``has_due_item`` when callable, else no probe (claim every poll). A probe
+    counts as built-in only when the queue also uses the built-in claim and
+    the probe is SqliteQueue's own method, compared against the class
+    attribute at selection time; a lock-contended built-in probe counts as
+    due. ``wait_seconds`` returns ``None`` to claim now, else the idle wait.
+    """
+
+    def __init__(
+        self,
+        queue: QueueProvider,
+        *,
+        clock: _Clock,
+        rng: random.Random,
+        backoff: _IdleBackoff,
+        poll_interval: float,
+    ) -> None:
+        self._clock = clock
+        self._rng = rng
+        self._backoff = backoff
+        self._poll_interval = poll_interval
+        self._next_due_at_probe = getattr(queue, "next_due_at", None)
+        self._has_due_probe = None
+        self._builtin_next_due = False
+        self._builtin_has_due = False
+        if callable(self._next_due_at_probe):
+            self._builtin_next_due = _is_builtin_probe(
+                queue, self._next_due_at_probe, "next_due_at"
+            )
+        else:
+            self._next_due_at_probe = None
+            candidate = getattr(queue, "has_due_item", None)
+            if callable(candidate):
+                self._has_due_probe = candidate
+                self._builtin_has_due = _is_builtin_probe(
+                    queue, candidate, "has_due_item"
+                )
+        lease_timeout = _lease_timeout_seconds(queue)
+        self._reclaim_interval = lease_timeout if lease_timeout is not None else 30.0
+        self._last_claim_at: float | None = None
+
+    def note_claim(self) -> None:
+        self._last_claim_at = _monotonic()
+
+    def wait_seconds(self) -> float | None:
+        if self._next_due_at_probe is not None:
+            return self._wait_for_next_due_at()
+        if self._has_due_probe is not None:
+            return self._wait_for_has_due()
+        return None
+
+    def _wait_for_next_due_at(self) -> float | None:
+        assert self._next_due_at_probe is not None
+        try:
+            due_at = self._next_due_at_probe()
+        except sqlite3.OperationalError as exc:
+            if self._builtin_next_due and is_transient_sqlite_lock(exc):
+                return None
+            raise
+        if due_at is None:
+            return self._backoff.next_wait()
+        if not (
+            isinstance(due_at, datetime)
+            and due_at.tzinfo is not None
+            and due_at.tzinfo.utcoffset(due_at) is not None
+        ):
+            raise TypeError(
+                "run_queue_worker: queue.next_due_at() must return "
+                "an aware datetime or None"
+            )
+        now = self._clock.now_utc()
+        if due_at > now:
+            # Backoff draw before the wake-jitter draw.
+            backoff_wait = self._backoff.next_wait()
+            wake_wait = (due_at - now).total_seconds() + self._rng.uniform(
+                0.0, self._poll_interval / 4
+            )
+            return min(backoff_wait, wake_wait)
+        return None
+
+    def _wait_for_has_due(self) -> float | None:
+        assert self._has_due_probe is not None
+        if self._last_claim_at is not None and (
+            _monotonic() - self._last_claim_at < self._reclaim_interval
+        ):
+            try:
+                due_now = self._has_due_probe()
+            except sqlite3.OperationalError as exc:
+                if self._builtin_has_due and is_transient_sqlite_lock(exc):
+                    return None
+                raise
+            if not due_now:
+                return self._backoff.next_wait()
+        return None
 
 
 class QueueWorkerStopReason(StrEnum):
@@ -129,43 +241,43 @@ def run_queue_worker(
             clock = _clock_for_queue(queue)
             rng = random.Random(worker_id)
             backoff = _IdleBackoff(rng, poll_interval, max_poll_interval)
-            # The wake-time probe is chosen once. S6 adds the has_due_item
-            # timing (first poll / probe true / reclaim interval) here;
-            # until then a has_due_item-only provider claims every poll,
-            # exactly like a provider with neither probe.
-            next_due_at_probe = getattr(queue, "next_due_at", None)
-            if not callable(next_due_at_probe):
-                next_due_at_probe = None
+            poller = _Poller(
+                queue,
+                clock=clock,
+                rng=rng,
+                backoff=backoff,
+                poll_interval=poll_interval,
+            )
             while True:
                 if stop_event is not None and stop_event.is_set():
                     summary.stop_reason = QueueWorkerStopReason.STOP_EVENT
                     break
-                if next_due_at_probe is not None:
-                    due_at = next_due_at_probe()
-                    if due_at is None:
-                        _idle_wait(clock, wait_event, backoff.next_wait())
-                        continue
+                wait_seconds = poller.wait_seconds()
+                if wait_seconds is not None:
+                    _idle_wait(clock, wait_event, wait_seconds)
+                    continue
+                poller.note_claim()
+                try:
+                    item = _next_item_with_retries(
+                        queue, worker_id=worker_id, log=log, stop_event=stop_event
+                    )
+                except sqlite3.OperationalError as exc:
                     if not (
-                        isinstance(due_at, datetime)
-                        and due_at.tzinfo is not None
-                        and due_at.tzinfo.utcoffset(due_at) is not None
+                        _uses_builtin_claim(queue) and is_transient_sqlite_lock(exc)
                     ):
-                        raise TypeError(
-                            "run_queue_worker: queue.next_due_at() must return "
-                            "an aware datetime or None"
-                        )
-                    now = clock.now_utc()
-                    if due_at > now:
-                        # Backoff draw before the wake-jitter draw.
-                        backoff_wait = backoff.next_wait()
-                        wake_wait = (due_at - now).total_seconds() + rng.uniform(
-                            0.0, poll_interval / 4
-                        )
-                        _idle_wait(clock, wait_event, min(backoff_wait, wake_wait))
-                        continue
-                item = _next_item_with_retries(
-                    queue, worker_id=worker_id, log=log, stop_event=stop_event
-                )
+                        raise
+                    log.warning(
+                        "Queue claim contended; treating poll as empty: %s",
+                        exc,
+                        extra={
+                            "event": "queue_claim_contended",
+                            "worker_id": worker_id,
+                            "error": str(exc),
+                        },
+                        exc_info=(type(exc), exc, exc.__traceback__),
+                    )
+                    _idle_wait(clock, wait_event, backoff.next_wait())
+                    continue
                 if item is None:
                     _idle_wait(clock, wait_event, backoff.next_wait())
                     continue

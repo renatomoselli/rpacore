@@ -1,4 +1,4 @@
-"""Tests for rpacore.run_queue_worker (WRK-01 to WRK-04, WRK-06, WRK-14, WRK-18, WRK-21, WRK-34)."""
+"""Tests for rpacore.run_queue_worker (WRK-01 to WRK-08, WRK-14, WRK-15, WRK-18, WRK-20, WRK-21, WRK-34)."""
 
 from __future__ import annotations
 
@@ -21,6 +21,7 @@ from typing import Any, Callable
 
 import pytest
 
+import rpacore._worker as worker_module
 import rpacore.runner as runner_module
 from tests.fake_remote_queue import FakeRemoteQueue, NoProbeQueue
 from tests.sink_helpers import assert_no_sink_wrapper
@@ -833,8 +834,10 @@ def test_WRK_03_backoff_resets_on_claim_receipt_for_lease_lost_item() -> None:
 
 
 def test_WRK_06_noncallable_next_due_at_claims_every_poll() -> None:
-    # S5 interim: has_due_item timing lands in S6. A present-but-non-callable
-    # next_due_at must not be treated as a probe (and must not raise).
+    # A present-but-non-callable next_due_at must not be treated as a probe
+    # (and must not raise): the provider falls back to has_due_item mode,
+    # whose first poll claims without probing, so this due item is claimed
+    # before has_due_item is ever called.
     class NonCallableDueQueue(FakeRemoteQueue):
         next_due_at = None
         has_due_calls = 0
@@ -1145,3 +1148,871 @@ def test_signal_recipe_restores_handlers_when_worker_raises() -> None:
 
     assert received["stop_event"] is caller_event
     assert after == before
+
+
+# ---------------------------------------------------------------------------
+# S6: has_due_item reclaim timing, probe/claim lock rules, prompt idle stop
+# ---------------------------------------------------------------------------
+
+
+def test_WRK_05_first_poll_reclaims_expired_lease_without_probing_has_due_only_provider(
+    tmp_path, monkeypatch
+) -> None:
+    clock = _FakeClock()
+    events: list[str] = []
+
+    class HasDueOnlyQueue(SqliteQueue):
+        next_due_at = None
+
+        def has_due_item(self):
+            events.append("has_due_item")
+            return super().has_due_item()
+
+        def next_item(self, worker_id: str = ""):
+            events.append("next_item")
+            return super().next_item(worker_id)
+
+    queue = HasDueOnlyQueue(
+        {
+            "db_path": str(tmp_path / "queue.db"),
+            "retry_delay": 0,
+            "lease_timeout": 30,
+        }
+    )
+    queue._clock = clock
+    monkeypatch.setattr(worker_module, "_monotonic", clock.monotonic)
+    item = QueueItem(reference="expired-lease", payload={}, created_at=_T0)
+    queue.add(item)
+    claimed = queue.next_item("dead-worker")
+    assert claimed is not None
+    conn = sqlite3.connect(queue.db_path)
+    try:
+        conn.execute(
+            "UPDATE queue_items SET claimed_at = ? WHERE id = ?",
+            ((_T0 - timedelta(seconds=100)).isoformat(), item.id),
+        )
+        conn.commit()
+    finally:
+        conn.close()
+    events.clear()
+
+    stop_event = threading.Event()
+
+    def after_item(queued, transaction, error) -> None:
+        stop_event.set()
+
+    summary = run_queue_worker(
+        queue=queue,
+        engine=Engine(),
+        build_transaction=_success_transaction,
+        config={},
+        credentials=_CREDS,
+        worker_id="wrk05-expired",
+        stop_event=stop_event,
+        after_item=after_item,
+        poll_interval=1.0,
+        max_poll_interval=30.0,
+    )
+
+    # The worker's first poll reclaims the expired lease by claiming at
+    # once: has_due_item is not consulted before that claim.
+    assert events == ["next_item"]
+    assert summary.processed == summary.completed == 1
+    assert summary.stop_reason is QueueWorkerStopReason.STOP_EVENT
+    stored = queue.get_item(item.id)
+    assert stored is not None and stored.status is QueueStatus.SUCCESSFUL
+
+
+def test_WRK_05_reclaim_pass_only_after_lease_timeout_despite_false_probe(
+    monkeypatch,
+) -> None:
+    clock = _FakeClock()
+    stop_event = threading.Event()
+    clock.stop_event = stop_event
+    clock.stop_after_sleeps = 6
+
+    class ReclaimQueue(FakeRemoteQueue):
+        next_due_at = None
+
+        def __init__(self) -> None:
+            super().__init__(lease_timeout=5)
+            self._clock = clock
+            self.has_due_times: list[float] = []
+            self.next_item_times: list[float] = []
+
+        def has_due_item(self):
+            self.has_due_times.append(clock.monotonic())
+            return False
+
+        def next_item(self, worker_id: str = ""):
+            self.next_item_times.append(clock.monotonic())
+            return None
+
+    queue = ReclaimQueue()
+    monkeypatch.setattr(worker_module, "_monotonic", clock.monotonic)
+
+    summary = run_queue_worker(
+        queue=queue,
+        engine=Engine(),
+        build_transaction=_success_transaction,
+        config={},
+        credentials=_CREDS,
+        worker_id="wrk05-reclaim",
+        stop_event=stop_event,
+        poll_interval=1.0,
+        max_poll_interval=30.0,
+    )
+
+    # One backoff draw per idle wait, bases 1, 2, 4, 8, 16, 30 (capped).
+    waits = _expected_backoff_waits(
+        "wrk05-reclaim", [1.0, 2.0, 4.0, 8.0, 16.0, 30.0]
+    )
+    assert clock.sleeps == waits
+    # Cumulative poll times, replaying the fake clock's timedelta rounding.
+    poll_times: list[float] = []
+    replay_now = _T0
+    for wait in waits:
+        replay_now += timedelta(seconds=wait)
+        poll_times.append((replay_now - _T0).total_seconds())
+    # Poll sequence: claim at t0 (first poll, no probe), probe+idle, probe+
+    # idle (elapsed still < 5s), then reclaim claims only: after three waits
+    # at least 5.25s have passed, and each later single wait is >= 6s. The
+    # sixth sleep sets the stop event, so no poll follows it.
+    assert queue.next_item_times == [0.0, poll_times[2], poll_times[3], poll_times[4]]
+    assert queue.has_due_times == poll_times[:2]
+    claim_times = queue.next_item_times
+    assert all(
+        later - earlier >= 5.0
+        for earlier, later in zip(claim_times, claim_times[1:], strict=False)
+    )
+    assert summary.processed == summary.completed == summary.failed == 0
+    assert summary.stop_reason is QueueWorkerStopReason.STOP_EVENT
+
+
+def test_WRK_05_probe_true_claims_before_reclaim_interval(monkeypatch) -> None:
+    clock = _FakeClock()
+    events: list[str] = []
+    item = QueueItem(reference="probe-true", payload={})
+
+    class ProbeTrueQueue(FakeRemoteQueue):
+        next_due_at = None
+
+        def __init__(self) -> None:
+            super().__init__(lease_timeout=30)
+            self._clock = clock
+            self.due = False
+
+        def has_due_item(self):
+            events.append("has_due_item")
+            return self.due
+
+        def next_item(self, worker_id: str = ""):
+            events.append("next_item")
+            return super().next_item(worker_id)
+
+    queue = ProbeTrueQueue()
+    monkeypatch.setattr(worker_module, "_monotonic", clock.monotonic)
+
+    def add_and_mark_due(fake_clock: _FakeClock) -> None:
+        if len(fake_clock.sleeps) == 1:
+            queue.add(item)
+            queue.due = True
+
+    clock.on_sleep = add_and_mark_due
+    stop_event = threading.Event()
+
+    def after_item(queued, transaction, error) -> None:
+        stop_event.set()
+
+    summary = run_queue_worker(
+        queue=queue,
+        engine=Engine(),
+        build_transaction=_success_transaction,
+        config={},
+        credentials=_CREDS,
+        worker_id="wrk05-probe-true",
+        stop_event=stop_event,
+        after_item=after_item,
+        poll_interval=1.0,
+        max_poll_interval=30.0,
+    )
+
+    # First poll claimed empty without probing; the next poll probed True
+    # (well before the 30s reclaim interval) and claimed that same poll.
+    assert events == ["next_item", "has_due_item", "next_item"]
+    assert summary.processed == summary.completed == 1
+    assert summary.stop_reason is QueueWorkerStopReason.STOP_EVENT
+
+
+def test_WRK_07_builtin_next_due_at_transient_lock_treated_as_due(
+    tmp_path, monkeypatch
+) -> None:
+    queue = _sqlite_queue(tmp_path)
+    item = QueueItem(reference="due-now", payload={})
+    queue.add(item)
+    real_next_due_at = SqliteQueue.next_due_at
+    probe_calls = [0]
+
+    def flaky_next_due_at(self):
+        probe_calls[0] += 1
+        if probe_calls[0] == 1:
+            raise sqlite3.OperationalError("database is locked")
+        return real_next_due_at(self)
+
+    monkeypatch.setattr(SqliteQueue, "next_due_at", flaky_next_due_at)
+    stop_event = threading.Event()
+
+    def after_item(queued, transaction, error) -> None:
+        stop_event.set()
+
+    summary = run_queue_worker(
+        queue=queue,
+        engine=Engine(),
+        build_transaction=_success_transaction,
+        config={},
+        credentials=_CREDS,
+        worker_id="wrk07-next-due",
+        stop_event=stop_event,
+        after_item=after_item,
+        poll_interval=0.05,
+    )
+
+    # The lock-contended first probe counted as due and claimed that same
+    # poll; no exception escaped and no second probe was needed.
+    assert probe_calls[0] == 1
+    assert summary.processed == summary.completed == 1
+    stored = queue.get_item(item.id)
+    assert stored is not None and stored.status is QueueStatus.SUCCESSFUL
+
+
+def test_WRK_07_builtin_has_due_item_transient_lock_treated_as_due(
+    tmp_path, monkeypatch
+) -> None:
+    clock = _FakeClock()
+
+    class HasDueOnlySqliteQueue(SqliteQueue):
+        next_due_at = None
+
+    queue = HasDueOnlySqliteQueue(
+        {
+            "db_path": str(tmp_path / "queue.db"),
+            "retry_delay": 0,
+            "lease_timeout": 30,
+        }
+    )
+    queue._clock = clock
+    monkeypatch.setattr(worker_module, "_monotonic", clock.monotonic)
+    item = QueueItem(reference="arrives-after-first-poll", payload={}, created_at=_T0)
+
+    def add_after_first_sleep(fake_clock: _FakeClock) -> None:
+        if len(fake_clock.sleeps) == 1:
+            queue.add(item)
+
+    clock.on_sleep = add_after_first_sleep
+    real_has_due_item = SqliteQueue.has_due_item
+    probe_calls = [0]
+
+    def flaky_has_due_item(self):
+        probe_calls[0] += 1
+        if probe_calls[0] == 1:
+            raise sqlite3.OperationalError("database is locked")
+        return real_has_due_item(self)
+
+    monkeypatch.setattr(SqliteQueue, "has_due_item", flaky_has_due_item)
+    stop_event = threading.Event()
+
+    def after_item(queued, transaction, error) -> None:
+        stop_event.set()
+
+    summary = run_queue_worker(
+        queue=queue,
+        engine=Engine(),
+        build_transaction=_success_transaction,
+        config={},
+        credentials=_CREDS,
+        worker_id="wrk07-has-due",
+        stop_event=stop_event,
+        after_item=after_item,
+        poll_interval=1.0,
+        max_poll_interval=30.0,
+    )
+
+    # First poll claimed empty without probing; the second poll's probe was
+    # lock-contended and counted as due, so the item was claimed that poll.
+    assert probe_calls[0] == 1
+    assert summary.processed == summary.completed == 1
+    stored = queue.get_item(item.id)
+    assert stored is not None and stored.status is QueueStatus.SUCCESSFUL
+
+
+def test_WRK_07_nonbuiltin_probe_transient_lock_propagates() -> None:
+    boom = sqlite3.OperationalError("database is locked")
+
+    class LockingDueQueue(FakeRemoteQueue):
+        def next_due_at(self):
+            raise boom
+
+    queue = LockingDueQueue()
+    queue.add(QueueItem(reference="due-now", payload={}))
+    finishes: list[QueueWorkerSummary] = []
+
+    with pytest.raises(sqlite3.OperationalError) as excinfo:
+        run_queue_worker(
+            queue=queue,
+            engine=Engine(),
+            build_transaction=_success_transaction,
+            config={},
+            credentials=_CREDS,
+            worker_id="wrk07-nonbuiltin",
+            on_finish=finishes.append,
+            poll_interval=1.0,
+        )
+
+    assert excinfo.value is boom
+    assert queue.call_count("next_item") == 0
+    assert len(finishes) == 1
+    assert finishes[0].stop_reason is None
+
+
+def test_WRK_08_claim_contention_logs_warning_keeps_running_then_processes(
+    tmp_path, caplog
+) -> None:
+    # connect_sqlite uses timeout=1 (a 1s busy timeout), so each of the
+    # built-in claim's 3 attempts blocks about a second under the held
+    # BEGIN IMMEDIATE lock: one contended poll takes roughly 3s.
+    queue = _sqlite_queue(tmp_path)
+    item = QueueItem(reference="contended", payload={})
+    queue.add(item)
+    lock_conn = sqlite3.connect(queue.db_path, timeout=1)
+    lock_conn.execute("BEGIN IMMEDIATE")
+
+    stop_event = threading.Event()
+    result: dict[str, object] = {}
+    logger = logging.getLogger("test.worker.claim-contended")
+
+    def after_item(queued, transaction, error) -> None:
+        stop_event.set()
+
+    def run_worker() -> None:
+        try:
+            result["summary"] = run_queue_worker(
+                queue=queue,
+                engine=Engine(),
+                build_transaction=lambda queued: Transaction(
+                    reference=queued.reference, steps=[_NoopStep("step", 1)]
+                ),
+                config={},
+                credentials=_CREDS,
+                worker_id="wrk08",
+                logger=logger,
+                stop_event=stop_event,
+                after_item=after_item,
+                poll_interval=0.1,
+                max_poll_interval=0.5,
+            )
+        except BaseException as exc:  # surfaced by the asserts below
+            result["error"] = exc
+
+    thread = threading.Thread(target=run_worker, daemon=True)
+    started = time.monotonic()
+    try:
+        with caplog.at_level(logging.WARNING, logger=logger.name):
+            thread.start()
+            contended: list[logging.LogRecord] = []
+            deadline = time.monotonic() + 15
+            while time.monotonic() < deadline:
+                contended = [
+                    record
+                    for record in list(caplog.records)
+                    if getattr(record, "event", None) == "queue_claim_contended"
+                ]
+                if contended or not thread.is_alive():
+                    break
+                time.sleep(0.05)
+            # The worker is still running while the lock is held: the
+            # contended claim became an empty poll, not a worker exit.
+            assert thread.is_alive(), result
+            assert contended
+            record = contended[0]
+            assert record.levelno == logging.WARNING
+            assert getattr(record, "worker_id", None) == "wrk08"
+            assert "database is locked" in record.getMessage()
+            assert getattr(record, "error", None) == "database is locked"
+            assert record.exc_info is not None
+            lock_conn.rollback()
+            thread.join(timeout=15)
+    finally:
+        lock_conn.rollback()
+        lock_conn.close()
+        stop_event.set()
+        thread.join(timeout=15)
+    elapsed = time.monotonic() - started
+
+    assert not thread.is_alive()
+    assert "error" not in result
+    summary = result["summary"]
+    assert isinstance(summary, QueueWorkerSummary)
+    assert summary.processed == summary.completed == 1
+    assert summary.stop_reason is QueueWorkerStopReason.STOP_EVENT
+    stored = queue.get_item(item.id)
+    assert stored is not None and stored.status is QueueStatus.SUCCESSFUL
+    assert elapsed < 20
+
+
+def test_WRK_15_stop_event_during_long_idle_wait_returns_promptly_without_another_claim(
+    tmp_path,
+) -> None:
+    class CountingQueue(SqliteQueue):
+        def __init__(self, config) -> None:
+            super().__init__(config)
+            self.next_item_calls = 0
+
+        def next_item(self, worker_id: str = ""):
+            self.next_item_calls += 1
+            return super().next_item(worker_id)
+
+    queue = CountingQueue(
+        {"db_path": str(tmp_path / "queue.db"), "retry_delay": 0}
+    )
+    stop_event = threading.Event()
+    calls_at_stop: list[int] = []
+
+    def set_stop() -> None:
+        calls_at_stop.append(queue.next_item_calls)
+        stop_event.set()
+
+    timer = threading.Timer(0.2, set_stop)
+    timer.start()
+    started = time.monotonic()
+    try:
+        summary = run_queue_worker(
+            queue=queue,
+            engine=Engine(),
+            build_transaction=_success_transaction,
+            config={},
+            credentials=_CREDS,
+            worker_id="wrk15",
+            stop_event=stop_event,
+            poll_interval=30.0,
+            max_poll_interval=30.0,
+        )
+    finally:
+        elapsed = time.monotonic() - started
+        timer.join(timeout=2)
+
+    # The 30s idle wait (in slices of at most 1s) ends with the stop request
+    # instead of running its course, and no claim follows the stop.
+    assert 0.1 <= elapsed < 1.5
+    assert summary.stop_reason is QueueWorkerStopReason.STOP_EVENT
+    assert summary.processed == 0
+    assert calls_at_stop == [0]
+    assert queue.next_item_calls == calls_at_stop[0]
+
+
+# ---------------------------------------------------------------------------
+# S6 fix-pass pins: error classification matrix, reclaim defaults/boundary,
+# repeated contention, multi-slice waits
+# ---------------------------------------------------------------------------
+
+def _contended_records(caplog) -> list[logging.LogRecord]:
+    return [
+        record
+        for record in caplog.records
+        if getattr(record, "event", None) == "queue_claim_contended"
+    ]
+
+
+def test_WRK_08_nonbuiltin_claim_transient_lock_propagates(caplog) -> None:
+    sentinel = sqlite3.OperationalError("database is locked")
+
+    class LockedClaimQueue(FakeRemoteQueue):
+        # No wake probe either: selection must reach the claim directly.
+        next_due_at = None
+        has_due_item = None
+
+        def next_item(self, worker_id: str = ""):
+            raise sentinel
+
+    queue = LockedClaimQueue()
+    queue._clock = _FakeClock()
+    finishes: list[QueueWorkerSummary] = []
+    logger = logging.getLogger("test.worker.nonbuiltin-claim-lock")
+
+    with caplog.at_level(logging.WARNING, logger=logger.name):
+        with pytest.raises(sqlite3.OperationalError) as excinfo:
+            run_queue_worker(
+                queue=queue,
+                engine=Engine(),
+                build_transaction=_success_transaction,
+                config={},
+                credentials=_CREDS,
+                worker_id="wrk08-nonbuiltin",
+                logger=logger,
+                on_finish=finishes.append,
+                poll_interval=1.0,
+            )
+
+    assert excinfo.value is sentinel
+    assert _contended_records(caplog) == []
+    assert len(finishes) == 1
+    assert finishes[0].stop_reason is None
+
+
+def test_WRK_08_builtin_claim_nontransient_error_propagates(
+    tmp_path, monkeypatch, caplog
+) -> None:
+    sentinel = sqlite3.OperationalError("disk I/O error")
+
+    def flaky_next_item(self, worker_id: str = ""):
+        raise sentinel
+
+    monkeypatch.setattr(SqliteQueue, "next_item", flaky_next_item)
+    clock = _FakeClock()
+    # Plain SqliteQueue (no next_item override) so the class-level patch
+    # above is exactly what _uses_builtin_claim compares against.
+    queue = SqliteQueue({"db_path": str(tmp_path / "queue.db"), "retry_delay": 0})
+    queue._clock = clock
+    queue.add(QueueItem(reference="due", payload={}, created_at=_T0))
+    finishes: list[QueueWorkerSummary] = []
+    logger = logging.getLogger("test.worker.builtin-claim-nontransient")
+
+    with caplog.at_level(logging.WARNING, logger=logger.name):
+        with pytest.raises(sqlite3.OperationalError) as excinfo:
+            run_queue_worker(
+                queue=queue,
+                engine=Engine(),
+                build_transaction=_success_transaction,
+                config={},
+                credentials=_CREDS,
+                worker_id="wrk08-builtin-nontransient",
+                logger=logger,
+                on_finish=finishes.append,
+                poll_interval=1.0,
+            )
+
+    assert excinfo.value is sentinel
+    assert _contended_records(caplog) == []
+    assert len(finishes) == 1
+    assert finishes[0].stop_reason is None
+
+
+def test_WRK_07_builtin_probe_nontransient_error_propagates(tmp_path, monkeypatch) -> None:
+    sentinel = sqlite3.OperationalError("disk I/O error")
+
+    def flaky_next_due_at(self):
+        raise sentinel
+
+    monkeypatch.setattr(SqliteQueue, "next_due_at", flaky_next_due_at)
+    clock = _FakeClock()
+    queue = _fake_sqlite_queue(tmp_path, clock)
+    queue.add(QueueItem(reference="due", payload={}, created_at=_T0))
+    finishes: list[QueueWorkerSummary] = []
+
+    with pytest.raises(sqlite3.OperationalError) as excinfo:
+        run_queue_worker(
+            queue=queue,
+            engine=Engine(),
+            build_transaction=_success_transaction,
+            config={},
+            credentials=_CREDS,
+            worker_id="wrk07-builtin-nontransient",
+            on_finish=finishes.append,
+            poll_interval=1.0,
+        )
+
+    assert excinfo.value is sentinel
+    assert queue.next_item_calls == []
+    assert len(finishes) == 1
+    assert finishes[0].stop_reason is None
+
+
+def test_WRK_07_builtin_has_due_nontransient_error_propagates(tmp_path, monkeypatch) -> None:
+    sentinel = sqlite3.OperationalError("disk I/O error")
+
+    def flaky_has_due_item(self):
+        raise sentinel
+
+    class HasDueOnlyQueue(SqliteQueue):
+        next_due_at = None
+
+    monkeypatch.setattr(SqliteQueue, "has_due_item", flaky_has_due_item)
+    clock = _FakeClock()
+    queue = HasDueOnlyQueue({"db_path": str(tmp_path / "queue.db"), "retry_delay": 0})
+    queue._clock = clock
+    item = QueueItem(reference="claimed-first", payload={}, created_at=_T0)
+    queue.add(item)
+    finishes: list[QueueWorkerSummary] = []
+
+    with pytest.raises(sqlite3.OperationalError) as excinfo:
+        run_queue_worker(
+            queue=queue,
+            engine=Engine(),
+            build_transaction=_success_transaction,
+            config={},
+            credentials=_CREDS,
+            worker_id="wrk07-hasdue-nontransient",
+            on_finish=finishes.append,
+            poll_interval=1.0,
+        )
+
+    assert excinfo.value is sentinel
+    # The first poll claimed and completed the item without probing; the
+    # probe error on the next poll propagated instead of claiming again.
+    stored = queue.get_item(item.id)
+    assert stored is not None and stored.status is QueueStatus.SUCCESSFUL
+    assert len(finishes) == 1
+    assert finishes[0].processed == finishes[0].completed == 1
+    assert finishes[0].stop_reason is None
+
+
+def test_WRK_07_nonbuiltin_has_due_transient_lock_propagates() -> None:
+    sentinel = sqlite3.OperationalError("database is locked")
+
+    class LockedHasDueQueue(FakeRemoteQueue):
+        next_due_at = None
+        probe_calls = 0
+
+        def has_due_item(self):
+            self.probe_calls += 1
+            raise sentinel
+
+    queue = LockedHasDueQueue()
+    queue._clock = _FakeClock()
+    finishes: list[QueueWorkerSummary] = []
+
+    with pytest.raises(sqlite3.OperationalError) as excinfo:
+        run_queue_worker(
+            queue=queue,
+            engine=Engine(),
+            build_transaction=_success_transaction,
+            config={},
+            credentials=_CREDS,
+            worker_id="wrk07-nonbuiltin-hasdue",
+            on_finish=finishes.append,
+            poll_interval=1.0,
+        )
+
+    assert excinfo.value is sentinel
+    assert queue.probe_calls == 1
+    assert len(finishes) == 1
+    assert finishes[0].stop_reason is None
+
+
+_LEASE_MISSING = object()
+
+
+class _StubHasDueProvider:
+    """Probe-always-False stub recording claim times on the fake clock."""
+
+    def __init__(self, clock: _FakeClock, lease_timeout=_LEASE_MISSING) -> None:
+        self._clock = clock
+        self.claim_times: list[float] = []
+        self.probe_calls = 0
+        if lease_timeout is not _LEASE_MISSING:
+            self.lease_timeout = lease_timeout
+
+    def has_due_item(self) -> bool:
+        self.probe_calls += 1
+        return False
+
+    def next_item(self, worker_id: str = ""):
+        self.claim_times.append(self._clock.monotonic())
+        return None
+
+
+@pytest.mark.parametrize(
+    "lease_value",
+    [
+        pytest.param(_LEASE_MISSING, id="missing"),
+        pytest.param(None, id="none"),
+        pytest.param(True, id="bool-true"),
+        pytest.param(0, id="zero"),
+        pytest.param(-5, id="negative"),
+        pytest.param("30", id="string"),
+    ],
+)
+def test_WRK_05_reclaim_interval_defaults_to_30_for_invalid_lease_timeout(
+    lease_value, monkeypatch
+) -> None:
+    clock = _FakeClock()
+    stop_event = threading.Event()
+    clock.stop_event = stop_event
+    clock.stop_after_sleeps = 7
+    stub = _StubHasDueProvider(clock, lease_value)
+    monkeypatch.setattr(worker_module, "_monotonic", clock.monotonic)
+
+    run_queue_worker(
+        queue=stub,
+        engine=Engine(),
+        build_transaction=_success_transaction,
+        config={},
+        credentials=_CREDS,
+        worker_id="wrk05-defaults",
+        stop_event=stop_event,
+        poll_interval=1.0,
+        max_poll_interval=30.0,
+    )
+
+    # Every invalid lease_timeout falls back to the 30s reclaim interval:
+    # the second claim happens only once 30s of monotonic time has passed
+    # since the first (a bool True misread as 1 would claim at ~1s).
+    assert stub.claim_times[0] == 0.0
+    assert len(stub.claim_times) >= 2
+    assert 30.0 <= stub.claim_times[1] < 61.0
+
+
+def test_WRK_05_reclaim_interval_honors_positive_float_lease_timeout(monkeypatch) -> None:
+    clock = _FakeClock()
+    stop_event = threading.Event()
+    clock.stop_event = stop_event
+    clock.stop_after_sleeps = 4
+    stub = _StubHasDueProvider(clock, 2.5)
+    monkeypatch.setattr(worker_module, "_monotonic", clock.monotonic)
+
+    run_queue_worker(
+        queue=stub,
+        engine=Engine(),
+        build_transaction=_success_transaction,
+        config={},
+        credentials=_CREDS,
+        worker_id="wrk05-float",
+        stop_event=stop_event,
+        poll_interval=1.0,
+        max_poll_interval=30.0,
+    )
+
+    assert stub.claim_times[0] == 0.0
+    assert len(stub.claim_times) >= 2
+    assert 2.5 <= stub.claim_times[1] < 10.0
+
+
+def test_WRK_05_reclaim_boundary_exact_interval_claims_without_probing(monkeypatch) -> None:
+    clock = _FakeClock()
+    stop_event = threading.Event()
+    clock.stop_event = stop_event
+    clock.stop_after_sleeps = 2
+    stub = _StubHasDueProvider(clock, 5)
+    scripted = iter([0.0, 5.0, 5.0])
+    monkeypatch.setattr(worker_module, "_monotonic", lambda: next(scripted))
+
+    run_queue_worker(
+        queue=stub,
+        engine=Engine(),
+        build_transaction=_success_transaction,
+        config={},
+        credentials=_CREDS,
+        worker_id="wrk05-boundary-exact",
+        stop_event=stop_event,
+        poll_interval=1.0,
+        max_poll_interval=30.0,
+    )
+
+    # At exactly last-claim + interval the reclaim pass claims without
+    # consulting the probe.
+    assert len(stub.claim_times) == 2
+    assert stub.probe_calls == 0
+
+
+def test_WRK_05_reclaim_boundary_just_before_interval_still_probes(monkeypatch) -> None:
+    clock = _FakeClock()
+    stop_event = threading.Event()
+    clock.stop_event = stop_event
+    clock.stop_after_sleeps = 2
+    stub = _StubHasDueProvider(clock, 5)
+    scripted = iter([0.0, 4.999])
+    monkeypatch.setattr(worker_module, "_monotonic", lambda: next(scripted))
+
+    run_queue_worker(
+        queue=stub,
+        engine=Engine(),
+        build_transaction=_success_transaction,
+        config={},
+        credentials=_CREDS,
+        worker_id="wrk05-boundary-before",
+        stop_event=stop_event,
+        poll_interval=1.0,
+        max_poll_interval=30.0,
+    )
+
+    assert len(stub.claim_times) == 1
+    assert stub.probe_calls == 1
+
+
+def test_WRK_08_repeated_claim_contention_warns_twice_then_processes(
+    tmp_path, monkeypatch, caplog
+) -> None:
+    clock = _FakeClock()
+    # Plain SqliteQueue so the patched class-level next_item is the very
+    # function _uses_builtin_claim compares against.
+    queue = SqliteQueue({"db_path": str(tmp_path / "queue.db"), "retry_delay": 0})
+    queue._clock = clock
+    item = QueueItem(reference="contended-twice", payload={}, created_at=_T0)
+    queue.add(item)
+    real_next_item = SqliteQueue.next_item
+    calls: list[int] = []
+
+    def flaky_next_item(self, worker_id: str = ""):
+        calls.append(1)
+        if len(calls) <= 6:
+            raise sqlite3.OperationalError("database is locked")
+        return real_next_item(self, worker_id)
+
+    monkeypatch.setattr(SqliteQueue, "next_item", flaky_next_item)
+    stop_event = threading.Event()
+
+    def after_item(queued, transaction, error) -> None:
+        stop_event.set()
+
+    logger = logging.getLogger("test.worker.claim-contended-twice")
+    with caplog.at_level(logging.WARNING, logger=logger.name):
+        summary = run_queue_worker(
+            queue=queue,
+            engine=Engine(),
+            build_transaction=_success_transaction,
+            config={},
+            credentials=_CREDS,
+            worker_id="wrk08-twice",
+            logger=logger,
+            stop_event=stop_event,
+            after_item=after_item,
+            poll_interval=1.0,
+            max_poll_interval=30.0,
+        )
+
+    contended = _contended_records(caplog)
+    assert len(contended) == 2
+    assert all(record.exc_info is not None for record in contended)
+    assert summary.processed == summary.completed == 1
+    # Two contended polls of 3 attempts each, then the successful claim.
+    assert len(calls) == 7
+
+
+def test_WRK_15_stop_just_after_first_slice_ends_long_wait(tmp_path) -> None:
+    queue = _CountingSqliteQueue(
+        {"db_path": str(tmp_path / "queue.db"), "retry_delay": 0}
+    )
+    stop_event = threading.Event()
+    timer = threading.Timer(1.2, stop_event.set)
+    timer.start()
+    started = time.monotonic()
+    try:
+        summary = run_queue_worker(
+            queue=queue,
+            engine=Engine(),
+            build_transaction=_success_transaction,
+            config={},
+            credentials=_CREDS,
+            worker_id="wrk15-slices",
+            stop_event=stop_event,
+            poll_interval=2.5,
+            max_poll_interval=2.5,
+        )
+    finally:
+        elapsed = time.monotonic() - started
+        timer.join(timeout=2)
+
+    # The wait (1.875-2.5s of backoff) is sliced at 1s; the stop lands in
+    # the second slice and ends the wait instead of running its course.
+    assert 1.2 <= elapsed < 2.0
+    assert summary.stop_reason is QueueWorkerStopReason.STOP_EVENT
+    assert queue.next_item_calls == []
