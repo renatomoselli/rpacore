@@ -235,6 +235,28 @@ class FakeRemoteQueue:
                 entry.item.status is QueueStatus.PENDING for entry in self._items
             )
 
+    def next_due_at(self) -> datetime | None:
+        with self._lock:
+            self.calls.append(
+                FakeRemoteQueueCall(
+                    method="next_due_at",
+                    item_id="",
+                    claim_token="",
+                    claimed_by="",
+                    thread_name=threading.current_thread().name,
+                )
+            )
+            pending = [
+                entry.item
+                for entry in self._items
+                if entry.item.status is QueueStatus.PENDING
+            ]
+            # The fake delivers pending items regardless of available_at
+            # (like has_due_item/next_item), so any pending item is due now.
+            if pending:
+                return datetime.now(timezone.utc)
+            return None
+
     def bind_transaction(
         self,
         item_id: str,

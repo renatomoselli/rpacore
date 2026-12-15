@@ -6,7 +6,7 @@ import uuid
 from collections.abc import Callable
 from dataclasses import dataclass
 from datetime import datetime, timezone
-from typing import Literal, NamedTuple, TypeVar
+from typing import Literal, NamedTuple, TypeGuard, TypeVar
 
 from rpacore.queue import (
     QueueAttemptOutcome,
@@ -545,6 +545,91 @@ def _case_due_probe_delayed_item(provider: QueueProvider) -> None:
         )
 
 
+def _next_due_at(provider: QueueProvider) -> object:
+    # next_due_at is optional and not part of the QueueProvider protocol.
+    return getattr(provider, "next_due_at")()
+
+
+def _is_aware_datetime(value: object) -> TypeGuard[datetime]:
+    return (
+        isinstance(value, datetime)
+        and value.tzinfo is not None
+        and value.utcoffset() is not None
+    )
+
+
+def _case_due_time_empty_queue(provider: QueueProvider) -> None:
+    result = _next_due_at(provider)
+    if result is not None:
+        raise _Violation(
+            f"next_due_at returned {result!r} on an empty provider, expected None"
+        )
+
+
+def _aware_next_due_at(provider: QueueProvider, context: str) -> datetime:
+    result = _next_due_at(provider)
+    if not _is_aware_datetime(result):
+        raise _Violation(f"next_due_at returned {result!r} {context}")
+    return result
+
+
+def _case_due_time_pending_item(provider: QueueProvider) -> None:
+    provider.add(_new_item(1))
+    _aware_next_due_at(
+        provider, "with a pending item, expected an aware datetime"
+    )
+    # Delivery already worked in the claim cases, so None here means the
+    # probe took the item.
+    if provider.next_item(_WORKER_A) is None:
+        raise _Violation(
+            "next_item returned None after next_due_at "
+            "with a pending item (probe took the item)"
+        )
+
+
+def _case_due_time_delayed_item(provider: QueueProvider) -> None:
+    # A fixed far-future date, so the kit reads no clock.
+    delayed = datetime(2100, 1, 1, tzinfo=timezone.utc)
+    provider.add(_new_item(1, available_at=delayed))
+    result = _aware_next_due_at(
+        provider,
+        "for a delayed item, expected an aware datetime not later "
+        "than its available_at",
+    )
+    if result > delayed:
+        raise _Violation(
+            f"next_due_at returned {result!r} for a delayed item, "
+            "expected a time not later than its available_at"
+        )
+
+
+def _case_due_time_delayed_and_pending(provider: QueueProvider) -> None:
+    delayed = datetime(2100, 1, 1, tzinfo=timezone.utc)
+    provider.add(_new_item(1, available_at=delayed))
+    provider.add(_new_item(2))
+    result = _aware_next_due_at(
+        provider,
+        "with a delayed item plus a due item, expected an aware "
+        "datetime not later than the delayed item's available_at",
+    )
+    if result > delayed:
+        raise _Violation(
+            f"next_due_at returned {result!r} with a delayed item plus "
+            "a due item, expected a time not later than "
+            "the delayed item's available_at"
+        )
+
+
+def _case_due_time_never_naive(provider: QueueProvider) -> None:
+    provider.add(_new_item(1))
+    provider.add(_new_item(2))
+    _aware_next_due_at(
+        provider,
+        "with pending items, expected an aware datetime "
+        "(result must never be naive)",
+    )
+
+
 def _claim_flagged(provider: QueueProvider) -> tuple[_Claim, QueueItem]:
     """Add a flagged item and claim it; the flag itself is judged by the caller."""
     return _deliver_added(
@@ -621,7 +706,11 @@ class _Case:
     label: str
     run: Callable[[QueueProvider], None]
     needs: Literal[
-        "always", "local_checkpoints", "has_due_item", "consume_fresh_attempt"
+        "always",
+        "local_checkpoints",
+        "has_due_item",
+        "next_due_at",
+        "consume_fresh_attempt",
     ] = "always"
 
 
@@ -694,6 +783,16 @@ _CASES: tuple[_Case, ...] = (
         "has_due_item",
     ),
     _Case("due-probe", "delayed item", _case_due_probe_delayed_item, "has_due_item"),
+    _Case("due-time", "empty queue", _case_due_time_empty_queue, "next_due_at"),
+    _Case("due-time", "pending item", _case_due_time_pending_item, "next_due_at"),
+    _Case("due-time", "delayed item", _case_due_time_delayed_item, "next_due_at"),
+    _Case(
+        "due-time",
+        "delayed plus due item",
+        _case_due_time_delayed_and_pending,
+        "next_due_at",
+    ),
+    _Case("due-time", "never naive", _case_due_time_never_naive, "next_due_at"),
 )
 
 
@@ -730,6 +829,7 @@ def check_queue_provider(
             _failure_message([f"methods: missing {', '.join(missing)}"])
         )
     has_due_probe = callable(getattr(provider, "has_due_item", None))
+    has_next_due_at = callable(getattr(provider, "next_due_at", None))
     has_consume_fresh = callable(getattr(provider, "consume_fresh_attempt", None))
 
     # obligation -> "<label>: <detail>" entries, in first-failure order.
@@ -740,6 +840,10 @@ def check_queue_provider(
         # A provider that does not deliver gives no way to judge its probe;
         # the claim cases run first.
         if case.needs == "has_due_item" and (not has_due_probe or "claim" in failures):
+            continue
+        if case.needs == "next_due_at" and (
+            not has_next_due_at or "claim" in failures
+        ):
             continue
         if case.needs == "consume_fresh_attempt" and (
             not has_consume_fresh or "claim" in failures

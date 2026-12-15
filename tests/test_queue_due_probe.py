@@ -1,4 +1,4 @@
-"""Tests for SqliteQueue.has_due_item and next_due_at (WRK-09, WRK-10, WRK-11)."""
+"""Tests for SqliteQueue.has_due_item and next_due_at (WRK-09 to WRK-12)."""
 
 from __future__ import annotations
 
@@ -11,6 +11,7 @@ import pytest
 
 from rpacore._sqlite import QUEUE_SCHEMA_VERSION
 from rpacore.queue import QueueItem, QueueStatus, SqliteQueue
+from rpacore.testing import check_queue_provider
 from tests.test_queue import _ManualClock
 
 _NOW = datetime(2026, 7, 27, 12, 0, 0, tzinfo=timezone.utc)
@@ -506,3 +507,51 @@ def test_WRK_09_probes_refuse_wal_database(tmp_path) -> None:
         queue.has_due_item()
     with pytest.raises(RuntimeError, match="WAL"):
         queue.next_due_at()
+
+
+# ---------------------------------------------------------------------------
+# WRK-12: SqliteQueue passes the conformance kit, probes included
+# ---------------------------------------------------------------------------
+
+def test_WRK_12_sqlite_queue_passes_kit_and_probe_cases_run(tmp_path) -> None:
+    class _CountingQueue(SqliteQueue):
+        def __init__(self, config) -> None:
+            super().__init__(config)
+            self.has_due_item_calls = 0
+            self.next_due_at_calls = 0
+
+        def has_due_item(self):
+            self.has_due_item_calls += 1
+            return super().has_due_item()
+
+        def next_due_at(self):
+            self.next_due_at_calls += 1
+            return super().next_due_at()
+
+    instances: list[_CountingQueue] = []
+
+    def factory() -> _CountingQueue:
+        queue = _CountingQueue(
+            {
+                "db_path": str(tmp_path / f"kit-{len(instances)}.db"),
+                "retry_delay": 0,
+            }
+        )
+        instances.append(queue)
+        return queue
+
+    assert check_queue_provider(factory, local_checkpoints=False) is None
+
+    # One instance for the methods check plus one per case that runs:
+    # 33 cases in total, minus the 3 repeat-settle cases skipped when
+    # local_checkpoints=False. If the due-probe or due-time cases were
+    # skipped instead of run, this count and the probe counts below
+    # would both fall short.
+    assert len(instances) == 1 + 30
+    assert instances[0].has_due_item_calls == 0
+    assert instances[0].next_due_at_calls == 0
+    assert sum(queue.has_due_item_calls for queue in instances) == 5
+    assert sum(queue.next_due_at_calls for queue in instances) == 5
+    # The due-time cases trail the due-probe cases.
+    assert [queue.has_due_item_calls for queue in instances[-10:-5]] == [1] * 5
+    assert [queue.next_due_at_calls for queue in instances[-5:]] == [1] * 5

@@ -7,7 +7,7 @@ import re
 import subprocess
 import sys
 import uuid
-from datetime import datetime, timezone
+from datetime import datetime, timezone, tzinfo
 from pathlib import Path
 
 import pytest
@@ -100,9 +100,9 @@ def test_PCK_01_correct_provider_passes_and_factory_call_count(_pck_case) -> Non
 
     # One call for the `methods` check plus one per case that runs
     # (18 always cases - 8 through binding-per-item, 4 stale-claim-refused,
-    # 3 settle, 3 repeat-settle - plus 5 fresh-attempt and 5 due-probe; the
-    # fake has both optional methods).
-    assert factory.calls == 1 + 28
+    # 3 settle, 3 repeat-settle - plus 5 fresh-attempt, 5 due-probe and
+    # 5 due-time; the fake has all three optional methods).
+    assert factory.calls == 1 + 33
     assert len({id(instance) for instance in factory.instances}) == factory.calls
 
 
@@ -116,12 +116,22 @@ def test_PCK_04_fake_with_probe_passes(_pck_case) -> None:
         sum(len(instance.calls_for("has_due_item")) for instance in factory.instances)
         == 5
     )
-    # The methods-check instance never probes; each due-probe instance probes once.
+    assert (
+        sum(len(instance.calls_for("next_due_at")) for instance in factory.instances)
+        == 5
+    )
+    # The methods-check instance never probes; each due-probe instance probes
+    # once. The due-time cases trail the due-probe cases, so the due-probe
+    # instances are now [-10:-5] and the due-time ones are [-5:].
     assert factory.instances[0].calls_for("has_due_item") == []
     assert [
-        len(instance.calls_for("has_due_item")) for instance in factory.instances[-5:]
+        len(instance.calls_for("has_due_item"))
+        for instance in factory.instances[-10:-5]
     ] == [1, 1, 1, 1, 1]
-    probe_call = factory.instances[-1].calls_for("has_due_item")[0]
+    assert [
+        len(instance.calls_for("next_due_at")) for instance in factory.instances[-5:]
+    ] == [1, 1, 1, 1, 1]
+    probe_call = factory.instances[-6].calls_for("has_due_item")[0]
     assert probe_call.item_id == probe_call.claim_token == probe_call.claimed_by == ""
 
 
@@ -1409,16 +1419,20 @@ def test_PCK_15_second_complete_multiline_error_stays_on_one_line(_pck_case) -> 
     assert "boom\nwith lines" not in message
 
 
-def _assert_due_probe_only(message, present, absent) -> None:
-    """One `due-probe` line: `present` labels in order, `absent` labels nowhere on it."""
-    line = _single_obligation_line(message, "due-probe")
+def _assert_obligation_only(message, obligation, present, absent) -> None:
+    """One obligation line: `present` entry labels in order, `absent` nowhere on it."""
+    line = _single_obligation_line(message, obligation)
     positions = []
     for label in present:
-        assert label in line
-        positions.append(line.index(label))
+        assert f"{label}:" in line
+        positions.append(line.index(f"{label}:"))
     assert positions == sorted(positions)
     for label in absent:
-        assert label not in line
+        assert f"{label}:" not in line
+
+
+def _assert_due_probe_only(message, present, absent) -> None:
+    _assert_obligation_only(message, "due-probe", present, absent)
 
 
 class _ProbeClaimsItemQueue(FakeRemoteQueue):
@@ -1666,6 +1680,7 @@ def test_PCK_23_provider_without_probe_skips_due_probe(_pck_case) -> None:
     assert factory.calls == 1 + 18
     assert all(
         not callable(getattr(instance, "has_due_item", None))
+        and not callable(getattr(instance, "next_due_at", None))
         for instance in factory.instances
     )
 
@@ -1680,9 +1695,270 @@ def test_PCK_23_non_callable_probe_skips_due_probe(_pck_case) -> None:
 
     assert check_queue_provider(factory) is None
 
-    # 18 always cases plus the 5 fresh-attempt cases (the fake's consume
-    # method is present); only the due-probe cases are skipped.
-    assert factory.calls == 1 + 23
+    # 18 always cases plus the 5 fresh-attempt cases and the 5 due-time
+    # cases (the fake's consume and next_due_at methods are present); only
+    # the due-probe cases are skipped.
+    assert factory.calls == 1 + 28
+
+
+def _assert_due_time_only(message, present, absent) -> None:
+    _assert_obligation_only(message, "due-time", present, absent)
+
+
+class _DueTimeNonNoneOnEmptyQueue(FakeRemoteQueue):
+    def next_due_at(self):
+        if not self.list_items():
+            return datetime.now(timezone.utc)
+        return super().next_due_at()
+
+
+@_requirement("WRK-13-empty")
+def test_WRK_13_non_none_on_empty_fails_due_time(_pck_case) -> None:
+    _assert_due_time_only(
+        _kit_failure(lambda: _DueTimeNonNoneOnEmptyQueue()),
+        ("empty queue",),
+        ("pending item", "delayed item", "delayed plus due item", "never naive"),
+    )
+
+
+class _DueTimeClaimsPendingQueue(FakeRemoteQueue):
+    def next_due_at(self):
+        result = super().next_due_at()
+        self.next_item()
+        return result
+
+
+@_requirement("WRK-13-pending-delivers-nothing")
+def test_WRK_13_probe_taking_pending_item_fails_due_time(_pck_case) -> None:
+    _assert_due_time_only(
+        _kit_failure(lambda: _DueTimeClaimsPendingQueue()),
+        ("pending item",),
+        ("empty queue", "delayed item", "delayed plus due item", "never naive"),
+    )
+
+
+class _DueTimeLaterForDelayedQueue(FakeRemoteQueue):
+    def next_due_at(self):
+        pending = [
+            item
+            for item in self.list_items()
+            if item.status is QueueStatus.PENDING
+        ]
+        if pending and all(item.available_at is not None for item in pending):
+            return datetime(2101, 1, 1, tzinfo=timezone.utc)
+        return super().next_due_at()
+
+
+@_requirement("WRK-13-delayed-later")
+def test_WRK_13_later_than_delayed_fails_due_time(_pck_case) -> None:
+    _assert_due_time_only(
+        _kit_failure(lambda: _DueTimeLaterForDelayedQueue()),
+        ("delayed item",),
+        ("empty queue", "pending item", "delayed plus due item", "never naive"),
+    )
+
+
+class _DueTimeLaterWithDueQueue(FakeRemoteQueue):
+    def next_due_at(self):
+        pending = [
+            item
+            for item in self.list_items()
+            if item.status is QueueStatus.PENDING
+        ]
+        delayed = datetime(2100, 1, 1, tzinfo=timezone.utc)
+        has_delayed = any(item.available_at == delayed for item in pending)
+        has_due = any(item.available_at is None for item in pending)
+        if has_delayed and has_due:
+            return datetime(2101, 1, 1, tzinfo=timezone.utc)
+        return super().next_due_at()
+
+
+@_requirement("WRK-13-delayed-plus-due-later")
+def test_WRK_13_later_than_delayed_with_due_item_fails_due_time(_pck_case) -> None:
+    _assert_due_time_only(
+        _kit_failure(lambda: _DueTimeLaterWithDueQueue()),
+        ("delayed plus due item",),
+        ("empty queue", "pending item", "delayed item", "never naive"),
+    )
+
+
+class _DueTimeNaiveQueue(FakeRemoteQueue):
+    def next_due_at(self):
+        due = sum(
+            1
+            for item in self.list_items()
+            if item.status is QueueStatus.PENDING and item.available_at is None
+        )
+        if due >= 2:
+            return datetime.now()
+        return super().next_due_at()
+
+
+@_requirement("WRK-13-never-naive")
+def test_WRK_13_naive_result_fails_due_time(_pck_case) -> None:
+    _assert_due_time_only(
+        _kit_failure(lambda: _DueTimeNaiveQueue()),
+        ("never naive",),
+        ("empty queue", "pending item", "delayed item", "delayed plus due item"),
+    )
+
+
+class _DueTimeNoneForDelayedQueue(FakeRemoteQueue):
+    def next_due_at(self):
+        pending = [
+            item
+            for item in self.list_items()
+            if item.status is QueueStatus.PENDING
+        ]
+        if pending and all(item.available_at is not None for item in pending):
+            return None
+        return super().next_due_at()
+
+
+@_requirement("WRK-13-delayed-none")
+def test_WRK_13_none_for_delayed_fails_due_time(_pck_case) -> None:
+    _assert_due_time_only(
+        _kit_failure(lambda: _DueTimeNoneForDelayedQueue()),
+        ("delayed item",),
+        ("empty queue", "pending item", "delayed plus due item", "never naive"),
+    )
+
+
+class _DueTimeNoneForPendingQueue(FakeRemoteQueue):
+    def next_due_at(self):
+        pending = [
+            item
+            for item in self.list_items()
+            if item.status is QueueStatus.PENDING
+        ]
+        if len(pending) == 1 and pending[0].available_at is None:
+            return None
+        return super().next_due_at()
+
+
+@_requirement("WRK-13-pending-none")
+def test_WRK_13_none_for_single_pending_fails_due_time(_pck_case) -> None:
+    _assert_due_time_only(
+        _kit_failure(lambda: _DueTimeNoneForPendingQueue()),
+        ("pending item",),
+        ("empty queue", "delayed item", "delayed plus due item", "never naive"),
+    )
+
+
+class _DueTimeNoneForDelayedPlusDueQueue(FakeRemoteQueue):
+    def next_due_at(self):
+        pending = [
+            item
+            for item in self.list_items()
+            if item.status is QueueStatus.PENDING
+        ]
+        has_delayed = any(item.available_at is not None for item in pending)
+        has_due = any(item.available_at is None for item in pending)
+        if has_delayed and has_due:
+            return None
+        return super().next_due_at()
+
+
+@_requirement("WRK-13-delayed-plus-due-none")
+def test_WRK_13_none_for_delayed_plus_due_fails_due_time(_pck_case) -> None:
+    _assert_due_time_only(
+        _kit_failure(lambda: _DueTimeNoneForDelayedPlusDueQueue()),
+        ("delayed plus due item",),
+        ("empty queue", "pending item", "delayed item", "never naive"),
+    )
+
+
+class _OffsetlessTzInfo(tzinfo):
+    def utcoffset(self, dt):
+        return None
+
+    def dst(self, dt):
+        return None
+
+    def tzname(self, dt):
+        return None
+
+
+class _DueTimeOffsetlessQueue(FakeRemoteQueue):
+    def next_due_at(self):
+        due = sum(
+            1
+            for item in self.list_items()
+            if item.status is QueueStatus.PENDING and item.available_at is None
+        )
+        if due >= 2:
+            return datetime(2100, 1, 1, tzinfo=_OffsetlessTzInfo())
+        return super().next_due_at()
+
+
+@_requirement("WRK-13-never-naive-offsetless")
+def test_WRK_13_offsetless_result_fails_due_time(_pck_case) -> None:
+    _assert_due_time_only(
+        _kit_failure(lambda: _DueTimeOffsetlessQueue()),
+        ("never naive",),
+        ("empty queue", "pending item", "delayed item", "delayed plus due item"),
+    )
+
+
+class _DueTimeNonDatetimeQueue(FakeRemoteQueue):
+    def next_due_at(self):
+        pending = [
+            item
+            for item in self.list_items()
+            if item.status is QueueStatus.PENDING
+        ]
+        if len(pending) == 1 and pending[0].available_at is None:
+            return "not-a-datetime"
+        return super().next_due_at()
+
+
+@_requirement("WRK-13-pending-nondatetime")
+def test_WRK_13_nondatetime_result_fails_due_time_cleanly(_pck_case) -> None:
+    message = _kit_failure(lambda: _DueTimeNonDatetimeQueue())
+    _assert_due_time_only(
+        message,
+        ("pending item",),
+        ("empty queue", "delayed item", "delayed plus due item", "never naive"),
+    )
+    line = _single_obligation_line(message, "due-time")
+    assert "expected an aware datetime" in line
+
+
+class _NoNextDueAtQueue(FakeRemoteQueue):
+    next_due_at = None  # type: ignore[assignment]  # WRK-13 defect: method absent
+
+
+@_requirement("WRK-13-skip-absent")
+def test_WRK_13_due_time_skipped_without_next_due_at(_pck_case) -> None:
+    factory = _RecordingFactory(lambda: _NoNextDueAtQueue())
+
+    assert check_queue_provider(factory) is None
+
+    # 18 always cases plus 5 fresh-attempt and 5 due-probe; only the
+    # due-time cases are skipped.
+    assert factory.calls == 1 + 28
+    assert all(
+        not callable(getattr(instance, "next_due_at", None))
+        for instance in factory.instances
+    )
+    assert (
+        sum(len(instance.calls_for("has_due_item")) for instance in factory.instances)
+        == 5
+    )
+
+
+@_requirement("WRK-13-skip-claim-failed")
+def test_WRK_13_due_time_skipped_when_claim_cases_failed(_pck_case) -> None:
+    factory = _RecordingFactory(lambda: _ReturnsItemOnEmptyQueue())
+
+    message = _kit_failure(factory)
+    line = _single_obligation_line(message, "claim")
+    assert "empty queue" in line
+    assert "due-time:" not in message
+    assert (
+        sum(len(instance.calls_for("next_due_at")) for instance in factory.instances)
+        == 0
+    )
 
 
 @_requirement("PCK-25-smoke-pinned")
@@ -1835,8 +2111,9 @@ def test_RQ_30_provider_without_consume_skips_fresh_attempt(_pck_case) -> None:
 
     assert check_queue_provider(factory) is None
 
-    # 18 always cases plus 5 due-probe; the fresh-attempt cases are skipped.
-    assert factory.calls == 1 + 23
+    # 18 always cases plus 5 due-probe and 5 due-time; the fresh-attempt
+    # cases are skipped.
+    assert factory.calls == 1 + 28
     assert (
         sum(
             len(instance.calls_for("consume_fresh_attempt"))
@@ -1878,10 +2155,10 @@ def test_RQ_31_kit_passes_sqlite_queue_without_local_checkpoints(
 
     assert check_queue_provider(factory, local_checkpoints=False) is None
 
-    # 1 + 25 cases run without local checkpoints, fresh-attempt and
-    # due-probe cases among them (the fake run below pins its own 1 + 28
+    # 1 + 30 cases run without local checkpoints, fresh-attempt, due-probe
+    # and due-time cases among them (the fake run below pins its own 1 + 33
     # with consume-call counts).
-    assert count == 1 + 25
+    assert count == 1 + 30
 
 
 @_requirement("RQ-31-fake")
@@ -1890,7 +2167,7 @@ def test_RQ_31_kit_passes_fake_with_one_retry_including_fresh(_pck_case) -> None
 
     assert check_queue_provider(factory) is None
 
-    assert factory.calls == 1 + 28
+    assert factory.calls == 1 + 33
     # Fresh-attempt cases consumed: current-claim (1) + repeated (2) +
     # superseded (1); the added-flag and survives-retry cases never consume.
     assert (
