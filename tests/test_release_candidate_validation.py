@@ -634,14 +634,14 @@ class TestReleaseCandidateValidationScript:
         stdout_by_name = {
             "demo_transaction_list_json": json.dumps(
                 {
-                    "schema_version": 3,
+                    "schema_version": 4,
                     "transactions": [
                         {"transaction": {"id": tx_id}, "outcome": {"category": "success"}}
                     ],
                 }
             ),
             "demo_transaction_show_json": json.dumps(
-                {"schema_version": 3, "transaction": {"id": tx_id}, "outcome": {}}
+                {"schema_version": 4, "transaction": {"id": tx_id}, "outcome": {}}
             ),
             "demo_transaction_export_json": json.dumps({"transactions": [{"id": tx_id}]}),
             "demo_transaction_export_ndjson": json.dumps({"id": tx_id}) + "\n",

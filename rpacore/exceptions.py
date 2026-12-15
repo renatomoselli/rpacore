@@ -145,6 +145,18 @@ def _cause_class_names(exc: BaseException) -> tuple[str, ...]:
     return tuple(names)
 
 
+def _invalid_exception_class_field(exc: object) -> str | None:
+    """Return the first invalid recorded-class field name, or None when valid."""
+    if not isinstance(getattr(exc, "original_exception_class", None), str):
+        return "original_exception_class"
+    causes = getattr(exc, "cause_exception_classes", None)
+    if not isinstance(causes, tuple) or not all(
+        isinstance(cause, str) for cause in causes
+    ):
+        return "cause_exception_classes"
+    return None
+
+
 def _record_exception_classes(
     recorded: BusinessException | SystemException, raised: BaseException
 ) -> None:

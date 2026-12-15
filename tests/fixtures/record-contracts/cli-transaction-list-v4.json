@@ -1,0 +1,59 @@
+{
+  "command": "transaction:list",
+  "has_more": false,
+  "limit": 100,
+  "next_cursor": null,
+  "schema_version": 4,
+  "transactions": [
+    {
+      "outcome": {
+        "category": "unknown",
+        "failure_code": "",
+        "retry_disposition": "unknown"
+      },
+      "transaction": {
+        "artifacts": [],
+        "created_at": "2026-07-27T12:00:00+00:00",
+        "definition_identity": "fixture/v4",
+        "finished_at": null,
+        "history": [],
+        "id": "transaction-v4",
+        "metadata": {
+          "customer": "acme"
+        },
+        "reference": "fixture",
+        "retry_count": 0,
+        "started_at": null,
+        "state": {
+          "invoice": "001"
+        },
+        "status": "failed",
+        "steps": [
+          {
+            "arguments": {},
+            "exceptions": [
+              {
+                "action": "",
+                "cause_exception_classes": [
+                  "builtins.ConnectionResetError",
+                  "builtins.OSError"
+                ],
+                "halts_remaining_steps": true,
+                "message": "KeyError: 'missing_key'",
+                "occurred_at": "2026-07-27T12:00:00+00:00",
+                "original_exception_class": "builtins.KeyError",
+                "retry_number": 0,
+                "screenshot_path": "",
+                "type": "system"
+              }
+            ],
+            "execution_order": 1,
+            "name": "validate",
+            "status": "failed"
+          }
+        ],
+        "transaction_format_version": 4
+      }
+    }
+  ]
+}

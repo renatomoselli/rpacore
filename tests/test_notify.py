@@ -69,7 +69,7 @@ def _make_report(reference: str = "ref-test", status: Status = Status.SUCCESSFUL
             )
         ],
         transaction_record={
-            "transaction_format_version": 3,
+            "transaction_format_version": 4,
             "id": "tx-001",
             "reference": reference,
             "status": str(status),
@@ -92,9 +92,12 @@ def _make_report(reference: str = "ref-test", status: Status = Status.SUCCESSFUL
 def _business_subclass_report() -> TransactionReport:
     """A failed report whose only exception is a ``BusinessException`` subclass."""
     report = _make_report(status=Status.FAILED)
+    rejection = DomainRejection("bad row")
+    rejection.original_exception_class = "tests.test_notify.DomainRejection"
+    rejection.cause_exception_classes = ("builtins.OSError",)
     report.steps = [StepReport(
         name="reject", execution_order=1, status=Status.FAILED, icon="✗",
-        exceptions=[DomainRejection("bad row")],
+        exceptions=[rejection],
     )]
     return report
 
@@ -545,6 +548,15 @@ class TestEmailNotifierSend:
             notifier.send(report)
 
         mock_smtp.sendmail.assert_called_once()
+        _, _, raw_msg = mock_smtp.sendmail.call_args.args
+        message = message_from_string(raw_msg)
+        text_body = next(
+            part
+            for part in message.walk()
+            if part.get_content_type() == "text/plain"
+        ).get_payload(decode=True).decode("utf-8")
+        assert "class: (not recorded)" in text_body
+        assert "causes:" not in text_body
 
     def test_screenshot_attachment_can_be_disabled(self, tmp_path):
         img = tmp_path / "shot.png"
@@ -751,7 +763,7 @@ class TestWebhookNotifierSend:
     def test_json_contains_canonical_transaction_record_when_enabled(self):
         body = self._send(include_transaction=True)
         payload = json.loads(body)
-        assert payload["transaction"]["transaction_format_version"] == 3
+        assert payload["transaction"]["transaction_format_version"] == 4
         assert payload["transaction"]["id"] == "tx-001"
         assert payload["transaction"]["reference"] == "ref-test"
         assert payload["transaction"]["metadata"] == {"customer": "acme"}
@@ -766,15 +778,17 @@ class TestWebhookNotifierSend:
         payload = json.loads(body)
         assert "transaction" not in payload
 
-    def test_json_contains_opt_in_report_v3(self):
+    def test_json_contains_opt_in_report_v4(self):
         body = self._send(_business_subclass_report(), include_report=True)
         payload = json.loads(body)
 
-        assert payload["report"]["report_format_version"] == 3
+        assert payload["report"]["report_format_version"] == 4
         assert payload["report"]["transaction"]["id"] == "tx-001"
         entry = payload["report"]["steps"][0]["exceptions"][0]
         assert entry["category"] == "business"
         assert entry["type"] == "DomainRejection"
+        assert entry["original_exception_class"] == "tests.test_notify.DomainRejection"
+        assert entry["cause_exception_classes"] == ["builtins.OSError"]
 
     def test_incomplete_record_is_disclosed_only_in_opt_in_report(self):
         transaction = Transaction(reference="incomplete-webhook")
@@ -1165,6 +1179,12 @@ class TestDispatch:
         assert "[SYS] retry=0: bad row" not in text_body
         assert "[SYS] retry=0: bad row" not in html_body
         assert "[SYS] retry=0: bad row" not in webhook_text
+        assert "class: tests.test_notify.DomainRejection" in text_body
+        assert "causes: builtins.OSError" in text_body
+        assert "class: tests.test_notify.DomainRejection" in html_body
+        assert "causes: builtins.OSError" in html_body
+        assert "class: tests.test_notify.DomainRejection" in webhook_text
+        assert "causes: builtins.OSError" in webhook_text
 
     def test_notifier_exception_swallowed(self):
         bad = MagicMock(spec=Notifier)

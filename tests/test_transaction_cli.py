@@ -173,7 +173,7 @@ def test_selected_export_is_exact_and_preserves_all_record_default(tmp_path, cap
     payload = invoke(capsys, db, "export", "--transaction-id", selected.id, "--format", format)
     records = payload["transactions"] if format == "json" else [payload]
     assert len(records) == 1 and records[0]["id"] == selected.id
-    assert payload["export_format_version"] == 2
+    assert payload["export_format_version"] == 3
     record = {key: value for key, value in records[0].items() if key not in {"framework_version", "export_format_version", "exported_at"}}
     assert record == serialize_transaction(selected)
     assert len(invoke(capsys, db, "export", "--format", "json")["transactions"]) == 2

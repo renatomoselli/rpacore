@@ -58,7 +58,7 @@ def test_serialize_transaction_returns_canonical_json_safe_record() -> None:
     record = serialize_transaction(tx)
 
     assert record == {
-        "transaction_format_version": 3,
+        "transaction_format_version": 4,
         "id": "tx-001",
         "reference": "invoice-001",
         "definition_identity": "invoice-processing/v1",
@@ -84,6 +84,8 @@ def test_serialize_transaction_returns_canonical_json_safe_record() -> None:
                         "occurred_at": step.exceptions[0].occurred_at.isoformat(),
                         "screenshot_path": "",
                         "halts_remaining_steps": False,
+                        "original_exception_class": "",
+                        "cause_exception_classes": [],
                     },
                     {
                         "type": "system",
@@ -93,6 +95,8 @@ def test_serialize_transaction_returns_canonical_json_safe_record() -> None:
                         "occurred_at": step.exceptions[1].occurred_at.isoformat(),
                         "screenshot_path": "",
                         "halts_remaining_steps": True,
+                        "original_exception_class": "",
+                        "cause_exception_classes": [],
                     },
                 ],
             }

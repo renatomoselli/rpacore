@@ -142,7 +142,7 @@ class TestPackageVersion:
         assert rpacore.HistoryEvent.TRANSACTION_STARTED == "transaction_started"
 
     def test_serializer_is_reexported(self) -> None:
-        assert rpacore.TRANSACTION_FORMAT_VERSION == 3
+        assert rpacore.TRANSACTION_FORMAT_VERSION == 4
         assert callable(rpacore.serialize_transaction)
 
     def test_public_api_exports_are_deliberate(self) -> None:

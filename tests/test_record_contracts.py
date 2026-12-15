@@ -14,7 +14,6 @@ import pytest
 import rpacore.cli as cli_module
 import rpacore._transaction_cli as transaction_cli
 from rpacore import (
-    BusinessException,
     ExecutionTransition,
     QueueItem,
     QueueStatus,
@@ -25,6 +24,8 @@ from rpacore import (
     Transaction,
     generate_report,
     query_transactions,
+    render_html,
+    render_text,
     save_transaction,
     serialize_transaction,
 )
@@ -66,33 +67,48 @@ def _fixture_transaction(*, transaction_id: str = "transaction-v3", hour: int = 
     )
 
 
-class DomainRejection(BusinessException):
-    """A business exception subclass recorded in the v3 report fixture."""
-
-
-class PortalDown(SystemException):
-    """A system exception subclass recorded in the v3 report fixture."""
-
-
-def _v3_report_transaction() -> Transaction:
-    """Build the v3 report fixture's own transaction (distinct from transaction-v3.json)."""
+def _fixture_failed_transaction() -> Transaction:
+    """Build the v4 fixture transaction: one failed step carrying class and causes."""
+    stamp = datetime(2026, 7, 27, 12, 0, tzinfo=timezone.utc)
+    exc = SystemException("KeyError: 'missing_key'", occurred_at=stamp)
+    exc.original_exception_class = "builtins.KeyError"
+    exc.cause_exception_classes = (
+        "builtins.ConnectionResetError",
+        "builtins.OSError",
+    )
     step = Step("validate", 1)
     step.status = Status.FAILED
-    stamp = datetime(2026, 7, 27, 12, 0, tzinfo=timezone.utc)
-    step.exceptions = [
-        DomainRejection("bad row", occurred_at=stamp),
-        PortalDown("portal", occurred_at=stamp),
-    ]
+    step.exceptions = [exc]
     return Transaction(
-        id="report-v3-fixture",
-        reference="report-v3-fixture",
-        definition_identity="fixture/report-v3",
+        id="transaction-v4",
+        reference="fixture",
+        definition_identity="fixture/v4",
         status=Status.FAILED,
-        created_at=datetime(2026, 7, 27, 12, 0, tzinfo=timezone.utc),
-        state={"invoice": "002"},
+        created_at=stamp,
+        state={"invoice": "001"},
         metadata={"customer": "acme"},
         steps=[step],
     )
+
+
+def _corrupt_exception(exc: SystemException, case: str) -> None:
+    if case == "deleted-original":
+        del exc.original_exception_class
+    elif case == "deleted-causes":
+        del exc.cause_exception_classes
+    elif case == "none-original":
+        setattr(exc, "original_exception_class", None)
+    elif case == "list-causes":
+        setattr(exc, "cause_exception_classes", ["builtins.OSError"])
+    elif case == "int-cause":
+        setattr(exc, "cause_exception_classes", (1,))
+    else:
+        raise ValueError(f"unknown corruption case: {case!r}")
+
+
+def _make_legacy(exc: SystemException) -> None:
+    exc.original_exception_class = ""
+    exc.cause_exception_classes = ()
 
 
 def _normalize_export(payload: dict[str, object]) -> dict[str, object]:
@@ -110,8 +126,11 @@ def test_checked_examples_are_json_and_have_the_frozen_framework_envelopes() -> 
         "state", "metadata", "steps", "history", "artifacts",
     )
     assert transaction_v3["transaction_format_version"] == 3
+    transaction_v4 = _json_fixture("transaction-v4.json")
+    assert set(transaction_v4) == set(transaction_v3)
+    assert transaction_v4["transaction_format_version"] == 4
 
-    # CLI-v2 fixtures remain historical contracts; live CLI assertions use v3 below.
+    # CLI-v2 fixtures remain historical contracts; live CLI assertions use v4 below.
     for name, version_key, version in (
         ("cli-transaction-list-v2.json", "schema_version", 2),
         ("cli-transaction-show-v2.json", "schema_version", 2),
@@ -120,6 +139,11 @@ def test_checked_examples_are_json_and_have_the_frozen_framework_envelopes() -> 
         ("report-v2-incomplete.json", "report_format_version", 2),
         ("report-v3-complete.json", "report_format_version", 3),
         ("report-v3-incomplete.json", "report_format_version", 3),
+        ("cli-transaction-list-v4.json", "schema_version", 4),
+        ("cli-transaction-show-v4.json", "schema_version", 4),
+        ("export-json-v3.json", "export_format_version", 3),
+        ("report-v4-complete.json", "report_format_version", 4),
+        ("report-v4-incomplete.json", "report_format_version", 4),
         ("transition-v2.json", "schema_version", 2),
         ("log-v3.json", "log_format_version", 3),
         ("doctor-v1.json", "doctor_format_version", 1),
@@ -129,11 +153,16 @@ def test_checked_examples_are_json_and_have_the_frozen_framework_envelopes() -> 
     ndjson = json.loads((_FIXTURES / "export-ndjson-v2.ndjson").read_text(encoding="utf-8"))
     assert ndjson["export_format_version"] == 2
     assert ndjson["transaction_format_version"] == 3
-    assert tuple(check["id"] for check in _json_fixture("doctor-v1.json")["checks"]) == _DOCTOR_CHECK_IDS  # type: ignore[index]
+    ndjson_v3 = json.loads((_FIXTURES / "export-ndjson-v3.ndjson").read_text(encoding="utf-8"))
+    assert ndjson_v3["export_format_version"] == 3
+    assert ndjson_v3["transaction_format_version"] == 4
+    assert tuple(check["id"] for check in _json_fixture("doctor-v1.json")["checks"]) == _DOCTOR_CHECK_IDS
 
 
-def test_transaction_v3_fixture_matches_the_live_serializer() -> None:
-    assert serialize_transaction(_fixture_transaction()) == _json_fixture("transaction-v3.json")
+def test_transaction_v4_fixture_matches_the_live_serializer() -> None:
+    assert serialize_transaction(_fixture_failed_transaction()) == _json_fixture(
+        "transaction-v4.json"
+    )
 
 
 def test_query_cursor_v1_fixture_remains_accepted_and_rejects_future_versions(tmp_path: Path) -> None:
@@ -154,16 +183,16 @@ def test_query_cursor_v1_fixture_remains_accepted_and_rejects_future_versions(tm
         query_transactions(str(db_path), cursor=future_cursor)
 
 
-def test_cli_list_and_show_v3_fixtures_match_live_output(tmp_path: Path, capsys: pytest.CaptureFixture[str]) -> None:
+def test_cli_list_and_show_v4_fixtures_match_live_output(tmp_path: Path, capsys: pytest.CaptureFixture[str]) -> None:
     db_path = tmp_path / "transactions.db"
-    transaction = _fixture_transaction()
+    transaction = _fixture_failed_transaction()
     save_transaction(transaction, str(db_path))
 
     assert cli_module.main(["transaction", "list", "--db", str(db_path), "--json"]) == 0
-    assert json.loads(capsys.readouterr().out) == _json_fixture("cli-transaction-list-v3.json")
+    assert json.loads(capsys.readouterr().out) == _json_fixture("cli-transaction-list-v4.json")
 
     assert cli_module.main(["transaction", "show", transaction.id, "--db", str(db_path), "--json"]) == 0
-    assert json.loads(capsys.readouterr().out) == _json_fixture("cli-transaction-show-v3.json")
+    assert json.loads(capsys.readouterr().out) == _json_fixture("cli-transaction-show-v4.json")
 
 
 def test_queue_v3_fixtures_match_all_live_commands(tmp_path: Path, capsys: pytest.CaptureFixture[str]) -> None:
@@ -222,25 +251,25 @@ def test_queue_admin_v3_fixtures_match_live_output(tmp_path: Path, capsys: pytes
     assert _json_fixture(f"cli-queue-{command}-v2.json")["schema_version"] == 2
 
 
-def test_export_v2_fixtures_match_live_output(capsys: pytest.CaptureFixture[str]) -> None:
-    transaction = _fixture_transaction()
+def test_export_v3_fixtures_match_live_output(capsys: pytest.CaptureFixture[str]) -> None:
+    transaction = _fixture_failed_transaction()
 
     transaction_cli._write_transaction_export([transaction], export_format="json")
-    assert _normalize_export(json.loads(capsys.readouterr().out)) == _json_fixture("export-json-v2.json")
+    assert _normalize_export(json.loads(capsys.readouterr().out)) == _json_fixture("export-json-v3.json")
 
     transaction_cli._write_transaction_export([transaction], export_format="ndjson")
     ndjson = json.loads(capsys.readouterr().out)
     assert _normalize_export(ndjson) == json.loads(
-        (_FIXTURES / "export-ndjson-v2.ndjson").read_text(encoding="utf-8")
+        (_FIXTURES / "export-ndjson-v3.ndjson").read_text(encoding="utf-8")
     )
 
 
-def test_report_v3_complete_and_incomplete_fixtures_match_live_output() -> None:
-    complete = generate_report(_v3_report_transaction()).record
+def test_report_v4_complete_and_incomplete_fixtures_match_live_output() -> None:
+    complete = generate_report(_fixture_failed_transaction()).record
     assert complete is not None
     complete_payload = complete.to_dict()
     complete_payload["generated_at"] = "fixture-generated-at"
-    assert complete_payload == _json_fixture("report-v3-complete.json")
+    assert complete_payload == _json_fixture("report-v4-complete.json")
 
     incomplete_transaction = _fixture_transaction()
     incomplete_transaction.state = {"not_json": object()}
@@ -248,7 +277,7 @@ def test_report_v3_complete_and_incomplete_fixtures_match_live_output() -> None:
     assert incomplete is not None
     incomplete_payload = incomplete.to_dict()
     incomplete_payload["generated_at"] = "fixture-generated-at"
-    assert incomplete_payload == _json_fixture("report-v3-incomplete.json")
+    assert incomplete_payload == _json_fixture("report-v4-incomplete.json")
 
 
 def test_json_log_v3_fixture_matches_live_output() -> None:
@@ -290,8 +319,330 @@ def test_doctor_v1_fixture_matches_the_record_producer() -> None:
         DoctorCheck(
             id=check["id"], status=check["status"], summary=check["summary"], details=check["details"]
         )
-        for check in fixture["checks"]  # type: ignore[index]
+        for check in fixture["checks"]
     )
     payload = DoctorResult(checks).to_dict()
     payload["framework_version"] = "fixture-framework"
     assert payload == fixture
+
+
+def test_EXC_05_serialization_v4_exception_fields() -> None:
+    record = serialize_transaction(_fixture_failed_transaction())
+    assert record["transaction_format_version"] == 4
+    assert set(record) == set(_json_fixture("transaction-v3.json"))
+    steps = record["steps"]
+    assert isinstance(steps, list)
+    assert set(steps[0]) == {"name", "execution_order", "status", "arguments", "exceptions"}
+    exceptions = steps[0]["exceptions"]
+    assert set(exceptions[0]) == {
+        "type", "message", "action", "retry_number", "occurred_at",
+        "screenshot_path", "halts_remaining_steps",
+        "original_exception_class", "cause_exception_classes",
+    }
+    entry = exceptions[0]
+    assert entry["original_exception_class"] == "builtins.KeyError"
+    assert entry["cause_exception_classes"] == [
+        "builtins.ConnectionResetError",
+        "builtins.OSError",
+    ]
+    assert all(isinstance(name, str) for name in entry["cause_exception_classes"])
+
+
+def test_EXC_20_report_v4_exception_fields() -> None:
+    report = generate_report(_fixture_failed_transaction())
+    assert report.record is not None
+    payload = report.record.to_dict()
+    assert payload["report_format_version"] == 4
+    assert payload["complete"] is True
+    v3_entry = _json_fixture("report-v3-complete.json")["steps"][0]["exceptions"][0]
+    entry = payload["steps"][0]["exceptions"][0]
+    assert set(entry) == set(v3_entry) | {
+        "original_exception_class",
+        "cause_exception_classes",
+    }
+    assert entry["original_exception_class"] == "builtins.KeyError"
+    assert entry["cause_exception_classes"] == [
+        "builtins.ConnectionResetError",
+        "builtins.OSError",
+    ]
+    transaction_record = payload["transaction_record"]
+    assert transaction_record["transaction_format_version"] == 4
+
+    incomplete_transaction = _fixture_transaction()
+    incomplete_transaction.state = {"not_json": object()}
+    incomplete = generate_report(incomplete_transaction).record
+    assert incomplete is not None
+    assert incomplete.to_dict()["report_format_version"] == 4
+
+
+@pytest.mark.parametrize(
+    "case",
+    [
+        pytest.param("with-causes", id="EXC-21-with-causes"),
+        pytest.param("without-causes", id="EXC-21-without-causes"),
+        pytest.param("legacy", id="EXC-21-legacy"),
+        pytest.param("html-special", id="EXC-21-html-special"),
+    ],
+)
+def test_EXC_21_report_text_and_html_class_lines(case: str) -> None:
+    transaction = _fixture_failed_transaction()
+    exc = transaction.steps[0].exceptions[0]
+    if case == "without-causes":
+        exc.cause_exception_classes = ()
+    elif case == "legacy":
+        _make_legacy(exc)
+    elif case == "html-special":
+        exc.original_exception_class = "x.<script>Boom</script>"
+        exc.cause_exception_classes = ("y.<b>Cause</b>",)
+    report = generate_report(transaction)
+    text = render_text(report)
+    html = render_html(report)
+    if case == "with-causes":
+        assert "class: builtins.KeyError" in text
+        assert "causes: builtins.ConnectionResetError, builtins.OSError" in text
+        assert "class: builtins.KeyError" in html
+        assert "causes: builtins.ConnectionResetError, builtins.OSError" in html
+    elif case == "without-causes":
+        assert "class: builtins.KeyError" in text
+        assert "causes:" not in text
+        assert "class: builtins.KeyError" in html
+        assert "causes:" not in html
+    elif case == "legacy":
+        assert "class: (not recorded)" in text
+        assert "causes:" not in text
+        assert "class: (not recorded)" in html
+        assert "causes:" not in html
+    else:
+        assert "class: x.<script>Boom</script>" in text
+        assert "causes: y.<b>Cause</b>" in text
+        assert "&lt;script&gt;Boom&lt;/script&gt;" in html
+        assert "&lt;b&gt;Cause&lt;/b&gt;" in html
+        assert "<script>Boom" not in html
+        assert "<b>Cause</b>" not in html
+
+
+def test_EXC_22_cli_json_v4_envelopes(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    db_path = tmp_path / "transactions.db"
+    transaction = _fixture_failed_transaction()
+    save_transaction(transaction, str(db_path))
+
+    assert cli_module.main(["transaction", "list", "--db", str(db_path), "--json"]) == 0
+    listed = json.loads(capsys.readouterr().out)
+    assert listed == _json_fixture("cli-transaction-list-v4.json")
+    assert set(listed) == set(_json_fixture("cli-transaction-list-v3.json"))
+    assert listed["schema_version"] == 4
+    assert listed["transactions"][0]["transaction"]["transaction_format_version"] == 4
+
+    assert cli_module.main(["transaction", "show", transaction.id, "--db", str(db_path), "--json"]) == 0
+    shown = json.loads(capsys.readouterr().out)
+    assert shown == _json_fixture("cli-transaction-show-v4.json")
+    assert set(shown) == set(_json_fixture("cli-transaction-show-v3.json"))
+    assert shown["schema_version"] == 4
+    assert shown["transaction"]["transaction_format_version"] == 4
+
+
+def test_EXC_23_export_v3_envelopes(capsys: pytest.CaptureFixture[str]) -> None:
+    transaction = _fixture_failed_transaction()
+
+    transaction_cli._write_transaction_export([transaction], export_format="json")
+    exported = _normalize_export(json.loads(capsys.readouterr().out))
+    assert exported == _json_fixture("export-json-v3.json")
+    assert set(exported) == set(_json_fixture("export-json-v2.json"))
+    assert exported["export_format_version"] == 3
+    assert exported["transactions"][0]["transaction_format_version"] == 4
+
+    transaction_cli._write_transaction_export([transaction], export_format="ndjson")
+    record = _normalize_export(json.loads(capsys.readouterr().out))
+    assert record == json.loads(
+        (_FIXTURES / "export-ndjson-v3.ndjson").read_text(encoding="utf-8")
+    )
+    assert set(record) == set(
+        json.loads((_FIXTURES / "export-ndjson-v2.ndjson").read_text(encoding="utf-8"))
+    )
+    assert record["export_format_version"] == 3
+    assert record["transaction_format_version"] == 4
+
+
+def test_EXC_24_legacy_exception_surfaces(capsys: pytest.CaptureFixture[str]) -> None:
+    transaction = _fixture_failed_transaction()
+    exc = transaction.steps[0].exceptions[0]
+    _make_legacy(exc)
+
+    serialized = serialize_transaction(transaction)
+    serialized_entry = serialized["steps"][0]["exceptions"][0]
+    assert serialized_entry["original_exception_class"] == ""
+    assert serialized_entry["cause_exception_classes"] == []
+
+    report = generate_report(transaction)
+    assert report.record is not None
+    report_entry = report.record.to_dict()["steps"][0]["exceptions"][0]
+    assert report_entry["original_exception_class"] == ""
+    assert report_entry["cause_exception_classes"] == []
+
+    transaction_cli._write_transaction_export([transaction], export_format="json")
+    exported = json.loads(capsys.readouterr().out)
+    export_entry = exported["transactions"][0]["steps"][0]["exceptions"][0]
+    assert export_entry["original_exception_class"] == ""
+    assert export_entry["cause_exception_classes"] == []
+
+
+@pytest.mark.parametrize(
+    ("case", "field"),
+    [
+        pytest.param("deleted-original", "original_exception_class", id="EXC-25-deleted-attr"),
+        pytest.param("none-original", "original_exception_class", id="EXC-25-none-original"),
+        pytest.param("list-causes", "cause_exception_classes", id="EXC-25-list-causes"),
+        pytest.param("int-cause", "cause_exception_classes", id="EXC-25-tuple-with-int"),
+        pytest.param("deleted-causes", "cause_exception_classes", id="EXC-25-deleted-causes"),
+    ],
+)
+def test_EXC_25_durable_data_validation_refuses_bad_class_fields(
+    tmp_path: Path, case: str, field: str
+) -> None:
+    transaction = _fixture_failed_transaction()
+    exc = transaction.steps[0].exceptions[0]
+    _corrupt_exception(exc, case)
+    path = f"transaction.steps['validate'].exceptions[0].{field}"
+    with pytest.raises(TypeError) as caught:
+        transaction.validate_durable_data()
+    assert path in str(caught.value)
+
+    db_path = tmp_path / "transactions.db"
+    with pytest.raises(TypeError) as caught:
+        save_transaction(transaction, str(db_path))
+    assert path in str(caught.value)
+    rows = 0
+    if db_path.exists():
+        with sqlite3.connect(db_path) as conn:
+            tables = {
+                row[0]
+                for row in conn.execute(
+                    "SELECT name FROM sqlite_master WHERE type = 'table'"
+                )
+            }
+            if "transactions" in tables:
+                rows = conn.execute("SELECT COUNT(*) FROM transactions").fetchone()[0]
+    assert rows == 0
+
+
+def test_EXC_25_durable_data_validation_names_later_positions() -> None:
+    transaction = _fixture_failed_transaction()
+    second_exc = SystemException("KeyError: 'missing_key'")
+    second_exc.original_exception_class = "builtins.KeyError"
+    second_exc.cause_exception_classes = ("builtins.OSError",)
+    transaction.steps[0].exceptions.append(second_exc)
+    _corrupt_exception(second_exc, "deleted-causes")
+
+    with pytest.raises(TypeError) as caught:
+        transaction.validate_durable_data()
+    assert (
+        "transaction.steps['validate'].exceptions[1].cause_exception_classes"
+        in str(caught.value)
+    )
+
+    transaction = _fixture_failed_transaction()
+    later_exc = SystemException("io down")
+    later_exc.original_exception_class = "builtins.OSError"
+    later_exc.cause_exception_classes = ()
+    later = Step("charge", 2)
+    later.status = Status.FAILED
+    later.exceptions = [later_exc]
+    transaction.steps.append(later)
+    _corrupt_exception(later_exc, "none-original")
+
+    with pytest.raises(TypeError) as caught:
+        transaction.validate_durable_data()
+    assert (
+        "transaction.steps['charge'].exceptions[0].original_exception_class"
+        in str(caught.value)
+    )
+
+
+@pytest.mark.parametrize(
+    "case",
+    [
+        pytest.param("deleted-original", id="EXC-31-deleted-attr"),
+        pytest.param("none-original", id="EXC-31-none-original"),
+        pytest.param("list-causes", id="EXC-31-list-causes"),
+        pytest.param("int-cause", id="EXC-31-tuple-with-int"),
+    ],
+)
+def test_EXC_31_report_bad_class_fields_incomplete_record(case: str) -> None:
+    transaction = _fixture_failed_transaction()
+    exc = transaction.steps[0].exceptions[0]
+    _corrupt_exception(exc, case)
+
+    report = generate_report(transaction)
+    assert report.record is not None
+    payload = report.record.to_dict()
+    assert payload["report_format_version"] == 4
+    assert payload["complete"] is False
+    assert payload["errors"] == [
+        {"code": "rpacore.report.record_serialization_failed", "type": "TypeError"}
+    ]
+    assert payload["steps"] == []
+
+
+def test_EXC_31_later_step_bad_field_incomplete_record() -> None:
+    transaction = _fixture_failed_transaction()
+    later_exc = SystemException("io down")
+    later_exc.original_exception_class = "builtins.OSError"
+    later_exc.cause_exception_classes = ()
+    later = Step("charge", 2)
+    later.status = Status.FAILED
+    later.exceptions = [later_exc]
+    transaction.steps.append(later)
+    _corrupt_exception(later_exc, "list-causes")
+
+    report = generate_report(transaction)
+    assert report.record is not None
+    payload = report.record.to_dict()
+    assert payload["complete"] is False
+    assert payload["errors"] == [
+        {"code": "rpacore.report.record_serialization_failed", "type": "TypeError"}
+    ]
+    assert payload["steps"] == []
+
+
+@pytest.mark.parametrize(
+    "case",
+    [
+        pytest.param("deleted-original", id="EXC-31-manual-deleted-attr"),
+        pytest.param("list-causes", id="EXC-31-manual-list-causes"),
+    ],
+)
+def test_EXC_31_manual_report_bad_fields_render_header_only(case: str) -> None:
+    from rpacore.report import StepReport, TransactionReport, render_json
+
+    exc = SystemException("rule broke")
+    exc.original_exception_class = "tests.manual.RuleBroke"
+    exc.cause_exception_classes = ("builtins.OSError",)
+    _corrupt_exception(exc, case)
+    report = TransactionReport(
+        transaction_id="manual-exc31",
+        reference="manual",
+        status=Status.FAILED,
+        retry_count=0,
+        steps=[
+            StepReport(
+                name="validate",
+                execution_order=1,
+                status=Status.FAILED,
+                icon="✗",
+                exceptions=[exc],
+            )
+        ],
+    )
+
+    payload = json.loads(render_json(report))
+
+    assert payload["report_format_version"] == 4
+    assert payload["complete"] is False
+    assert payload["errors"] == [
+        {"code": "rpacore.report.record_serialization_failed", "type": "TypeError"}
+    ]
+    assert payload["steps"] == []
+    assert "record_serialization_failed" in render_text(report)
+    assert "record_serialization_failed" in render_html(report)

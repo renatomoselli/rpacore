@@ -9,7 +9,7 @@ from rpacore.step import Step
 from rpacore.transaction import Artifact, HistoryEntry, Transaction
 
 
-TRANSACTION_FORMAT_VERSION = 3
+TRANSACTION_FORMAT_VERSION = 4
 
 
 def serialize_transaction(transaction: Transaction) -> dict[str, object]:
@@ -58,6 +58,8 @@ def _exception_record(exc: BaseException, step: Step) -> dict[str, object]:
         ),
         "screenshot_path": str(getattr(exc, "screenshot_path", "")),
         "halts_remaining_steps": bool(getattr(exc, "halts_remaining_steps", True)),
+        "original_exception_class": str(getattr(exc, "original_exception_class", "")),
+        "cause_exception_classes": list(getattr(exc, "cause_exception_classes", ())),
     }
 
 

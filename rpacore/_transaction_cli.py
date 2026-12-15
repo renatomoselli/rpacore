@@ -22,8 +22,8 @@ from rpacore.transaction import Transaction
 SUCCESS = 0
 EXECUTION_ERROR = 1
 USAGE_ERROR = 2
-CLI_TRANSACTION_SCHEMA_VERSION = 3
-EXPORT_FORMAT_VERSION = 2
+CLI_TRANSACTION_SCHEMA_VERSION = 4
+EXPORT_FORMAT_VERSION = 3
 _NDJSON_EXPORT_KEYS = frozenset(
     {"export_format_version", "framework_version", "exported_at"}
 )

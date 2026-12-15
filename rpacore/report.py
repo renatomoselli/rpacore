@@ -10,7 +10,11 @@ from datetime import datetime, timezone
 from typing import TYPE_CHECKING
 
 from rpacore._report_links import screenshot_html
-from rpacore.exceptions import BusinessException, SystemException
+from rpacore.exceptions import (
+    BusinessException,
+    SystemException,
+    _invalid_exception_class_field,
+)
 from rpacore.outcome import OutcomeCategory, RetryDisposition
 from rpacore.serialization import serialize_transaction
 from rpacore.status import Status
@@ -28,7 +32,7 @@ _ICONS: dict[Status, str] = {
     Status.PENDING: "⏸",
     Status.IN_PROGRESS: "⏸",
 }
-REPORT_FORMAT_VERSION = 3
+REPORT_FORMAT_VERSION = 4
 
 
 @dataclass
@@ -72,7 +76,7 @@ class OutcomeReport:
 class ReportRecord:
     """Immutable JSON-safe report record.
 
-    ``payload_json`` is the canonical v3 representation. ``to_dict()`` returns
+    ``payload_json`` is the canonical v4 representation. ``to_dict()`` returns
     a fresh mutable view for consumers that need to inspect it.
     """
 
@@ -105,6 +109,22 @@ class TransactionReport:
     record: ReportRecord | None = None
 
 
+def _exception_class_fields_valid(exc: object) -> bool:
+    return _invalid_exception_class_field(exc) is None
+
+
+def _exception_class_lines(exc: dict[str, object]) -> tuple[str, str | None]:
+    """Return (class label, causes text) for one report exception entry."""
+    label = str(exc.get("original_exception_class") or "(not recorded)")
+    causes = exc.get("cause_exception_classes")
+    causes_text = (
+        ", ".join(str(cause) for cause in causes)
+        if isinstance(causes, list) and causes
+        else None
+    )
+    return label, causes_text
+
+
 def generate_report(transaction: Transaction) -> TransactionReport:
     """Build a TransactionReport from a completed transaction.
 
@@ -124,7 +144,16 @@ def generate_report(transaction: Transaction) -> TransactionReport:
         )
     metadata, metadata_failure = _guarded_snapshot_mapping(transaction.metadata)
     artifact_reports, artifact_failure = _snapshot_artifacts(transaction.artifacts)
-    snapshot_failure = metadata_failure or artifact_failure
+    exception_failure = (
+        ""
+        if all(
+            _exception_class_fields_valid(exc)
+            for step in transaction.ordered_steps()
+            for exc in step.exceptions
+        )
+        else "TypeError"
+    )
+    snapshot_failure = metadata_failure or artifact_failure or exception_failure
     try:
         transaction_record = serialize_transaction(transaction)
     except (TypeError, ValueError, RecursionError):
@@ -200,7 +229,7 @@ def _record_serialization_failure(report: TransactionReport, error_type: str) ->
 
 
 def _build_report_record(report: TransactionReport) -> ReportRecord:
-    """Build the immutable report-v3 record without changing work truth.
+    """Build the immutable report-v4 record without changing work truth.
 
     Snapshot metadata before encoding so fallback behavior does not depend on
     the JSON encoder's recursion handling.
@@ -209,6 +238,12 @@ def _build_report_record(report: TransactionReport) -> ReportRecord:
     artifacts, artifact_failure = _snapshot_artifacts(report.artifacts)
     if metadata_failure or artifact_failure:
         return _record_serialization_failure(report, metadata_failure or artifact_failure)
+    if not all(
+        _exception_class_fields_valid(exc)
+        for step in report.steps
+        for exc in step.exceptions
+    ):
+        return _record_serialization_failure(report, "TypeError")
 
     serialization_error = ""
     transaction_record: dict[str, object] | None = report.transaction_record
@@ -241,6 +276,8 @@ def _build_report_record(report: TransactionReport) -> ReportRecord:
                         "action": exc.action,
                         "screenshot_path": exc.screenshot_path,
                         "halts_remaining_steps": exc.halts_remaining_steps,
+                        "original_exception_class": exc.original_exception_class,
+                        "cause_exception_classes": list(exc.cause_exception_classes),
                     }
                     for exc in step.exceptions
                 ],
@@ -279,14 +316,14 @@ def _build_report_record(report: TransactionReport) -> ReportRecord:
 
 
 def render_json(report: TransactionReport) -> str:
-    """Render the immutable report-v3 record as canonical JSON."""
+    """Render the immutable report-v4 record as canonical JSON."""
     if report.record is None:
         return _build_report_record(report).payload_json
     return report.record.payload_json
 
 
 def _record_payload(report: TransactionReport) -> dict[str, object]:
-    """Return the immutable report-v3 payload used by renderers."""
+    """Return the immutable report-v4 payload used by renderers."""
     return json.loads(render_json(report))
 
 
@@ -458,6 +495,10 @@ def render_text(report: TransactionReport) -> str:
             )
             if exc["action"]:
                 lines.append(f"             action: {exc['action']}")
+            class_label, causes_text = _exception_class_lines(exc)
+            lines.append(f"             class: {class_label}")
+            if causes_text is not None:
+                lines.append(f"             causes: {causes_text}")
             screenshot_path = exc.get("screenshot_path")
             if isinstance(screenshot_path, str) and screenshot_path:
                 lines.append(f"             screenshot: {screenshot_path}")
@@ -543,7 +584,7 @@ _STEP_TEMPLATE = string.Template(
 
 _EXC_TEMPLATE = string.Template(
     """\
-<div class="exc $exc_class"><strong>[$kind]</strong> retry=$retry_number: $message$action_html$screenshot_html</div>"""
+<div class="exc $exc_class"><strong>[$kind]</strong> retry=$retry_number: $message$action_html$class_html$causes_html$screenshot_html</div>"""
 )
 
 
@@ -641,6 +682,11 @@ def render_html(report: TransactionReport) -> str:
             action_html = (
                 f" &mdash; action: {_esc(str(exc['action']))}" if exc["action"] else ""
             )
+            class_label, causes_text = _exception_class_lines(exc)
+            class_html = " &mdash; class: " + _esc(class_label)
+            causes_html = (
+                " &mdash; causes: " + _esc(causes_text) if causes_text is not None else ""
+            )
             exc_parts.append(
                 _EXC_TEMPLATE.substitute(
                     exc_class=exc_class,
@@ -648,6 +694,8 @@ def render_html(report: TransactionReport) -> str:
                     retry_number=f"{exc['retry_number']}{halt_html}",
                     message=_esc(str(exc["message"])),
                     action_html=action_html,
+                    class_html=class_html,
+                    causes_html=causes_html,
                     screenshot_html=screenshot_html(exc.get("screenshot_path")),
                 )
             )

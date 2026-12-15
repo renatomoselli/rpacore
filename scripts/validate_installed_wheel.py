@@ -161,6 +161,8 @@ from rpacore import (
     validate_config,
 )
 from rpacore.testing import check_queue_provider
+from rpacore._transaction_cli import _write_transaction_export
+from contextlib import redirect_stdout
 
 repo_root = Path({str(repo_root.resolve())!r})
 checkout_package = repo_root / "rpacore"
@@ -211,7 +213,7 @@ assert tx.retry_disposition is RetryDisposition.NOT_APPLICABLE
 assert tx.steps[0].status is Status.SUCCESSFUL
 assert ctx.state == {{"ran": True}}
 transaction_record = serialize_transaction(tx)
-assert transaction_record["transaction_format_version"] == 3
+assert transaction_record["transaction_format_version"] == 4
 assert "steps" in transaction_record
 assert "skills" not in transaction_record
 assert transitions
@@ -228,7 +230,7 @@ report = generate_report(tx)
 assert isinstance(report.outcome, OutcomeReport)
 assert isinstance(report.record, ReportRecord)
 report_payload = json.loads(render_json(report))
-assert report_payload["report_format_version"] == 3
+assert report_payload["report_format_version"] == 4
 assert report_payload["complete"] is True
 assert report.outcome.category is OutcomeCategory.SUCCESSFUL
 assert report.outcome.retry_disposition is RetryDisposition.NOT_APPLICABLE
@@ -241,9 +243,15 @@ class DomainRejection(BusinessException):
     pass
 
 rejected_step = Step("reject", 1)
-rejected_step.exceptions = [DomainRejection("bad row")]
+rejected_exception = DomainRejection("bad row")
+rejected_exception.original_exception_class = "smoke.DomainRejection"
+rejected_exception.cause_exception_classes = ("builtins.OSError",)
+rejected_step.exceptions = [rejected_exception]
 rejection_report = generate_report(Transaction(reference="category-smoke", steps=[rejected_step]))
-assert rejection_report.record.to_dict()["steps"][0]["exceptions"][0]["category"] == "business"
+rejection_entry = rejection_report.record.to_dict()["steps"][0]["exceptions"][0]
+assert rejection_entry["category"] == "business"
+assert rejection_entry["original_exception_class"] == "smoke.DomainRejection"
+assert rejection_entry["cause_exception_classes"] == ["builtins.OSError"]
 assert "[BIZ] retry=0: bad row" in render_text(rejection_report)
 
 class RejectStep(Step):
@@ -277,6 +285,17 @@ mixed_report = generate_report(mixed)
 assert mixed_report.outcome.category is OutcomeCategory.BUSINESS_FAILED
 assert mixed_report.outcome.retry_disposition is RetryDisposition.NOT_REQUESTED
 assert mixed_report.outcome.failure_code == "smoke.business"
+mixed_entry = mixed_report.record.to_dict()["steps"][0]["exceptions"][0]
+assert mixed_entry["original_exception_class"] == "rpacore.exceptions.BusinessException"
+assert mixed_entry["cause_exception_classes"] == []
+export_stream = io.StringIO()
+with redirect_stdout(export_stream):
+    _write_transaction_export([mixed], export_format="json")
+export_payload = json.loads(export_stream.getvalue())
+assert export_payload["export_format_version"] == 3
+export_entry = export_payload["transactions"][0]["steps"][0]["exceptions"][0]
+assert export_entry["original_exception_class"] == "rpacore.exceptions.BusinessException"
+assert export_entry["cause_exception_classes"] == []
 print("Installed unresolved terminal outcome passed")
 
 class ScreenshotLinks(HTMLParser):
@@ -684,7 +703,7 @@ failed = subprocess.run(application, cwd=root, capture_output=True, text=True)
 assert failed.returncode == 1 and ": failed" in failed.stdout, failed
 selection = cli + ["transaction", "list", "--db", str(replay_db), "--run-id", "tutorial-run", "--status", "failed", "--json"]
 payload = json.loads(run(selection, root).stdout)
-assert payload["schema_version"] == 3 and not payload["has_more"]
+assert payload["schema_version"] == 4 and not payload["has_more"]
 assert len(payload["transactions"]) == 1
 entry = payload["transactions"][0]
 saved = entry["transaction"]
@@ -692,7 +711,7 @@ assert entry["outcome"]["category"] == "system_failed"
 assert saved["definition_identity"] == "tutorial-greeting/v1"
 assert [step["status"] for step in saved["steps"]] == ["successful", "failed"]
 assert saved["state"] == {"preparation_count": 1} and saved["artifacts"] == []
-assert saved["steps"][1]["exceptions"][-1]["message"] == "controlled-post-publication-failure"
+assert saved["steps"][1]["exceptions"][-1]["message"] == "RuntimeError: controlled-post-publication-failure"
 replay_destination = replay_project / "greeting.txt"
 published = replay_destination.read_bytes()
 assert published == b"Hello, Alice\n"
@@ -735,15 +754,15 @@ assert not (replay_project / "wrong.txt").exists()
 assert not list(replay_project.glob(".greeting.txt.*.tmp"))
 report_path = replay_project / f"report-{saved['id']}.json"
 report = json.loads(report_path.read_text(encoding="utf-8"))
-assert report["report_format_version"] == 3 and report["transaction"]["id"] == saved["id"]
+assert report["report_format_version"] == 4 and report["transaction"]["id"] == saved["id"]
 assert report["transaction"]["outcome"]["category"] == "successful"
 for format in ("json", "ndjson"):
     result = run(cli + ["transaction", "export", "--db", str(replay_db), "--transaction-id", saved["id"], "--format", format], root)
     exported = json.loads(result.stdout)
     records = exported["transactions"] if format == "json" else [exported]
     assert len(records) == 1 and records[0]["id"] == saved["id"]
-    assert exported["export_format_version"] == 2
-    assert records[0]["transaction_format_version"] == 3
+    assert exported["export_format_version"] == 3
+    assert records[0]["transaction_format_version"] == 4
     if format == "json":
         assert records[0] == final
     else:

@@ -1063,11 +1063,11 @@ class TestCliTransaction:
         assert result.returncode == 0
         assert result.stderr == ""
         payload = json.loads(result.stdout)
-        assert payload["schema_version"] == 3
+        assert payload["schema_version"] == 4
         assert payload["command"] == "transaction:list"
         assert payload["limit"] == 100
         assert payload["transactions"][0]["transaction"]["id"] == tx.id
-        assert payload["transactions"][0]["transaction"]["transaction_format_version"] == 3
+        assert payload["transactions"][0]["transaction"]["transaction_format_version"] == 4
         assert payload["transactions"][0]["transaction"]["definition_identity"] == ""
         assert payload["transactions"][0]["transaction"]["status"] == "successful"
         assert payload["transactions"][0]["transaction"]["state"] == {"invoice": "001"}
@@ -1176,10 +1176,10 @@ class TestCliTransaction:
         assert result.returncode == 0
         assert result.stderr == ""
         payload = json.loads(result.stdout)
-        assert payload["schema_version"] == 3
+        assert payload["schema_version"] == 4
         assert payload["command"] == "transaction:show"
         detail = payload["transaction"]
-        assert detail["transaction_format_version"] == 3
+        assert detail["transaction_format_version"] == 4
         assert detail["definition_identity"] == ""
         assert detail["id"] == tx.id
         assert detail["state"] == {"invoice": "001"}
@@ -1227,11 +1227,11 @@ class TestCliTransaction:
             "framework_version",
             "transactions",
         }
-        assert payload["export_format_version"] == 2
+        assert payload["export_format_version"] == 3
         assert payload["framework_version"] == cli_module.__version__
         assert payload["exported_at"].endswith("+00:00")
         assert [tx["reference"] for tx in payload["transactions"]] == ["newer", "older"]
-        assert payload["transactions"][1]["transaction_format_version"] == 3
+        assert payload["transactions"][1]["transaction_format_version"] == 4
         assert payload["transactions"][1]["state"] == {"invoice": "001"}
         assert "secret artifact body" not in result.stdout
 
@@ -1285,8 +1285,8 @@ class TestCliTransaction:
             "transaction_format_version",
         }
         assert [record["reference"] for record in records] == ["second", "first"]
-        assert {record["export_format_version"] for record in records} == {2}
-        assert {record["transaction_format_version"] for record in records} == {3}
+        assert {record["export_format_version"] for record in records} == {3}
+        assert {record["transaction_format_version"] for record in records} == {4}
         assert {record["framework_version"] for record in records} == {
             cli_module.__version__,
         }

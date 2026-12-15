@@ -275,7 +275,7 @@ class TestGenerateReport:
 
         report = generate_report(tx)
 
-        assert report.transaction_record["transaction_format_version"] == 3
+        assert report.transaction_record["transaction_format_version"] == 4
         assert report.transaction_record["id"] == tx.id
 
     def test_report_v2_record_is_immutable_and_json_safe(self):
@@ -286,7 +286,7 @@ class TestGenerateReport:
 
         assert isinstance(report.record, ReportRecord)
         payload = report.record.to_dict()
-        assert payload["report_format_version"] == 3
+        assert payload["report_format_version"] == 4
         assert payload["complete"] is True
         payload["transaction"]["metadata"]["nested"]["values"].append("view")
         assert report.record.to_dict()["transaction"]["metadata"] == {
@@ -337,7 +337,7 @@ class TestGenerateReport:
 
         payload = json.loads(render_json(report))
 
-        assert payload["report_format_version"] == 3
+        assert payload["report_format_version"] == 4
         assert payload["transaction"]["id"] == "manual-001"
 
     def test_text_renderer_uses_recorded_transaction_truth(self):
@@ -413,7 +413,7 @@ class TestGenerateReport:
         assert report.outcome.category is OutcomeCategory.BUSINESS_FAILED
         assert report.outcome.retry_disposition is RetryDisposition.NOT_REQUESTED
         assert report.outcome.failure_code == "acme.invoice.duplicate"
-        assert report.transaction_record["transaction_format_version"] == 3
+        assert report.transaction_record["transaction_format_version"] == 4
         assert "outcome_category" not in report.transaction_record
 
     def test_report_defaults_legacy_outcome_to_unknown(self):
@@ -554,7 +554,8 @@ class TestExceptionCategory:
 
         entry = report.record.to_dict()["steps"][0]["exceptions"][0]
         assert set(entry) == {
-            "action", "category", "halts_remaining_steps", "message",
+            "action", "category", "cause_exception_classes",
+            "halts_remaining_steps", "message", "original_exception_class",
             "retry_number", "screenshot_path", "type",
         }
         assert entry["category"] == category
@@ -564,7 +565,7 @@ class TestExceptionCategory:
         "case",
         ["complete", "transaction_serialization_failed", "record_serialization_failed"],
     )
-    def test_report_record_format_version_is_3(self, case):
+    def test_report_record_format_version_is_4(self, case):
         tx = make_transaction()
         if case == "transaction_serialization_failed":
             tx.state = {"runtime": object()}
@@ -574,8 +575,8 @@ class TestExceptionCategory:
         report = generate_report(tx)
         payload = report.record.to_dict()
 
-        assert report.record.format_version == 3
-        assert payload["report_format_version"] == 3
+        assert report.record.format_version == 4
+        assert payload["report_format_version"] == 4
         if case == "complete":
             assert payload["errors"] == []
         else:
@@ -1135,7 +1136,7 @@ def _nested_list(depth: int) -> list:
 
 
 def _assert_header_only(payload: dict, tx: Transaction, error: dict) -> None:
-    assert payload["report_format_version"] == 3
+    assert payload["report_format_version"] == 4
     assert payload["complete"] is False
     assert payload["errors"] == [error]
     assert payload["transaction_record"] is None
@@ -1171,7 +1172,7 @@ class TestMetadataSnapshotFallback:
 
         report = generate_report(tx)
 
-        assert report.record.format_version == 3
+        assert report.record.format_version == 4
         _assert_header_only(report.record.to_dict(), tx, _CYCLE_ERROR)
 
     def test_shared_metadata_value_is_not_cyclic(self):
