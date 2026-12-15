@@ -3406,7 +3406,8 @@ class _BadYieldManager:
 
 def test_WRK_22_bad_scope_yield_exits_once_with_type_error(tmp_path, caplog) -> None:
     queue = _sqlite_queue(tmp_path)
-    queue.add(QueueItem(reference="bad-yield", payload={}))
+    item = QueueItem(reference="bad-yield", payload={})
+    queue.add(item)
     manager = _BadYieldManager()
     builds: list[str] = []
 
@@ -3443,6 +3444,13 @@ def test_WRK_22_bad_scope_yield_exits_once_with_type_error(tmp_path, caplog) -> 
     assert _scope_records(caplog, "resource_scope_acquired") == []
     error_releases = _released_records(caplog, "error")
     assert len(error_releases) == 1
+    # WRK-30: the entry failure failed the item for retry before the
+    # TypeError propagated to the caller.
+    stored = queue.get_item(item.id)
+    assert stored is not None and stored.status is QueueStatus.PENDING
+    assert stored.retry_count == 1
+    assert finishes[0].failed == 1
+    assert finishes[0].retry_scheduled == 1
 
 
 def test_WRK_22_none_scope_yield_runs_items_with_empty_resources(tmp_path, caplog) -> None:
@@ -4610,3 +4618,870 @@ def test_WRK_19_noncallable_scope_check_rejected_with_factory(tmp_path) -> None:
 
     assert len(finishes) == 1
     assert finishes[0] == QueueWorkerSummary()
+
+
+# ---------------------------------------------------------------------------
+# S10: scope-entry failures, raising releases, late lease renewals
+# ---------------------------------------------------------------------------
+
+
+class _EnterRaisingManager:
+    def __init__(self, sentinel: BaseException) -> None:
+        self._sentinel = sentinel
+        self.exits: list[tuple[Any, Any, Any]] = []
+
+    def __enter__(self):
+        raise self._sentinel
+
+    def __exit__(self, exc_type, exc, tb) -> bool:
+        self.exits.append((exc_type, exc, tb))
+        return False
+
+
+class _RaisingReleaseManager:
+    """Manager whose ``__exit__`` raises only on a clean release/recycle."""
+
+    def __init__(self, sentinel: BaseException) -> None:
+        self._sentinel = sentinel
+        self.exits: list[tuple[Any, Any, Any]] = []
+
+    def __enter__(self) -> dict[str, object]:
+        return {"session": object()}
+
+    def __exit__(self, exc_type, exc, tb) -> bool:
+        self.exits.append((exc_type, exc, tb))
+        if exc_type is None:
+            raise self._sentinel
+        return False
+
+
+def _recording_build(builds: list[str]):
+    def build_transaction(queued: QueueItem) -> Transaction:
+        builds.append(queued.reference)
+        return Transaction(reference=queued.reference, steps=[_NoopStep("step", 1)])
+
+    return build_transaction
+
+
+def test_WRK_30_factory_raises_fails_item_for_retry_and_propagates(tmp_path) -> None:
+    queue = _sqlite_queue(tmp_path)
+    item = QueueItem(reference="factory-raises", payload={})
+    queue.add(item)
+    sentinel = RuntimeError("factory boom")
+    builds: list[str] = []
+    after_calls: list[str] = []
+    finishes: list[QueueWorkerSummary] = []
+
+    def factory():
+        raise sentinel
+
+    def after_item(queued, transaction, error) -> None:
+        after_calls.append(queued.reference)
+
+    with pytest.raises(RuntimeError) as excinfo:
+        run_queue_worker(
+            queue=queue,
+            engine=Engine(),
+            build_transaction=_recording_build(builds),
+            config={},
+            credentials=_CREDS,
+            worker_id="wrk30-factory",
+            after_item=after_item,
+            on_finish=finishes.append,
+            resource_scope_factory=factory,
+            poll_interval=0.05,
+        )
+
+    assert excinfo.value is sentinel
+    assert builds == []
+    assert after_calls == []
+    assert len(finishes) == 1
+    assert finishes[0].stop_reason is None
+    assert finishes[0].scopes_entered == 0
+    assert finishes[0].failed == 1
+    assert finishes[0].retry_scheduled == 1
+    stored = queue.get_item(item.id)
+    assert stored is not None and stored.status is QueueStatus.PENDING
+    assert stored.retry_count == 1
+
+
+def test_WRK_30_enter_raises_fails_item_for_retry_without_exit(tmp_path) -> None:
+    queue = _sqlite_queue(tmp_path)
+    item = QueueItem(reference="enter-raises", payload={})
+    queue.add(item)
+    sentinel = RuntimeError("enter boom")
+    manager = _EnterRaisingManager(sentinel)
+    builds: list[str] = []
+    finishes: list[QueueWorkerSummary] = []
+
+    with pytest.raises(RuntimeError) as excinfo:
+        run_queue_worker(
+            queue=queue,
+            engine=Engine(),
+            build_transaction=_recording_build(builds),
+            config={},
+            credentials=_CREDS,
+            worker_id="wrk30-enter",
+            on_finish=finishes.append,
+            resource_scope_factory=lambda: manager,
+            poll_interval=0.05,
+        )
+
+    assert excinfo.value is sentinel
+    assert manager.exits == []
+    assert builds == []
+    assert len(finishes) == 1
+    assert finishes[0].stop_reason is None
+    assert finishes[0].scopes_entered == 0
+    stored = queue.get_item(item.id)
+    assert stored is not None and stored.status is QueueStatus.PENDING
+    assert stored.retry_count == 1
+
+
+def test_WRK_30_entry_failure_with_lease_lost_during_fail_makes_no_transition(
+    tmp_path, caplog
+) -> None:
+    queue = _sqlite_queue(tmp_path)
+    item = QueueItem(reference="entry-lease-lost", payload={})
+    queue.add(item)
+    sentinel = RuntimeError("factory boom after external completion")
+    builds: list[str] = []
+    finishes: list[QueueWorkerSummary] = []
+
+    def factory():
+        # Complete the in-flight item for real, through a second queue
+        # instance using the claim identity stored at claim time.
+        conn = sqlite3.connect(queue.db_path)
+        try:
+            row = conn.execute(
+                "SELECT claimed_by, claim_token FROM queue_items "
+                "WHERE id = ? AND status = 'in_progress'",
+                (item.id,),
+            ).fetchone()
+        finally:
+            conn.close()
+        assert row is not None
+        SqliteQueue({"db_path": queue.db_path, "retry_delay": 0}).complete(
+            item.id, claimed_by=row[0], claim_token=row[1]
+        )
+        raise sentinel
+
+    logger = logging.getLogger("test.worker.wrk30-lease-lost")
+    with caplog.at_level(logging.INFO, logger=logger.name):
+        with pytest.raises(RuntimeError) as excinfo:
+            run_queue_worker(
+                queue=queue,
+                engine=Engine(),
+                build_transaction=_recording_build(builds),
+                config={},
+                credentials=_CREDS,
+                worker_id="wrk30-lease-lost",
+                logger=logger,
+                on_finish=finishes.append,
+                resource_scope_factory=factory,
+                poll_interval=0.05,
+            )
+
+    assert excinfo.value is sentinel
+    assert builds == []
+    assert len(finishes) == 1
+    assert finishes[0].processed == 1
+    assert finishes[0].lease_lost == 1
+    assert finishes[0].failed == 1
+    assert finishes[0].scopes_entered == 0
+    assert finishes[0].stop_reason is None
+    stored = queue.get_item(item.id)
+    assert stored is not None and stored.status is QueueStatus.SUCCESSFUL
+    lost_records = [
+        record for record in caplog.records
+        if getattr(record, "event", None) == "queue_item_lease_lost"
+    ]
+    assert len(lost_records) == 1
+    assert "continuing with the next claim" in lost_records[0].getMessage()
+
+
+def test_WRK_31_idle_release_raises_propagates_once_without_further_claim(
+    tmp_path, monkeypatch, caplog
+) -> None:
+    clock = _FakeClock()
+    queue = _fake_sqlite_queue(tmp_path, clock)
+    monkeypatch.setattr(worker_module, "_monotonic", clock.monotonic)
+    first = QueueItem(reference="idle-first", payload={}, created_at=_T0)
+    second = QueueItem(
+        reference="idle-second",
+        payload={},
+        created_at=_T0,
+        available_at=_T0 + timedelta(hours=1),
+    )
+    queue.add(first)
+    queue.add(second)
+    sentinel = RuntimeError("idle release boom")
+    manager = _RaisingReleaseManager(sentinel)
+    factory_calls: list[int] = []
+    finishes: list[QueueWorkerSummary] = []
+
+    def factory():
+        factory_calls.append(1)
+        return manager
+
+    logger = logging.getLogger("test.worker.wrk31-idle")
+    with caplog.at_level(logging.INFO, logger=logger.name):
+        with pytest.raises(RuntimeError) as excinfo:
+            run_queue_worker(
+                queue=queue,
+                engine=Engine(),
+                build_transaction=_success_transaction,
+                config={},
+                credentials=_CREDS,
+                worker_id="wrk31-idle",
+                logger=logger,
+                on_finish=finishes.append,
+                resource_scope_factory=factory,
+                poll_interval=0.5,
+                max_poll_interval=0.5,
+            )
+
+    assert excinfo.value is sentinel
+    assert factory_calls == [1]
+    assert len(manager.exits) == 1
+    assert manager.exits[0] == (None, None, None)
+    assert len(finishes) == 1
+    assert finishes[0].processed == finishes[0].completed == 1
+    assert finishes[0].stop_reason is None
+    assert finishes[0].scopes_entered == 1
+    stored_first = queue.get_item(first.id)
+    assert stored_first is not None and stored_first.status is QueueStatus.SUCCESSFUL
+    stored_second = queue.get_item(second.id)
+    assert stored_second is not None and stored_second.status is QueueStatus.PENDING
+    assert stored_second.retry_count == 0
+    # The failed release logs nothing, and the error-path exit_with no-ops on
+    # the already-detached holder, so no stop/error release is logged either.
+    assert _released_records(caplog, "idle") == []
+    assert _released_records(caplog, "stop") == []
+    assert _released_records(caplog, "error") == []
+
+
+def test_WRK_31_recycle_release_raises_propagates_once_and_settles_unchanged(
+    tmp_path, caplog
+) -> None:
+    queue = _sqlite_queue(tmp_path)
+    first = QueueItem(reference="recycle-first", payload={}, created_at=_T0)
+    second = QueueItem(
+        reference="recycle-second", payload={}, created_at=_T0 + timedelta(seconds=1)
+    )
+    queue.add(first)
+    queue.add(second)
+    sentinel = RuntimeError("recycle release boom")
+    manager = _RaisingReleaseManager(sentinel)
+    finishes: list[QueueWorkerSummary] = []
+    logger = logging.getLogger("test.worker.wrk31-recycle")
+
+    with caplog.at_level(logging.INFO, logger=logger.name):
+        with pytest.raises(RuntimeError) as excinfo:
+            run_queue_worker(
+                queue=queue,
+                engine=Engine(),
+                build_transaction=_success_transaction,
+                config={},
+                credentials=_CREDS,
+                worker_id="wrk31-recycle",
+                logger=logger,
+                on_finish=finishes.append,
+                resource_scope_factory=lambda: manager,
+                release_scope_after_idle=None,
+                recycle_after_items=1,
+                poll_interval=0.05,
+            )
+
+    assert excinfo.value is sentinel
+    assert len(manager.exits) == 1
+    assert manager.exits[0] == (None, None, None)
+    assert len(finishes) == 1
+    assert finishes[0].processed == finishes[0].completed == 1
+    assert finishes[0].stop_reason is None
+    stored_first = queue.get_item(first.id)
+    assert stored_first is not None and stored_first.status is QueueStatus.SUCCESSFUL
+    stored_second = queue.get_item(second.id)
+    assert stored_second is not None and stored_second.status is QueueStatus.PENDING
+    assert stored_second.retry_count == 0
+    assert _released_records(caplog, "items") == []
+    assert _released_records(caplog, "stop") == []
+    assert _released_records(caplog, "error") == []
+
+
+def test_WRK_33_loop_logs_late_renewal_at_capped_threshold(tmp_path, monkeypatch, caplog) -> None:
+    # lease_timeout=3 gives a real 1s renewal interval; the capped
+    # threshold is min(2*1.0, 3/2) = 1.5. Scripted per-renewal gaps (exact
+    # binary quarters so cumulative float sums stay exact):
+    # 1.25 (no warn: above one interval, below cap), 1.75 (warn: above
+    # cap), 1.5 (no warn: exactly at cap, strictly-greater rule), 1.75
+    # (warn: anchor reset after the previous renewal).
+    counter = [0.0]
+    scripted_gaps = [1.25, 1.75, 1.5, 1.75]
+
+    class LateRenewalQueue(SqliteQueue):
+        def __init__(self, config) -> None:
+            super().__init__(config)
+            self.renew_calls = 0
+
+        def renew_lease(self, item_id: str, *, claimed_by: str, claim_token: str) -> None:
+            self.renew_calls += 1
+            counter[0] += scripted_gaps[min(self.renew_calls, len(scripted_gaps)) - 1]
+            super().renew_lease(
+                item_id, claimed_by=claimed_by, claim_token=claim_token
+            )
+
+    queue = LateRenewalQueue(
+        {
+            "db_path": str(tmp_path / "queue.db"),
+            "retry_delay": 0,
+            "lease_timeout": 3,
+        }
+    )
+    item = QueueItem(reference="late-loop", payload={}, created_at=_T0)
+    queue.add(item)
+    monkeypatch.setattr(runner_module, "_monotonic", lambda: float(counter[0]))
+
+    class WaitForRenewalsStep(Step):
+        def execute(self, ctx: ProcessContext) -> None:
+            deadline = time.monotonic() + 20
+            while queue.renew_calls < len(scripted_gaps):
+                if time.monotonic() > deadline:
+                    raise AssertionError("scripted heartbeat renewals never happened")
+                time.sleep(0.05)
+
+    logger = logging.getLogger("test.worker.wrk33-loop")
+    started = time.monotonic()
+    with caplog.at_level(logging.WARNING, logger=logger.name):
+        summary = run_queue_loop(
+            queue=queue,
+            engine=Engine(),
+            build_transaction=lambda queued: Transaction(
+                reference=queued.reference, steps=[WaitForRenewalsStep("step", 1)]
+            ),
+            config={},
+            credentials=_CREDS,
+            worker_id="wrk33-loop",
+            logger=logger,
+        )
+    elapsed = time.monotonic() - started
+
+    late = [
+        record
+        for record in caplog.records
+        if getattr(record, "event", None) == "queue_lease_renewal_late"
+    ]
+    assert summary.completed == 1
+    assert queue.renew_calls >= len(scripted_gaps)
+    assert [getattr(record, "gap_seconds", None) for record in late] == [
+        pytest.approx(1.75, abs=1e-9),
+        pytest.approx(1.75, abs=1e-9),
+    ]
+    assert all(record.levelno == logging.WARNING for record in late)
+    assert all(getattr(record, "lease_timeout", None) == 3 for record in late)
+    assert all(getattr(record, "queue_item_id", None) == item.id for record in late)
+    assert all(getattr(record, "worker_id", None) == "wrk33-loop" for record in late)
+    assert "late" in late[0].getMessage().lower()
+    # Four renewals at the real 1s interval pace the scenario.
+    assert 3.5 <= elapsed < 20
+
+
+def test_WRK_33_worker_logs_late_renewal_and_skips_on_time_renewal(
+    tmp_path, monkeypatch, caplog
+) -> None:
+    counter = [0.0]
+
+    class ScriptedRenewalQueue(SqliteQueue):
+        def __init__(self, config) -> None:
+            super().__init__(config)
+            self.renew_calls = 0
+
+        def renew_lease(self, item_id: str, *, claimed_by: str, claim_token: str) -> None:
+            self.renew_calls += 1
+            counter[0] += 0.05 if self.renew_calls == 1 else 0.15
+            super().renew_lease(
+                item_id, claimed_by=claimed_by, claim_token=claim_token
+            )
+
+    queue = ScriptedRenewalQueue(
+        {
+            "db_path": str(tmp_path / "queue.db"),
+            "retry_delay": 0,
+            "lease_timeout": 300,
+        }
+    )
+    item = QueueItem(reference="late-worker", payload={})
+    queue.add(item)
+    monkeypatch.setattr(runner_module, "_monotonic", lambda: float(counter[0]))
+    monkeypatch.setattr(runner_module, "_lease_renewal_interval", lambda queue: 0.05)
+
+    class SleepStep(Step):
+        def execute(self, ctx: ProcessContext) -> None:
+            deadline = time.monotonic() + 10
+            while queue.renew_calls < 3:
+                if time.monotonic() > deadline:
+                    raise AssertionError("scripted heartbeat renewals never happened")
+                time.sleep(0.01)
+
+    stop_event = threading.Event()
+
+    def after_item(queued, transaction, error) -> None:
+        stop_event.set()
+
+    logger = logging.getLogger("test.worker.wrk33-worker")
+    started = time.monotonic()
+    with caplog.at_level(logging.WARNING, logger=logger.name):
+        summary = run_queue_worker(
+            queue=queue,
+            engine=Engine(),
+            build_transaction=lambda queued: Transaction(
+                reference=queued.reference, steps=[SleepStep("step", 1)]
+            ),
+            config={},
+            credentials=_CREDS,
+            worker_id="wrk33-worker",
+            logger=logger,
+            stop_event=stop_event,
+            after_item=after_item,
+            poll_interval=0.05,
+        )
+    elapsed = time.monotonic() - started
+
+    late = [
+        record
+        for record in caplog.records
+        if getattr(record, "event", None) == "queue_lease_renewal_late"
+    ]
+    assert summary.completed == 1
+    assert queue.renew_calls >= 2
+    assert late
+    gaps = [getattr(record, "gap_seconds", None) for record in late]
+    assert all(gap == pytest.approx(0.15, abs=0.01) for gap in gaps)
+    assert all(record.levelno == logging.WARNING for record in late)
+    assert all(getattr(record, "lease_timeout", None) == 300 for record in late)
+    assert all(getattr(record, "queue_item_id", None) == item.id for record in late)
+    assert all(getattr(record, "worker_id", None) == "wrk33-worker" for record in late)
+    assert 0.1 <= elapsed < 5
+
+
+def test_WRK_30_fatal_factory_failure_leaves_item_claimed(tmp_path) -> None:
+    queue = _sqlite_queue(tmp_path)
+    item = QueueItem(reference="fatal-entry", payload={})
+    queue.add(item)
+    sentinel = KeyboardInterrupt()
+    builds: list[str] = []
+    finishes: list[QueueWorkerSummary] = []
+
+    def factory():
+        raise sentinel
+
+    with pytest.raises(KeyboardInterrupt) as excinfo:
+        run_queue_worker(
+            queue=queue,
+            engine=Engine(),
+            build_transaction=_recording_build(builds),
+            config={},
+            credentials=_CREDS,
+            worker_id="wrk30-fatal-factory",
+            on_finish=finishes.append,
+            resource_scope_factory=factory,
+            poll_interval=0.05,
+        )
+
+    assert excinfo.value is sentinel
+    assert builds == []
+    assert len(finishes) == 1
+    assert finishes[0].scopes_entered == 0
+    assert finishes[0].failed == finishes[0].lease_lost == 0
+    assert finishes[0].stop_reason is None
+    stored = queue.get_item(item.id)
+    assert stored is not None and stored.status is QueueStatus.IN_PROGRESS
+    assert stored.retry_count == 0
+
+
+class _FatalMemoryError(MemoryError):
+    pass
+
+
+def test_WRK_30_fatal_enter_failure_leaves_item_claimed_without_exit(tmp_path) -> None:
+    queue = _sqlite_queue(tmp_path)
+    item = QueueItem(reference="fatal-enter", payload={})
+    queue.add(item)
+    sentinel = _FatalMemoryError("enter boom")
+    exits: list[tuple[Any, Any, Any]] = []
+
+    class FatalEnterManager:
+        def __enter__(self):
+            raise sentinel
+
+        def __exit__(self, exc_type, exc, tb) -> bool:
+            exits.append((exc_type, exc, tb))
+            return False
+
+    finishes: list[QueueWorkerSummary] = []
+    with pytest.raises(_FatalMemoryError) as excinfo:
+        run_queue_worker(
+            queue=queue,
+            engine=Engine(),
+            build_transaction=_success_transaction,
+            config={},
+            credentials=_CREDS,
+            worker_id="wrk30-fatal-enter",
+            on_finish=finishes.append,
+            resource_scope_factory=lambda: FatalEnterManager(),
+            poll_interval=0.05,
+        )
+
+    assert excinfo.value is sentinel
+    assert exits == []
+    assert len(finishes) == 1
+    assert finishes[0].scopes_entered == 0
+    assert finishes[0].failed == finishes[0].lease_lost == 0
+    stored = queue.get_item(item.id)
+    assert stored is not None and stored.status is QueueStatus.IN_PROGRESS
+    assert stored.retry_count == 0
+
+
+def test_WRK_30_entry_validation_error_still_fails_for_retry(tmp_path) -> None:
+    from rpacore.exceptions import ExecutionValidationError
+
+    queue = _sqlite_queue(tmp_path)
+    item = QueueItem(reference="entry-validation", payload={})
+    queue.add(item)
+    sentinel = ExecutionValidationError("factory invalid")
+
+    def factory():
+        raise sentinel
+
+    finishes: list[QueueWorkerSummary] = []
+    with pytest.raises(ExecutionValidationError) as excinfo:
+        run_queue_worker(
+            queue=queue,
+            engine=Engine(),
+            build_transaction=_success_transaction,
+            config={},
+            credentials=_CREDS,
+            worker_id="wrk30-entry-validation",
+            on_finish=finishes.append,
+            resource_scope_factory=factory,
+            poll_interval=0.05,
+        )
+
+    # WRK-30 mandates retry=True unconditionally, even for error types the
+    # ordinary settle pipeline would terminally fail.
+    assert excinfo.value is sentinel
+    assert len(finishes) == 1
+    assert finishes[0].failed == finishes[0].retry_scheduled == 1
+    assert finishes[0].terminal_failed == 0
+    stored = queue.get_item(item.id)
+    assert stored is not None and stored.status is QueueStatus.PENDING
+    assert stored.retry_count == 1
+
+
+def test_WRK_30_entry_fail_transition_error_is_noted_not_masking(tmp_path) -> None:
+    entry_sentinel = RuntimeError("factory boom")
+    transition_sentinel = sqlite3.OperationalError("db fail boom")
+
+    class FailBoomQueue(SqliteQueue):
+        def fail(self, item_id: str, *, retry: bool = True, claimed_by: str, claim_token: str):
+            raise transition_sentinel
+
+    queue = FailBoomQueue({"db_path": str(tmp_path / "queue.db"), "retry_delay": 0})
+    item = QueueItem(reference="entry-masking", payload={})
+    queue.add(item)
+
+    def factory():
+        raise entry_sentinel
+
+    finishes: list[QueueWorkerSummary] = []
+    with pytest.raises(RuntimeError) as excinfo:
+        run_queue_worker(
+            queue=queue,
+            engine=Engine(),
+            build_transaction=_success_transaction,
+            config={},
+            credentials=_CREDS,
+            worker_id="wrk30-masking",
+            on_finish=finishes.append,
+            resource_scope_factory=factory,
+            poll_interval=0.05,
+        )
+
+    assert excinfo.value is entry_sentinel
+    notes = getattr(entry_sentinel, "__notes__", [])
+    assert any("db fail boom" in note for note in notes)
+    assert len(finishes) == 1
+    stored = queue.get_item(item.id)
+    assert stored is not None and stored.status is QueueStatus.IN_PROGRESS
+
+
+def test_WRK_31_stop_release_raises_propagates_once_and_keeps_outcome(tmp_path, caplog) -> None:
+    queue = _sqlite_queue(tmp_path)
+    item = QueueItem(reference="stop-release", payload={}, created_at=_T0)
+    queue.add(item)
+    sentinel = RuntimeError("stop release boom")
+
+    class RaisingStopManager:
+        def __init__(self) -> None:
+            self.exits: list[tuple[Any, Any, Any]] = []
+
+        def __enter__(self) -> dict[str, object]:
+            return {"session": object()}
+
+        def __exit__(self, exc_type, exc, tb) -> bool:
+            self.exits.append((exc_type, exc, tb))
+            if exc_type is None:
+                raise sentinel
+            return False
+
+    manager = RaisingStopManager()
+    finishes: list[QueueWorkerSummary] = []
+    logger = logging.getLogger("test.worker.wrk31-stop-release")
+    with caplog.at_level(logging.INFO, logger=logger.name):
+        with pytest.raises(RuntimeError) as excinfo:
+            run_queue_worker(
+                queue=queue,
+                engine=Engine(),
+                build_transaction=_success_transaction,
+                config={},
+                credentials=_CREDS,
+                worker_id="wrk31-stop-release",
+                logger=logger,
+                on_finish=finishes.append,
+                resource_scope_factory=lambda: manager,
+                release_scope_after_idle=None,
+                poll_interval=0.05,
+                max_items=1,
+            )
+
+    assert excinfo.value is sentinel
+    assert manager.exits == [(None, None, None)]
+    assert len(finishes) == 1
+    assert finishes[0].stop_reason is QueueWorkerStopReason.MAX_ITEMS
+    assert finishes[0].completed == 1
+    assert _scope_records(caplog, "resource_scope_released") == []
+    stored = queue.get_item(item.id)
+    assert stored is not None and stored.status is QueueStatus.SUCCESSFUL
+
+
+def test_WRK_30_bad_yield_with_raising_exit_notes_cleanup_on_type_error(
+    tmp_path, caplog
+) -> None:
+    queue = _sqlite_queue(tmp_path)
+    item = QueueItem(reference="bad-yield-exit", payload={})
+    queue.add(item)
+    cleanup = RuntimeError("exit cleanup boom")
+
+    class BadYieldRaisingExitManager:
+        def __init__(self) -> None:
+            self.exits: list[tuple[Any, Any, Any]] = []
+
+        def __enter__(self):
+            return "not-a-dict"
+
+        def __exit__(self, exc_type, exc, tb) -> bool:
+            self.exits.append((exc_type, exc, tb))
+            raise cleanup
+
+    manager = BadYieldRaisingExitManager()
+    finishes: list[QueueWorkerSummary] = []
+    logger = logging.getLogger("test.worker.wrk30-bad-yield-exit")
+    with caplog.at_level(logging.INFO, logger=logger.name):
+        with pytest.raises(TypeError) as excinfo:
+            run_queue_worker(
+                queue=queue,
+                engine=Engine(),
+                build_transaction=_success_transaction,
+                config={},
+                credentials=_CREDS,
+                worker_id="wrk30-bad-yield-exit",
+                logger=logger,
+                on_finish=finishes.append,
+                resource_scope_factory=lambda: manager,
+                poll_interval=0.05,
+            )
+
+    assert len(manager.exits) == 1
+    assert excinfo.value is manager.exits[0][1]
+    assert isinstance(excinfo.value, TypeError)
+    notes = getattr(excinfo.value, "__notes__", [])
+    assert any("exit cleanup boom" in note for note in notes)
+    assert _scope_records(caplog, "resource_scope_acquired") == []
+    assert _scope_records(caplog, "resource_scope_released") == []
+    assert len(finishes) == 1
+    assert finishes[0].scopes_entered == 1
+    assert finishes[0].failed == finishes[0].retry_scheduled == 1
+    stored = queue.get_item(item.id)
+    assert stored is not None and stored.status is QueueStatus.PENDING
+    assert stored.retry_count == 1
+
+
+def test_WRK_33_no_lease_timeout_provider_warns_with_null_lease(monkeypatch, caplog) -> None:
+    counter = [0.0]
+
+    class NoLeaseQueue(FakeRemoteQueue):
+        def __init__(self) -> None:
+            super().__init__()
+            del self.lease_timeout
+            self.renew_calls = 0
+
+        def renew_lease(self, item_id: str, *, claimed_by: str, claim_token: str) -> None:
+            self.renew_calls += 1
+            counter[0] += 0.05 if self.renew_calls == 1 else 0.15
+            super().renew_lease(item_id, claimed_by=claimed_by, claim_token=claim_token)
+
+    queue = NoLeaseQueue()
+    item = QueueItem(reference="no-lease", payload={})
+    queue.add(item)
+    monkeypatch.setattr(runner_module, "_monotonic", lambda: float(counter[0]))
+    monkeypatch.setattr(runner_module, "_lease_renewal_interval", lambda queue: 0.05)
+
+    class WaitForRenewalsStep(Step):
+        def execute(self, ctx: ProcessContext) -> None:
+            deadline = time.monotonic() + 10
+            while queue.renew_calls < 2:
+                if time.monotonic() > deadline:
+                    raise AssertionError("scripted heartbeat renewals never happened")
+                time.sleep(0.01)
+
+    logger = logging.getLogger("test.worker.wrk33-no-lease")
+    with caplog.at_level(logging.WARNING, logger=logger.name):
+        summary = run_queue_loop(
+            queue=queue,
+            engine=Engine(),
+            build_transaction=lambda queued: Transaction(
+                reference=queued.reference, steps=[WaitForRenewalsStep("step", 1)]
+            ),
+            config={},
+            credentials=_CREDS,
+            worker_id="wrk33-no-lease",
+            logger=logger,
+        )
+
+    late = [
+        record
+        for record in caplog.records
+        if getattr(record, "event", None) == "queue_lease_renewal_late"
+    ]
+    assert summary.completed == 1
+    assert len(late) == 1
+    assert getattr(late[0], "gap_seconds", None) == pytest.approx(0.15, abs=0.01)
+    assert hasattr(late[0], "lease_timeout")
+    assert getattr(late[0], "lease_timeout") is None
+    assert getattr(late[0], "queue_item_id", None) == item.id
+    assert getattr(late[0], "worker_id", None) == "wrk33-no-lease"
+
+
+def test_WRK_33_failing_renewal_produces_no_late_warning(monkeypatch, caplog) -> None:
+    counter = [0.0]
+
+    class FailingRenewalQueue(FakeRemoteQueue):
+        def __init__(self) -> None:
+            super().__init__()
+            self.renew_calls = 0
+
+        def renew_lease(self, item_id: str, *, claimed_by: str, claim_token: str) -> None:
+            self.renew_calls += 1
+            counter[0] += 0.15
+            if self.renew_calls == 2:
+                raise QueueLeaseLostError("lost on second renewal")
+            super().renew_lease(item_id, claimed_by=claimed_by, claim_token=claim_token)
+
+    queue = FailingRenewalQueue()
+    queue.add(QueueItem(reference="failing-renewal", payload={}))
+    monkeypatch.setattr(runner_module, "_monotonic", lambda: float(counter[0]))
+    monkeypatch.setattr(runner_module, "_lease_renewal_interval", lambda queue: 0.05)
+
+    class WaitForRenewalsStep(Step):
+        def execute(self, ctx: ProcessContext) -> None:
+            deadline = time.monotonic() + 10
+            while queue.renew_calls < 2:
+                if time.monotonic() > deadline:
+                    raise AssertionError("scripted heartbeat renewals never happened")
+                time.sleep(0.01)
+
+    logger = logging.getLogger("test.worker.wrk33-failing-renewal")
+    with caplog.at_level(logging.WARNING, logger=logger.name):
+        summary = run_queue_loop(
+            queue=queue,
+            engine=Engine(),
+            build_transaction=lambda queued: Transaction(
+                reference=queued.reference, steps=[WaitForRenewalsStep("step", 1)]
+            ),
+            config={},
+            credentials=_CREDS,
+            worker_id="wrk33-failing-renewal",
+            logger=logger,
+            transaction_db_path=None,
+        )
+
+    late = [
+        record
+        for record in caplog.records
+        if getattr(record, "event", None) == "queue_lease_renewal_late"
+    ]
+    # First (successful) late renewal warns; the failing renewal — also
+    # past the threshold — must not add another warning.
+    assert len(late) == 1
+    assert getattr(late[0], "gap_seconds", None) == pytest.approx(0.15, abs=0.01)
+    assert summary.lease_lost == 1
+    assert summary.completed == 0
+
+
+def test_WRK_33_anchor_is_heartbeat_start_not_claim_time(tmp_path, monkeypatch, caplog) -> None:
+    counter = [0.0]
+
+    class AnchorQueue(SqliteQueue):
+        def __init__(self, config) -> None:
+            super().__init__(config)
+            self.renew_calls = 0
+
+        def next_item(self, worker_id: str = ""):
+            claimed = super().next_item(worker_id)
+            counter[0] += 100.0
+            return claimed
+
+        def renew_lease(self, item_id: str, *, claimed_by: str, claim_token: str) -> None:
+            self.renew_calls += 1
+            counter[0] += 0.05
+            super().renew_lease(item_id, claimed_by=claimed_by, claim_token=claim_token)
+
+    queue = AnchorQueue(
+        {"db_path": str(tmp_path / "queue.db"), "retry_delay": 0, "lease_timeout": 300}
+    )
+    queue.add(QueueItem(reference="anchor", payload={}))
+    monkeypatch.setattr(runner_module, "_monotonic", lambda: float(counter[0]))
+    monkeypatch.setattr(runner_module, "_lease_renewal_interval", lambda queue: 0.05)
+
+    class WaitForRenewalStep(Step):
+        def execute(self, ctx: ProcessContext) -> None:
+            deadline = time.monotonic() + 10
+            while queue.renew_calls < 2:
+                if time.monotonic() > deadline:
+                    raise AssertionError("scripted heartbeat renewals never happened")
+                time.sleep(0.01)
+
+    logger = logging.getLogger("test.worker.wrk33-anchor")
+    with caplog.at_level(logging.WARNING, logger=logger.name):
+        summary = run_queue_loop(
+            queue=queue,
+            engine=Engine(),
+            build_transaction=lambda queued: Transaction(
+                reference=queued.reference, steps=[WaitForRenewalStep("step", 1)]
+            ),
+            config={},
+            credentials=_CREDS,
+            worker_id="wrk33-anchor",
+            logger=logger,
+        )
+
+    # The 100s advance inside next_item happened before the heartbeat
+    # thread recorded its start, so no renewal gap includes it.
+    late = [
+        record
+        for record in caplog.records
+        if getattr(record, "event", None) == "queue_lease_renewal_late"
+    ]
+    assert late == []
+    assert summary.completed == 1
+    assert queue.renew_calls >= 2
