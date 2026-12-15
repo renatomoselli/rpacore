@@ -10,13 +10,15 @@ import sqlite3
 import threading
 import time
 from collections.abc import Iterable
+from contextlib import AbstractContextManager
 from dataclasses import dataclass
 from datetime import datetime
 from enum import StrEnum
+from types import TracebackType
 from typing import Callable
 
 from rpacore._clock import _Clock, _SYSTEM_CLOCK
-from rpacore._kernel import _TransitionSinkError
+from rpacore._kernel import _TransitionSinkError, _sink_exc_info
 from rpacore._sqlite_retry import is_transient_sqlite_lock
 from rpacore._validation import type_error, value_error
 from rpacore.credentials import CredentialProvider
@@ -26,10 +28,12 @@ from rpacore.notify import Notifier
 from rpacore.queue import QueueItem, QueueProvider
 from rpacore.runner import (
     QueueRunSummary,
+    _add_cleanup_failure_note,
     _clock_for_queue,
     _finish_queue_run,
     _is_builtin_probe,
     _lease_timeout_seconds,
+    _log_resource_scope,
     _next_item_with_retries,
     _prepare_queue_run,
     _run_one_claimed_item,
@@ -42,16 +46,20 @@ from rpacore.transition import ExecutionTransition
 _monotonic = time.monotonic
 
 
-def _positive_finite_real(key: str, value: object) -> float:
-    """Return ``value`` as a float when it is a finite real number above 0."""
+def _positive_finite_real(key: str, value: object, *, allow_zero: bool = False) -> float:
+    """Return ``value`` as a float when it is a finite real number above 0.
+
+    With ``allow_zero`` the bound is inclusive (at least 0).
+    """
+    expected = "a finite real number of at least 0" if allow_zero else "a finite real number above 0"
     if isinstance(value, bool) or not isinstance(value, (int, float)):
         raise type_error(key, "a real number", value)
     try:
         number = float(value)
     except OverflowError:
-        raise value_error(key, "a finite real number above 0", value) from None
-    if not math.isfinite(number) or number <= 0:
-        raise value_error(key, "a finite real number above 0", value)
+        raise value_error(key, expected, value) from None
+    if not math.isfinite(number) or number < 0 or (number == 0 and not allow_zero):
+        raise value_error(key, expected, value)
     return number
 
 
@@ -211,6 +219,127 @@ class QueueWorkerSummary(QueueRunSummary):
     scopes_entered: int = 0
 
 
+class _ScopeHolder:
+    """Own at most one open scope; clear it before calling ``__exit__``."""
+
+    def __init__(
+        self,
+        factory: Callable[[], AbstractContextManager[dict[str, object] | None]] | None,
+        *,
+        summary: QueueWorkerSummary,
+        log: logging.Logger,
+        worker_id: str,
+        release_scope_after_idle: float | None,
+    ) -> None:
+        self._factory = factory
+        self._summary = summary
+        self._log = log
+        self._worker_id = worker_id
+        self._release_scope_after_idle = release_scope_after_idle
+        self._manager: AbstractContextManager[dict[str, object] | None] | None = None
+        self._resources: dict[str, object] | None = None
+        self._entered_at: float | None = None
+        self._idle_since: float | None = None
+
+    def _detach(self):
+        """Clear all open-scope state before ``__exit__``; return what was open."""
+        manager = self._manager
+        resources = self._resources
+        self._manager = None
+        self._resources = None
+        self._entered_at = None
+        self._idle_since = None
+        return manager, resources
+
+    def ensure_open(self) -> dict[str, object]:
+        if self._manager is not None:
+            assert self._resources is not None
+            return self._resources
+        assert self._factory is not None
+        manager = self._factory()
+        yielded = manager.__enter__()
+        self._manager = manager
+        self._entered_at = _monotonic()
+        self._summary.scopes_entered += 1
+        self._idle_since = None
+        if yielded is None:
+            resources: dict[str, object] = {}
+        elif isinstance(yielded, dict):
+            resources = dict(yielded)
+        else:
+            raise type_error("resource_scope yield", "dict | None", yielded)
+        self._resources = resources
+        _log_resource_scope(
+            self._log, "resource_scope_acquired", self._worker_id, resources
+        )
+        return resources
+
+    def idle_poll(self) -> None:
+        if self._manager is None:
+            return
+        if self._idle_since is None:
+            self._idle_since = _monotonic()
+        if self._release_scope_after_idle is not None and (
+            _monotonic() - self._idle_since >= self._release_scope_after_idle
+        ):
+            self.release("idle")
+
+    def idle_release_left(self) -> float | None:
+        if (
+            self._manager is None
+            or self._release_scope_after_idle is None
+            or self._idle_since is None
+        ):
+            return None
+        return max(
+            0.0,
+            self._release_scope_after_idle - (_monotonic() - self._idle_since),
+        )
+
+    def note_activity(self) -> None:
+        self._idle_since = None
+
+    def release(self, reason: str) -> None:
+        manager, resources = self._detach()
+        if manager is None:
+            return
+        manager.__exit__(None, None, None)
+        _log_resource_scope(
+            self._log,
+            "resource_scope_released",
+            self._worker_id,
+            resources or {},
+            reason=reason,
+        )
+
+    def exit_with(self, error: BaseException) -> None:
+        manager, resources = self._detach()
+        if manager is None:
+            return
+        resources = resources or {}
+        if isinstance(error, _TransitionSinkError):
+            primary: BaseException = error.original
+            exc_info: tuple[type[BaseException], BaseException, TracebackType | None] = (
+                _sink_exc_info(error.original)
+            )
+        else:
+            primary = error
+            exc_info = (type(error), error, error.__traceback__)
+        try:
+            manager.__exit__(*exc_info)
+        except BaseException as cleanup:
+            if cleanup is not primary:
+                _add_cleanup_failure_note(primary, "resource_scope", cleanup)
+        else:
+            _log_resource_scope(
+                self._log,
+                "resource_scope_released",
+                self._worker_id,
+                resources,
+                reason="error",
+            )
+
+
 def run_queue_worker(
     queue: QueueProvider,
     engine: Engine,
@@ -232,6 +361,8 @@ def run_queue_worker(
     max_poll_interval: float = 30.0,
     max_items: int | None = None,
     max_duration: float | None = None,
+    resource_scope_factory: Callable[[], AbstractContextManager[dict[str, object] | None]] | None = None,
+    release_scope_after_idle: float | None = 0.0,
 ) -> QueueWorkerSummary:
     log = logger if logger is not None else get_logger()
     if not worker_id:
@@ -242,39 +373,61 @@ def run_queue_worker(
     wait_event = stop_event if stop_event is not None else threading.Event()
 
     try:
-        try:
-            poll_interval = _positive_finite_real(
-                "run_queue_worker.poll_interval", poll_interval
+        poll_interval = _positive_finite_real(
+            "run_queue_worker.poll_interval", poll_interval
+        )
+        max_poll_interval = _positive_finite_real(
+            "run_queue_worker.max_poll_interval", max_poll_interval
+        )
+        if max_poll_interval < poll_interval:
+            raise value_error(
+                "run_queue_worker.max_poll_interval",
+                f"at least poll_interval ({poll_interval})",
+                max_poll_interval,
             )
-            max_poll_interval = _positive_finite_real(
-                "run_queue_worker.max_poll_interval", max_poll_interval
+        if max_duration is not None:
+            max_duration = _positive_finite_real(
+                "run_queue_worker.max_duration", max_duration
             )
-            if max_poll_interval < poll_interval:
+        if release_scope_after_idle is not None:
+            release_scope_after_idle = _positive_finite_real(
+                "run_queue_worker.release_scope_after_idle",
+                release_scope_after_idle,
+                allow_zero=True,
+            )
+        if (
+            resource_scope_factory is None
+            and release_scope_after_idle != 0.0
+        ):
+            raise value_error(
+                "run_queue_worker.release_scope_after_idle",
+                "0.0 unless resource_scope_factory is given",
+                release_scope_after_idle,
+            )
+        if max_items is not None:
+            if isinstance(max_items, bool) or not isinstance(max_items, int):
+                raise type_error(
+                    "run_queue_worker.max_items", "an int or None", max_items
+                )
+            if max_items < 1:
                 raise value_error(
-                    "run_queue_worker.max_poll_interval",
-                    f"at least poll_interval ({poll_interval})",
-                    max_poll_interval,
+                    "run_queue_worker.max_items",
+                    "an int of at least 1 or None",
+                    max_items,
                 )
-            if max_duration is not None:
-                max_duration = _positive_finite_real(
-                    "run_queue_worker.max_duration", max_duration
-                )
-            if max_items is not None:
-                if isinstance(max_items, bool) or not isinstance(max_items, int):
-                    raise type_error(
-                        "run_queue_worker.max_items", "an int or None", max_items
-                    )
-                if max_items < 1:
-                    raise value_error(
-                        "run_queue_worker.max_items",
-                        "an int of at least 1 or None",
-                        max_items,
-                    )
-            # Preparation counts toward max_duration; read the seam only
-            # when a duration limit exists.
-            deadline = (
-                _monotonic() + max_duration if max_duration is not None else None
-            )
+        # Preparation counts toward max_duration; read the seam only
+        # when a duration limit exists.
+        deadline = (
+            _monotonic() + max_duration if max_duration is not None else None
+        )
+        holder = _ScopeHolder(
+            resource_scope_factory,
+            summary=summary,
+            log=log,
+            worker_id=worker_id,
+            release_scope_after_idle=release_scope_after_idle,
+        )
+        try:
             fields_tuple = _prepare_queue_run(
                 queue,
                 transaction_db_path=transaction_db_path,
@@ -299,11 +452,15 @@ def run_queue_worker(
             )
 
             def _idle(seconds: float) -> None:
+                holder.idle_poll()
                 if deadline is not None:
                     duration_left = deadline - _monotonic()
                     if duration_left <= 0:
                         return
                     seconds = min(seconds, duration_left)
+                left = holder.idle_release_left()
+                if left is not None:
+                    seconds = min(seconds, left)
                 _idle_wait(clock, wait_event, seconds)
 
             while True:
@@ -346,6 +503,7 @@ def run_queue_worker(
                     _idle(backoff.next_wait())
                     continue
                 backoff.reset()
+                holder.note_activity()
                 _run_one_claimed_item(
                     queue,
                     engine,
@@ -359,15 +517,24 @@ def run_queue_worker(
                     after_item=after_item,
                     retry_business_failures=retry_business_failures,
                     transaction_db_path=transaction_db_path,
-                    shared_resources={},
                     summary=summary,
                     transition_sink=transition_sink,
                     transition_state_fields=fields_tuple,
                     lease_loss_stops=False,
+                    scope_opener=(
+                        holder.ensure_open
+                        if resource_scope_factory is not None
+                        else None
+                    ),
                 )
+            holder.release("stop")
             return summary
-        except _TransitionSinkError as exc:
-            sink_error = exc.original
+        except BaseException as error:
+            holder.exit_with(error)
+            if isinstance(error, _TransitionSinkError):
+                sink_error = error.original
+            else:
+                raise
         # The one unwrap point: raised after the except clause, so the caller
         # sees its own exception with no rpacore wrapper in its context chain.
         raise sink_error

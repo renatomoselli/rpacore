@@ -1995,8 +1995,8 @@ def test_WRK_15_stop_just_after_first_slice_ends_long_wait(tmp_path) -> None:
     )
     stop_event = threading.Event()
     timer = threading.Timer(1.2, stop_event.set)
-    timer.start()
     started = time.monotonic()
+    timer.start()
     try:
         summary = run_queue_worker(
             queue=queue,
@@ -2015,7 +2015,9 @@ def test_WRK_15_stop_just_after_first_slice_ends_long_wait(tmp_path) -> None:
 
     # The wait (1.875-2.5s of backoff) is sliced at 1s; the stop lands in
     # the second slice and ends the wait instead of running its course.
-    assert 1.2 <= elapsed < 2.0
+    # The 1.1 lower bound sits midway between the 1s slice boundary and
+    # the 1.2s timer firing, absorbing timer granularity.
+    assert 1.1 <= elapsed < 2.0
     assert summary.stop_reason is QueueWorkerStopReason.STOP_EVENT
     assert queue.next_item_calls == []
 
@@ -2264,6 +2266,51 @@ class _CountingProbeQueue(SqliteQueue):
         pytest.param("max_items", {"max_items": "2"}, id="max_items-str"),
         pytest.param("max_items", {"max_items": 0}, id="max_items-zero"),
         pytest.param("max_items", {"max_items": -3}, id="max_items-negative"),
+        pytest.param(
+            "release_scope_after_idle",
+            {"release_scope_after_idle": True},
+            id="release-scope-bool",
+        ),
+        pytest.param(
+            "release_scope_after_idle",
+            {"release_scope_after_idle": "1"},
+            id="release-scope-str",
+        ),
+        pytest.param(
+            "release_scope_after_idle",
+            {"release_scope_after_idle": Fraction(1, 2)},
+            id="release-scope-fraction",
+        ),
+        pytest.param(
+            "release_scope_after_idle",
+            {"release_scope_after_idle": -1.0},
+            id="release-scope-negative",
+        ),
+        pytest.param(
+            "release_scope_after_idle",
+            {"release_scope_after_idle": float("inf")},
+            id="release-scope-inf",
+        ),
+        pytest.param(
+            "release_scope_after_idle",
+            {"release_scope_after_idle": float("nan")},
+            id="release-scope-nan",
+        ),
+        pytest.param(
+            "release_scope_after_idle",
+            {"release_scope_after_idle": 10**400},
+            id="release-scope-huge-int",
+        ),
+        pytest.param(
+            "release_scope_after_idle",
+            {"release_scope_after_idle": None},
+            id="release-scope-none-without-factory",
+        ),
+        pytest.param(
+            "release_scope_after_idle",
+            {"release_scope_after_idle": 2.5},
+            id="release-scope-positive-without-factory",
+        ),
     ],
 )
 def test_WRK_19_invalid_options_raise_before_any_probe_or_claim(
@@ -2792,3 +2839,910 @@ def test_WRK_19_no_monotonic_read_when_validation_fails(tmp_path, monkeypatch) -
         )
 
     assert reads == []
+
+
+# ---------------------------------------------------------------------------
+# S8: resource scope opened on a claim, idle release, error exit
+# ---------------------------------------------------------------------------
+
+
+class _RecordingScopeManager:
+    def __init__(self, factory: "_RecordingScopeFactory", index: int) -> None:
+        self._factory = factory
+        self.index = index
+        self.session = object()
+        self.exits: list[tuple[Any, Any, Any]] = []
+
+    def __enter__(self) -> dict[str, object]:
+        self._factory.enters.append(self)
+        if self._factory.monotonic is not None:
+            self._factory.enter_times.append(self._factory.monotonic())
+        return {"session": self.session, "scope_index": self.index}
+
+    def __exit__(self, exc_type, exc, tb) -> bool:
+        record = (exc_type, exc, tb)
+        self.exits.append(record)
+        self._factory.exits.append(record)
+        if self._factory.monotonic is not None:
+            self._factory.exit_times.append(self._factory.monotonic())
+        return self._factory.exit_returns_true
+
+
+class _RecordingScopeFactory:
+    def __init__(self, *, monotonic=None, exit_returns_true: bool = False) -> None:
+        self.monotonic = monotonic
+        self.exit_returns_true = exit_returns_true
+        self.calls = 0
+        self.enters: list[_RecordingScopeManager] = []
+        self.exits: list[tuple[Any, Any, Any]] = []
+        self.enter_times: list[float] = []
+        self.exit_times: list[float] = []
+
+    def __call__(self) -> _RecordingScopeManager:
+        self.calls += 1
+        return _RecordingScopeManager(self, self.calls)
+
+
+def _scope_records(caplog, event: str) -> list[logging.LogRecord]:
+    return [
+        record
+        for record in caplog.records
+        if getattr(record, "event", None) == event
+    ]
+
+
+def _released_records(caplog, reason: str) -> list[logging.LogRecord]:
+    return [
+        record
+        for record in _scope_records(caplog, "resource_scope_released")
+        if getattr(record, "reason", None) == reason
+    ]
+
+
+def test_WRK_22_scope_opened_on_first_claim_and_shared_shallow_copy(
+    monkeypatch, caplog
+) -> None:
+    clock = _FakeClock()
+    inner = FakeRemoteQueue()
+    queue = NoProbeQueue(inner, clock=clock)
+    monkeypatch.setattr(worker_module, "_monotonic", clock.monotonic)
+    factory = _RecordingScopeFactory(monotonic=clock.monotonic)
+    items = [
+        QueueItem(reference="one", payload={}),
+        QueueItem(reference="two", payload={}),
+    ]
+    calls_at_arrival: list[int] = []
+    seen: list[dict[str, object]] = []
+
+    class RecordingStep(Step):
+        def execute(self, ctx: ProcessContext) -> None:
+            seen.append(ctx.resources)
+            if len(seen) == 1:
+                ctx.resources["leaked"] = "x"
+
+    def add_items(fake_clock: _FakeClock) -> None:
+        if len(fake_clock.sleeps) == 2:
+            calls_at_arrival.append(factory.calls)
+            for item in items:
+                queue.add(item)
+
+    clock.on_sleep = add_items
+    logger = logging.getLogger("test.worker.wrk22")
+    with caplog.at_level(logging.INFO, logger=logger.name):
+        summary = run_queue_worker(
+            queue=queue,
+            engine=Engine(),
+            build_transaction=lambda queued: Transaction(
+                reference=queued.reference, steps=[RecordingStep("step", 1)]
+            ),
+            config={},
+            credentials=_CREDS,
+            worker_id="wrk22",
+            logger=logger,
+            resource_scope_factory=factory,
+            poll_interval=0.5,
+            max_poll_interval=0.5,
+            max_items=2,
+        )
+
+    # No scope was opened for the two empty polls before the items arrived.
+    assert calls_at_arrival == [0]
+    assert factory.calls == 1
+    assert summary.scopes_entered == 1
+    assert summary.processed == summary.completed == 2
+    assert len(factory.enters) == 1
+    session = factory.enters[0].session
+    assert seen[0]["session"] is session
+    assert seen[1]["session"] is session
+    assert seen[0]["scope_index"] == seen[1]["scope_index"] == 1
+    # Each item got its own shallow copy: the top-level key added by the
+    # first step does not reach the second item, but the session is shared.
+    assert seen[0] is not seen[1]
+    assert "leaked" in seen[0]
+    assert "leaked" not in seen[1]
+    assert len(_scope_records(caplog, "resource_scope_acquired")) == 1
+
+
+def test_WRK_23_default_release_on_first_empty_poll_then_fresh_scope(
+    monkeypatch, caplog
+) -> None:
+    clock = _FakeClock()
+    inner = FakeRemoteQueue()
+    queue = NoProbeQueue(inner, clock=clock)
+    monkeypatch.setattr(worker_module, "_monotonic", clock.monotonic)
+    factory = _RecordingScopeFactory(monotonic=clock.monotonic)
+    first = QueueItem(reference="first", payload={})
+    second = QueueItem(reference="second", payload={})
+    queue.add(first)
+    sessions: list[object] = []
+
+    class RecordingStep(Step):
+        def execute(self, ctx: ProcessContext) -> None:
+            sessions.append(ctx.resources["session"])
+
+    def add_second(fake_clock: _FakeClock) -> None:
+        if len(fake_clock.sleeps) == 1:
+            queue.add(second)
+
+    clock.on_sleep = add_second
+    logger = logging.getLogger("test.worker.wrk23-default")
+    with caplog.at_level(logging.INFO, logger=logger.name):
+        summary = run_queue_worker(
+            queue=queue,
+            engine=Engine(),
+            build_transaction=lambda queued: Transaction(
+                reference=queued.reference, steps=[RecordingStep("step", 1)]
+            ),
+            config={},
+            credentials=_CREDS,
+            worker_id="wrk23-default",
+            logger=logger,
+            resource_scope_factory=factory,
+            poll_interval=0.5,
+            max_poll_interval=0.5,
+            max_items=2,
+        )
+
+    assert factory.calls == 2
+    assert summary.scopes_entered == 2
+    assert sessions[0] is factory.enters[0].session
+    assert sessions[1] is factory.enters[1].session
+    assert sessions[1] is not sessions[0]
+    # The first scope was released on the first empty poll (default 0.0),
+    # before any idle sleep advanced the clock.
+    assert factory.enters[0].exits == [(None, None, None)]
+    assert factory.exit_times[0] == 0.0
+    assert len(_released_records(caplog, "idle")) == 1
+    assert len(_released_records(caplog, "stop")) == 1
+
+
+def test_WRK_23_grace_period_keeps_scope_then_releases_after_idle_grace(
+    monkeypatch, caplog
+) -> None:
+    clock = _FakeClock()
+    inner = FakeRemoteQueue()
+    queue = NoProbeQueue(inner, clock=clock)
+    monkeypatch.setattr(worker_module, "_monotonic", clock.monotonic)
+    factory = _RecordingScopeFactory(monotonic=clock.monotonic)
+    first = QueueItem(reference="first", payload={})
+    second = QueueItem(reference="second", payload={})
+    third = QueueItem(reference="third", payload={})
+    queue.add(first)
+    added: set[str] = set()
+    step_times: list[float] = []
+    step_sessions: list[object] = []
+    exits_at_step: list[int] = []
+
+    class RecordingStep(Step):
+        def execute(self, ctx: ProcessContext) -> None:
+            step_times.append(clock.monotonic())
+            step_sessions.append(ctx.resources["session"])
+            exits_at_step.append(len(factory.exits))
+
+    def on_sleep(fake_clock: _FakeClock) -> None:
+        if "second" not in added and fake_clock.monotonic() >= 9.0:
+            added.add("second")
+            queue.add(second)
+        if "third" not in added and factory.exits:
+            added.add("third")
+            queue.add(third)
+
+    clock.on_sleep = on_sleep
+    logger = logging.getLogger("test.worker.wrk23-grace")
+    with caplog.at_level(logging.INFO, logger=logger.name):
+        summary = run_queue_worker(
+            queue=queue,
+            engine=Engine(),
+            build_transaction=lambda queued: Transaction(
+                reference=queued.reference, steps=[RecordingStep("step", 1)]
+            ),
+            config={},
+            credentials=_CREDS,
+            worker_id="wrk23-grace",
+            logger=logger,
+            resource_scope_factory=factory,
+            release_scope_after_idle=10.0,
+            poll_interval=0.5,
+            max_poll_interval=0.5,
+            max_items=3,
+        )
+
+    assert summary.processed == summary.completed == 3
+    # The second item arrived at t >= 9, still inside the 10s grace period:
+    # no exit had happened and it reused the first scope.
+    assert 9.0 <= step_times[1] < 10.0
+    assert exits_at_step[1] == 0
+    assert step_sessions[0] is step_sessions[1]
+    # After the second item, idle polls kept the scope until 10s had passed
+    # since the first empty poll after it; the third item got a fresh scope.
+    assert factory.calls == 2
+    assert summary.scopes_entered == 2
+    assert step_sessions[2] is not step_sessions[0]
+    assert step_sessions[2] is factory.enters[1].session
+    assert factory.enters[0].exits == [(None, None, None)]
+    exit_elapsed = factory.exit_times[0] - step_times[1]
+    assert 10.0 - 1e-6 <= exit_elapsed < 10.6
+    assert len(_released_records(caplog, "idle")) == 1
+
+
+def test_WRK_23_idle_release_time_caps_the_wait(monkeypatch, caplog) -> None:
+    clock = _FakeClock()
+    stop_event = threading.Event()
+    clock.stop_event = stop_event
+    clock.stop_after_sleeps = 2
+    inner = FakeRemoteQueue()
+    queue = NoProbeQueue(inner, clock=clock)
+    monkeypatch.setattr(worker_module, "_monotonic", clock.monotonic)
+    factory = _RecordingScopeFactory(monotonic=clock.monotonic)
+    queue.add(QueueItem(reference="only", payload={}))
+    logger = logging.getLogger("test.worker.wrk23-capped-wait")
+
+    with caplog.at_level(logging.INFO, logger=logger.name):
+        summary = run_queue_worker(
+            queue=queue,
+            engine=Engine(),
+            build_transaction=_success_transaction,
+            config={},
+            credentials=_CREDS,
+            worker_id="wrk23-capped",
+            logger=logger,
+            stop_event=stop_event,
+            resource_scope_factory=factory,
+            release_scope_after_idle=3.0,
+            poll_interval=30.0,
+            max_poll_interval=30.0,
+        )
+
+    # The first idle wait is capped at the 3s release moment, not the
+    # ~22.5-30s backoff wait; the scope is released then, at t=3.
+    assert clock.sleeps[0] == 3.0
+    assert len(clock.sleeps) == 2
+    assert clock.sleeps[1] > 3.0
+    assert factory.calls == 1
+    assert summary.scopes_entered == 1
+    assert summary.processed == summary.completed == 1
+    assert summary.stop_reason is QueueWorkerStopReason.STOP_EVENT
+    assert factory.enters[0].exits == [(None, None, None)]
+    assert factory.exit_times[0] == pytest.approx(3.0, abs=1e-6)
+    assert len(_released_records(caplog, "idle")) == 1
+    assert _released_records(caplog, "stop") == []
+
+
+def test_WRK_29_none_release_keeps_one_scope_for_the_run(monkeypatch, caplog) -> None:
+    clock = _FakeClock()
+    inner = FakeRemoteQueue()
+    queue = NoProbeQueue(inner, clock=clock)
+    monkeypatch.setattr(worker_module, "_monotonic", clock.monotonic)
+    factory = _RecordingScopeFactory(monotonic=clock.monotonic)
+    items = [
+        QueueItem(reference="one", payload={}),
+        QueueItem(reference="two", payload={}),
+    ]
+    third = QueueItem(reference="three", payload={})
+    for item in items:
+        queue.add(item)
+    sessions: list[object] = []
+    stop_event = threading.Event()
+
+    class RecordingStep(Step):
+        def execute(self, ctx: ProcessContext) -> None:
+            sessions.append(ctx.resources["session"])
+
+    def add_third(fake_clock: _FakeClock) -> None:
+        if len(fake_clock.sleeps) == 2:
+            queue.add(third)
+
+    clock.on_sleep = add_third
+
+    def after_item(queued, transaction, error) -> None:
+        if queued.id == third.id:
+            stop_event.set()
+
+    logger = logging.getLogger("test.worker.wrk29")
+    with caplog.at_level(logging.INFO, logger=logger.name):
+        summary = run_queue_worker(
+            queue=queue,
+            engine=Engine(),
+            build_transaction=lambda queued: Transaction(
+                reference=queued.reference, steps=[RecordingStep("step", 1)]
+            ),
+            config={},
+            credentials=_CREDS,
+            worker_id="wrk29",
+            logger=logger,
+            stop_event=stop_event,
+            after_item=after_item,
+            resource_scope_factory=factory,
+            release_scope_after_idle=None,
+            poll_interval=0.5,
+            max_poll_interval=0.5,
+        )
+
+    assert summary.processed == summary.completed == 3
+    assert factory.calls == 1
+    assert summary.scopes_entered == 1
+    assert all(session is factory.enters[0].session for session in sessions)
+    # The only exit is the stop release at the end of the run.
+    assert factory.enters[0].exits == [(None, None, None)]
+    assert len(_released_records(caplog, "stop")) == 1
+    assert _released_records(caplog, "idle") == []
+
+
+def test_WRK_29_stop_event_releases_open_scope_once(monkeypatch, caplog) -> None:
+    clock = _FakeClock()
+    inner = FakeRemoteQueue()
+    queue = NoProbeQueue(inner, clock=clock)
+    monkeypatch.setattr(worker_module, "_monotonic", clock.monotonic)
+    factory = _RecordingScopeFactory(monotonic=clock.monotonic)
+    queue.add(QueueItem(reference="only", payload={}))
+    stop_event = threading.Event()
+
+    def after_item(queued, transaction, error) -> None:
+        stop_event.set()
+
+    logger = logging.getLogger("test.worker.wrk29-stop")
+    with caplog.at_level(logging.INFO, logger=logger.name):
+        summary = run_queue_worker(
+            queue=queue,
+            engine=Engine(),
+            build_transaction=_success_transaction,
+            config={},
+            credentials=_CREDS,
+            worker_id="wrk29-stop",
+            logger=logger,
+            stop_event=stop_event,
+            after_item=after_item,
+            resource_scope_factory=factory,
+            release_scope_after_idle=None,
+            poll_interval=0.5,
+            max_poll_interval=0.5,
+        )
+
+    assert summary.stop_reason is QueueWorkerStopReason.STOP_EVENT
+    assert factory.calls == 1
+    assert factory.enters[0].exits == [(None, None, None)]
+    assert len(_released_records(caplog, "stop")) == 1
+    assert _released_records(caplog, "idle") == []
+
+
+def test_WRK_32_ordinary_error_exits_scope_once_with_error(
+    monkeypatch, caplog
+) -> None:
+    clock = _FakeClock()
+    inner = FakeRemoteQueue()
+    queue_inner_item = QueueItem(reference="first", payload={})
+    inner.add(queue_inner_item)
+    sentinel = RuntimeError("claim boom")
+
+    class RaisingSecondClaimQueue(NoProbeQueue):
+        def __init__(self) -> None:
+            super().__init__(inner, clock=clock)
+            self.claims = 0
+
+        def next_item(self, worker_id: str = ""):
+            self.claims += 1
+            if self.claims == 2:
+                raise sentinel
+            return super().next_item(worker_id)
+
+    queue = RaisingSecondClaimQueue()
+    monkeypatch.setattr(worker_module, "_monotonic", clock.monotonic)
+    factory = _RecordingScopeFactory(monotonic=clock.monotonic)
+    finishes: list[QueueWorkerSummary] = []
+    logger = logging.getLogger("test.worker.wrk32-ordinary")
+
+    with caplog.at_level(logging.INFO, logger=logger.name):
+        with pytest.raises(RuntimeError) as excinfo:
+            run_queue_worker(
+                queue=queue,
+                engine=Engine(),
+                build_transaction=_success_transaction,
+                config={},
+                credentials=_CREDS,
+                worker_id="wrk32-ordinary",
+                logger=logger,
+                on_finish=finishes.append,
+                resource_scope_factory=factory,
+                poll_interval=0.5,
+                max_poll_interval=0.5,
+            )
+
+    assert excinfo.value is sentinel
+    assert factory.calls == 1
+    assert len(factory.enters[0].exits) == 1
+    exc_type, exc, tb = factory.enters[0].exits[0]
+    assert exc_type is RuntimeError
+    assert exc is sentinel
+    assert isinstance(exc, RuntimeError)
+    assert tb is not None
+    assert len(_released_records(caplog, "error")) == 1
+    assert len(finishes) == 1
+    assert finishes[0].stop_reason is None
+    assert finishes[0].scopes_entered == 1
+    assert finishes[0].processed == finishes[0].completed == 1
+
+
+def _run_scope_sink_scenario(tmp_path, factory: _RecordingScopeFactory):
+    queue = _sqlite_queue(tmp_path)
+    first = QueueItem(reference="sink-first", payload={})
+    second = QueueItem(reference="sink-second", payload={})
+    queue.add(first)
+    queue.add(second)
+    boom = RuntimeError("sink failed")
+    finishes: list[QueueWorkerSummary] = []
+
+    def sink(fact) -> None:
+        raise boom
+
+    class SuccessStep(Step):
+        def execute(self, ctx: ProcessContext) -> None:
+            pass
+
+    with pytest.raises(RuntimeError) as excinfo:
+        run_queue_worker(
+            queue=queue,
+            engine=Engine(),
+            build_transaction=lambda queued: Transaction(
+                reference=queued.reference, steps=[SuccessStep("step", 1)]
+            ),
+            config={},
+            credentials=_CREDS,
+            worker_id="wrk32-sink",
+            logger=logging.getLogger("test.worker.wrk32-sink"),
+            on_finish=finishes.append,
+            transition_sink=sink,
+            resource_scope_factory=factory,
+            poll_interval=0.05,
+        )
+    return excinfo, finishes, boom, queue, first
+
+
+def test_WRK_32_sink_error_exits_scope_with_original_and_unwraps(
+    tmp_path, caplog
+) -> None:
+    factory = _RecordingScopeFactory()
+    logger = logging.getLogger("test.worker.wrk32-sink")
+    with caplog.at_level(logging.INFO, logger=logger.name):
+        excinfo, finishes, boom, queue, first = _run_scope_sink_scenario(
+            tmp_path, factory
+        )
+
+    assert excinfo.value is boom
+    assert_no_sink_wrapper(excinfo.value)
+    assert factory.calls == 1
+    assert len(factory.enters[0].exits) == 1
+    exc_type, exc, tb = factory.enters[0].exits[0]
+    assert exc_type is RuntimeError
+    assert exc is boom
+    assert tb is not None
+    assert len(_released_records(caplog, "error")) == 1
+    assert len(finishes) == 1
+    summary = finishes[0]
+    assert summary.stop_reason is None
+    assert summary.scopes_entered == 1
+    assert (summary.processed, summary.completed, summary.failed) == (1, 0, 1)
+    assert summary.retry_scheduled == 1
+    stored = queue.get_item(first.id)
+    assert stored is not None and stored.status is QueueStatus.PENDING
+
+
+def test_WRK_32_suppressing_exit_does_not_suppress_sink_error(
+    tmp_path, caplog
+) -> None:
+    factory = _RecordingScopeFactory(exit_returns_true=True)
+    logger = logging.getLogger("test.worker.wrk32-sink")
+    with caplog.at_level(logging.INFO, logger=logger.name):
+        excinfo, finishes, boom, queue, first = _run_scope_sink_scenario(
+            tmp_path, factory
+        )
+
+    assert excinfo.value is boom
+    assert_no_sink_wrapper(excinfo.value)
+    assert factory.calls == 1
+    assert len(factory.enters[0].exits) == 1
+    exc_type, exc, tb = factory.enters[0].exits[0]
+    assert exc_type is RuntimeError
+    assert exc is boom
+    assert tb is not None
+    assert len(finishes) == 1
+    assert finishes[0].stop_reason is None
+
+
+# ---------------------------------------------------------------------------
+# S8 fix-pass pins: yield variants, idle tails, raising exit, fatal, grace
+# origin, build ordering, log shape
+# ---------------------------------------------------------------------------
+
+class _BadYieldManager:
+    def __init__(self) -> None:
+        self.exits: list[tuple[Any, Any, Any]] = []
+
+    def __enter__(self):
+        return "not-a-dict"
+
+    def __exit__(self, exc_type, exc, tb) -> bool:
+        self.exits.append((exc_type, exc, tb))
+        return False
+
+
+def test_WRK_22_bad_scope_yield_exits_once_with_type_error(tmp_path, caplog) -> None:
+    queue = _sqlite_queue(tmp_path)
+    queue.add(QueueItem(reference="bad-yield", payload={}))
+    manager = _BadYieldManager()
+    builds: list[str] = []
+
+    def build_transaction(queued: QueueItem) -> Transaction:
+        builds.append(queued.reference)
+        return Transaction(reference=queued.reference, steps=[_NoopStep("step", 1)])
+
+    finishes: list[QueueWorkerSummary] = []
+    logger = logging.getLogger("test.worker.wrk22-bad-yield")
+    with caplog.at_level(logging.INFO, logger=logger.name):
+        with pytest.raises(TypeError):
+            run_queue_worker(
+                queue=queue,
+                engine=Engine(),
+                build_transaction=build_transaction,
+                config={},
+                credentials=_CREDS,
+                worker_id="wrk22-bad-yield",
+                logger=logger,
+                on_finish=finishes.append,
+                resource_scope_factory=lambda: manager,
+                poll_interval=0.05,
+            )
+
+    # The scope was entered (counted) but no transaction was built; the
+    # single exit carries the TypeError and is logged as an error release.
+    assert builds == []
+    assert len(manager.exits) == 1
+    exc_type, exc, _tb = manager.exits[0]
+    assert exc_type is TypeError
+    assert isinstance(exc, TypeError)
+    assert len(finishes) == 1
+    assert finishes[0].scopes_entered == 1
+    assert _scope_records(caplog, "resource_scope_acquired") == []
+    error_releases = _released_records(caplog, "error")
+    assert len(error_releases) == 1
+
+
+def test_WRK_22_none_scope_yield_runs_items_with_empty_resources(tmp_path, caplog) -> None:
+    class NoneYieldManager:
+        def __init__(self) -> None:
+            self.exits = 0
+
+        def __enter__(self):
+            return None
+
+        def __exit__(self, exc_type, exc, tb) -> bool:
+            self.exits += 1
+            return False
+
+    manager = NoneYieldManager()
+    calls: list[int] = []
+
+    def factory():
+        calls.append(1)
+        return manager
+
+    queue = _sqlite_queue(tmp_path)
+    queue.add(QueueItem(reference="one", payload={}, created_at=_T0))
+    queue.add(QueueItem(reference="two", payload={}, created_at=_T0 + timedelta(seconds=1)))
+    seen: list[dict[str, object]] = []
+
+    class RecordingStep(Step):
+        def execute(self, ctx: ProcessContext) -> None:
+            seen.append(ctx.resources)
+
+    logger = logging.getLogger("test.worker.wrk22-none-yield")
+    with caplog.at_level(logging.INFO, logger=logger.name):
+        summary = run_queue_worker(
+            queue=queue,
+            engine=Engine(),
+            build_transaction=lambda queued: Transaction(
+                reference=queued.reference, steps=[RecordingStep("step", 1)]
+            ),
+            config={},
+            credentials=_CREDS,
+            worker_id="wrk22-none-yield",
+            logger=logger,
+            resource_scope_factory=factory,
+            release_scope_after_idle=None,
+            poll_interval=0.05,
+            max_items=2,
+        )
+
+    assert summary.processed == summary.completed == 2
+    assert summary.scopes_entered == 1
+    assert calls == [1]
+    assert seen == [{}, {}]
+    assert manager.exits == 1
+    acquired = _scope_records(caplog, "resource_scope_acquired")
+    assert len(acquired) == 1
+    assert getattr(acquired[0], "resource_count", None) == 0
+    assert getattr(acquired[0], "resource_names", None) == []
+
+
+def test_WRK_23_idle_release_on_probe_wait_tail(tmp_path, monkeypatch, caplog) -> None:
+    clock = _FakeClock()
+    queue = _fake_sqlite_queue(tmp_path, clock)
+    monkeypatch.setattr(worker_module, "_monotonic", clock.monotonic)
+    queue.add(QueueItem(reference="one", payload={}, created_at=_T0))
+    factory = _RecordingScopeFactory(monotonic=clock.monotonic)
+    stop_event = threading.Event()
+    clock.stop_event = stop_event
+    clock.stop_after_sleeps = 4
+    logger = logging.getLogger("test.worker.wrk23-probe-tail")
+
+    with caplog.at_level(logging.INFO, logger=logger.name):
+        summary = run_queue_worker(
+            queue=queue,
+            engine=Engine(),
+            build_transaction=_success_transaction,
+            config={},
+            credentials=_CREDS,
+            worker_id="wrk23-probe-tail",
+            logger=logger,
+            stop_event=stop_event,
+            resource_scope_factory=factory,
+            release_scope_after_idle=2.0,
+            poll_interval=1.0,
+            max_poll_interval=30.0,
+        )
+
+    # One real claim (the item), then probe-only idle polls released the
+    # scope at the grace moment on the poller-wait tail.
+    assert summary.processed == summary.completed == 1
+    assert len(queue.next_item_calls) == 1
+    assert factory.calls == 1
+    assert len(factory.enters[0].exits) == 1
+    assert factory.enters[0].exits[0] == (None, None, None)
+    assert len(_released_records(caplog, "idle")) == 1
+
+
+def test_WRK_23_idle_release_on_contended_claim_tail(tmp_path, monkeypatch, caplog) -> None:
+    clock = _FakeClock()
+    queue = SqliteQueue({"db_path": str(tmp_path / "queue.db"), "retry_delay": 0})
+    queue._clock = clock
+    monkeypatch.setattr(worker_module, "_monotonic", clock.monotonic)
+    queue.add(QueueItem(reference="one", payload={}, created_at=_T0))
+    queue.add(QueueItem(reference="two", payload={}, created_at=_T0 + timedelta(seconds=1)))
+    factory = _RecordingScopeFactory(monotonic=clock.monotonic)
+    real_next_item = SqliteQueue.next_item
+    armed = {"on": False}
+    calls: list[int] = []
+
+    def flaky_next_item(self, worker_id: str = ""):
+        calls.append(1)
+        if armed["on"] and len(calls) <= 4:
+            # first item consumed call 1; calls 2-4 are the contended poll
+            raise sqlite3.OperationalError("database is locked")
+        return real_next_item(self, worker_id)
+
+    monkeypatch.setattr(SqliteQueue, "next_item", flaky_next_item)
+    stop_event = threading.Event()
+    exits_at_second: list[int] = []
+
+    def after_item(queued, transaction, error) -> None:
+        if queued.reference == "one":
+            armed["on"] = True
+        else:
+            exits_at_second.append(len(factory.exits))
+            stop_event.set()
+
+    logger = logging.getLogger("test.worker.wrk23-contended-tail")
+    with caplog.at_level(logging.INFO, logger=logger.name):
+        summary = run_queue_worker(
+            queue=queue,
+            engine=Engine(),
+            build_transaction=_success_transaction,
+            config={},
+            credentials=_CREDS,
+            worker_id="wrk23-contended-tail",
+            logger=logger,
+            stop_event=stop_event,
+            after_item=after_item,
+            resource_scope_factory=factory,
+            release_scope_after_idle=0.0,
+            poll_interval=1.0,
+            max_poll_interval=30.0,
+        )
+
+    assert summary.processed == summary.completed == 2
+    # The contended poll released the first scope before the second item
+    # was claimed into a fresh scope.
+    assert exits_at_second == [1]
+    assert factory.calls == 2
+    assert len(_released_records(caplog, "idle")) == 1
+    assert _contended_records(caplog)
+
+
+def test_WRK_32_raising_exit_during_error_exit_notes_cleanup_and_reraises_primary() -> None:
+    clock = _FakeClock()
+    sentinel = RuntimeError("second claim boom")
+    cleanup = RuntimeError("scope exit boom")
+
+    class RaisingExitManager:
+        def __init__(self) -> None:
+            self.exits: list[tuple[Any, Any, Any]] = []
+
+        def __enter__(self) -> dict[str, object]:
+            return {"session": object()}
+
+        def __exit__(self, exc_type, exc, tb) -> bool:
+            self.exits.append((exc_type, exc, tb))
+            if exc_type is not None:
+                raise cleanup
+            return False
+
+    manager = RaisingExitManager()
+    inner = FakeRemoteQueue()
+    inner.add(QueueItem(reference="one", payload={}))
+    queue = NoProbeQueue(inner, clock=clock)
+    claim_calls: list[int] = []
+    real_next_item = queue.next_item
+
+    def flaky_next_item(worker_id: str = ""):
+        claim_calls.append(1)
+        if len(claim_calls) == 2:
+            raise sentinel
+        return real_next_item(worker_id)
+
+    queue.next_item = flaky_next_item
+    finishes: list[QueueWorkerSummary] = []
+
+    with pytest.raises(RuntimeError) as excinfo:
+        run_queue_worker(
+            queue=queue,
+            engine=Engine(),
+            build_transaction=_success_transaction,
+            config={},
+            credentials=_CREDS,
+            worker_id="wrk32-raising-exit",
+            on_finish=finishes.append,
+            resource_scope_factory=lambda: manager,
+            release_scope_after_idle=None,
+            poll_interval=0.05,
+        )
+
+    assert excinfo.value is sentinel
+    assert any("resource_scope cleanup also raised" in note for note in sentinel.__notes__)
+    assert manager.exits and manager.exits[0][1] is sentinel
+    assert len(finishes) == 1
+
+
+def test_WRK_32_fatal_signal_in_step_exits_scope_once_and_propagates(tmp_path) -> None:
+    queue = _sqlite_queue(tmp_path)
+    item = QueueItem(reference="fatal", payload={}, created_at=_T0)
+    queue.add(item)
+    factory = _RecordingScopeFactory(exit_returns_true=True)
+    fatal = KeyboardInterrupt()
+
+    class FatalStep(Step):
+        def execute(self, ctx: ProcessContext) -> None:
+            raise fatal
+
+    finishes: list[QueueWorkerSummary] = []
+    with pytest.raises(KeyboardInterrupt) as excinfo:
+        run_queue_worker(
+            queue=queue,
+            engine=Engine(),
+            build_transaction=lambda queued: Transaction(
+                reference=queued.reference, steps=[FatalStep("step", 1)]
+            ),
+            config={},
+            credentials=_CREDS,
+            worker_id="wrk32-fatal",
+            on_finish=finishes.append,
+            resource_scope_factory=factory,
+            release_scope_after_idle=None,
+            poll_interval=0.05,
+        )
+
+    assert excinfo.value is fatal
+    assert len(factory.enters) == 1
+    assert len(factory.enters[0].exits) == 1
+    exc_type, exc, _tb = factory.enters[0].exits[0]
+    assert exc_type is KeyboardInterrupt
+    assert exc is fatal
+    assert len(finishes) == 1
+    stored = queue.get_item(item.id)
+    assert stored is not None and stored.status is QueueStatus.IN_PROGRESS
+
+
+def test_WRK_23_grace_measured_from_first_empty_poll_after_long_item(monkeypatch) -> None:
+    clock = _FakeClock()
+    monkeypatch.setattr(worker_module, "_monotonic", clock.monotonic)
+    inner = FakeRemoteQueue()
+    first = QueueItem(reference="long", payload={})
+    second = QueueItem(reference="second", payload={})
+    inner.add(first)
+    queue = NoProbeQueue(inner, clock=clock)
+    factory = _RecordingScopeFactory(monotonic=clock.monotonic)
+    factory_calls_at_steps: list[int] = []
+
+    class LongStep(Step):
+        def execute(self, ctx: ProcessContext) -> None:
+            factory_calls_at_steps.append(factory.calls)
+            clock.now += timedelta(seconds=100)
+
+    def add_second(fake_clock: _FakeClock) -> None:
+        if len(fake_clock.sleeps) == 1:
+            inner.add(second)
+
+    clock.on_sleep = add_second
+    stop_event = threading.Event()
+    clock.stop_event = stop_event
+    clock.stop_after_sleeps = 8
+
+    summary = run_queue_worker(
+        queue=queue,
+        engine=Engine(),
+        build_transaction=lambda queued: Transaction(
+            reference=queued.reference,
+            steps=[LongStep("step", 1)] if queued.id == first.id else [_NoopStep("step", 1)],
+        ),
+        config={},
+        credentials=_CREDS,
+        worker_id="wrk23-grace-origin",
+        stop_event=stop_event,
+        resource_scope_factory=factory,
+        release_scope_after_idle=10.0,
+        poll_interval=1.0,
+        max_poll_interval=30.0,
+    )
+
+    # The first item's step advanced monotonic time by 100s, far beyond the
+    # 10s grace — but the grace runs from the first empty poll after it, so
+    # the second item still joins the same scope.
+    assert factory_calls_at_steps == [1]
+    assert factory.calls == 1
+    assert summary.processed == summary.completed == 2
+    assert len(factory.enters[0].exits) == 1
+
+
+def test_WRK_22_scope_entered_before_build_transaction(tmp_path) -> None:
+    queue = _sqlite_queue(tmp_path)
+    queue.add(QueueItem(reference="one", payload={}, created_at=_T0))
+    factory = _RecordingScopeFactory()
+    entered_at_build: list[bool] = []
+
+    def build_transaction(queued: QueueItem) -> Transaction:
+        entered_at_build.append(len(factory.enters) == 1)
+        return Transaction(reference=queued.reference, steps=[_NoopStep("step", 1)])
+
+    summary = run_queue_worker(
+        queue=queue,
+        engine=Engine(),
+        build_transaction=build_transaction,
+        config={},
+        credentials=_CREDS,
+        worker_id="wrk22-build-order",
+        resource_scope_factory=factory,
+        release_scope_after_idle=None,
+        poll_interval=0.05,
+        max_items=1,
+    )
+
+    assert entered_at_build == [True]
+    assert summary.completed == 1

@@ -522,11 +522,12 @@ def _run_one_claimed_item(
     after_item: Callable[[QueueItem, Transaction | None, Exception | None], None] | None,
     retry_business_failures: bool,
     transaction_db_path: str | None,
-    shared_resources: dict[str, object],
+    shared_resources: dict[str, object] | None = None,
     summary: QueueRunSummary,
     transition_sink: Callable[[ExecutionTransition], None] | None,
     transition_state_fields: tuple[str, ...],
     lease_loss_stops: bool = True,
+    scope_opener: Callable[[], dict[str, object]] | None = None,
 ) -> bool:
     """Run one claimed item under its lease heartbeat; return whether to continue."""
     summary.processed += 1
@@ -536,6 +537,10 @@ def _run_one_claimed_item(
     )
     heartbeat = _start_lease_heartbeat(queue, item, worker_id=worker_id, log=log)
     try:
+        if scope_opener is not None:
+            shared_resources = scope_opener()
+        elif shared_resources is None:
+            shared_resources = {}
         return _run_claimed_item(
             queue=queue,
             engine=engine,
@@ -974,15 +979,19 @@ def _log_resource_scope(
     event: str,
     worker_id: str,
     resources: dict[str, object],
+    reason: str | None = None,
 ) -> None:
+    extra: dict[str, object] = {
+        "event": event,
+        "worker_id": worker_id,
+        "resource_count": len(resources),
+        "resource_names": sorted(resources),
+    }
+    if reason is not None:
+        extra["reason"] = reason
     log.info(
         "Resource scope event",
-        extra={
-            "event": event,
-            "worker_id": worker_id,
-            "resource_count": len(resources),
-            "resource_names": sorted(resources),
-        },
+        extra=extra,
     )
 
 
