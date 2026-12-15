@@ -1878,9 +1878,10 @@ def test_RQ_31_kit_passes_sqlite_queue_without_local_checkpoints(
 
     assert check_queue_provider(factory, local_checkpoints=False) is None
 
-    # 1 + 20 cases run without local checkpoints, fresh-attempt cases among
-    # them (the fake run below pins its own 1 + 28 with consume-call counts).
-    assert count == 1 + 20
+    # 1 + 25 cases run without local checkpoints, fresh-attempt and
+    # due-probe cases among them (the fake run below pins its own 1 + 28
+    # with consume-call counts).
+    assert count == 1 + 25
 
 
 @_requirement("RQ-31-fake")

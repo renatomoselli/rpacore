@@ -6,6 +6,8 @@ import json
 import socket
 import sqlite3
 import uuid
+from collections.abc import Iterator
+from contextlib import contextmanager
 from dataclasses import dataclass, field
 from datetime import datetime, timezone
 from enum import StrEnum
@@ -30,6 +32,7 @@ from rpacore._queue_read import (
     POISON_SELECT,
     POISON_ORDER,
     load_payload,
+    open_readonly_queue,
     row_to_attempt,
     row_to_item,
     row_to_poison_event,
@@ -380,11 +383,18 @@ def _limit_offset_clause(*, limit: int | None, offset: int) -> tuple[str, list[i
     return " LIMIT ? OFFSET ?", [limit, offset]
 
 
+# Shared claim conditions: the read-only probes compose these same fragments
+# so they agree with next_item by construction.
+_DUE_AVAILABLE_AT = "(available_at IS NULL OR available_at <= ?)"
+_STALE_IN_PROGRESS = (
+    "status = 'in_progress' AND claimed_at IS NOT NULL "
+    "AND (CAST(strftime('%s', ?) AS INTEGER) - CAST(strftime('%s', claimed_at) AS INTEGER)) > ?"
+)
+
 # Claim selection: eligible pending items by priority, deadline (none last),
 # creation time and id. idx_queue_items_claim_order (schema v7) serves it.
 _CLAIM_SELECT = (
-    "SELECT * FROM queue_items WHERE status = 'pending' "
-    "AND (available_at IS NULL OR available_at <= ?) "
+    f"SELECT * FROM queue_items WHERE status = 'pending' AND {_DUE_AVAILABLE_AT} "
     "ORDER BY priority DESC, deadline IS NULL, deadline, created_at ASC, id ASC LIMIT 1"
 )
 # A claim or quarantine write applies only while the selected row is still
@@ -392,7 +402,7 @@ _CLAIM_SELECT = (
 _SELECTED_ROW_FENCE = (
     "WHERE id = ? AND status = 'pending' "
     "AND available_at IS ? AND deadline IS ? AND priority = ? "
-    "AND (available_at IS NULL OR available_at <= ?)"
+    f"AND {_DUE_AVAILABLE_AT}"
 )
 
 
@@ -677,6 +687,83 @@ class SqliteQueue:
         finally:
             conn.close()
 
+    @contextmanager
+    def _probe_connection(self) -> Iterator[sqlite3.Connection]:
+        conn = open_readonly_queue(self.db_path)
+        try:
+            conn.execute("BEGIN")
+            yield conn
+        finally:
+            conn.close()
+
+    def _has_due(self, conn: sqlite3.Connection, now: datetime) -> bool:
+        """Apply next_item's delivery conditions without loading any payload."""
+        pending = conn.execute(
+            f"SELECT 1 FROM queue_items WHERE status = 'pending' AND {_DUE_AVAILABLE_AT} LIMIT 1",
+            (available_at_text(now),),
+        ).fetchone()
+        if pending is not None:
+            return True
+        if self.retry_delay != 0:
+            return False
+        stale = conn.execute(
+            f"SELECT 1 FROM queue_items WHERE {_STALE_IN_PROGRESS} "
+            "AND retry_count < ? LIMIT 1",
+            (now.isoformat(), self.lease_timeout, self.max_retries),
+        ).fetchone()
+        return stale is not None
+
+    def has_due_item(self) -> bool:
+        """Return True exactly when next_item called now would deliver an item.
+
+        Read-only: opens the queue database read-only, writes nothing and
+        loads no payload, so a due pending item whose payload next_item
+        would quarantine still counts as due. A stale in-progress item
+        counts only when retry_delay is 0, it is stale under next_item's
+        rule, and its retry budget is not spent.
+        """
+        now = self._clock.now_utc()
+        with self._probe_connection() as conn:
+            return self._has_due(conn, now)
+
+    def next_due_at(self) -> datetime | None:
+        """Return the earliest moment next_item could next deliver or reclaim.
+
+        Read-only, like has_due_item. Returns the queue clock's now when an
+        item is already due, otherwise the earliest of the pending
+        available_at values and the reclaim moments that next_item's
+        whole-second stale rule gives in-progress items, or None when
+        there is no such candidate. Raises ValueError naming
+        queue.available_at when the earliest pending available_at is not
+        canonical UTC text.
+        """
+        now = self._clock.now_utc()
+        with self._probe_connection() as conn:
+            if self._has_due(conn, now):
+                return now
+            candidates: list[datetime] = []
+            pending_row = conn.execute(
+                "SELECT MIN(available_at) FROM queue_items WHERE status = 'pending'"
+            ).fetchone()
+            earliest_pending = pending_row[0] if pending_row is not None else None
+            if earliest_pending is not None:
+                parsed = parse_available_at(earliest_pending)
+                if parsed is not None:
+                    candidates.append(parsed)
+            claimed_row = conn.execute(
+                "SELECT MIN(CAST(strftime('%s', claimed_at) AS INTEGER)) "
+                "FROM queue_items WHERE status = 'in_progress' AND claimed_at IS NOT NULL"
+            ).fetchone()
+            earliest_claimed = claimed_row[0] if claimed_row is not None else None
+            if earliest_claimed is not None:
+                candidates.append(
+                    datetime.fromtimestamp(
+                        int(earliest_claimed) + self.lease_timeout + 1,
+                        timezone.utc,
+                    )
+                )
+            return min(candidates) if candidates else None
+
     def next_item(self, worker_id: str = "") -> QueueItem | None:
         """Atomically claim the highest-priority eligible PENDING item, or None if none is due.
 
@@ -698,8 +785,7 @@ class SqliteQueue:
             transaction_started = True
             stale_rows = conn.execute(
                 "SELECT id, retry_count, claimed_by, claim_token FROM queue_items "
-                "WHERE status = 'in_progress' AND claimed_at IS NOT NULL "
-                "AND (CAST(strftime('%s', ?) AS INTEGER) - CAST(strftime('%s', claimed_at) AS INTEGER)) > ?",
+                f"WHERE {_STALE_IN_PROGRESS}",
                 (now.isoformat(), self.lease_timeout),
             ).fetchall()
             for stale in stale_rows:
