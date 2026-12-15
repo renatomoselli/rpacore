@@ -3688,10 +3688,6 @@ class TestInspectionDefaultDeprecation:
         cls._assert_one_warning(caught, cls._LOAD_WARNING)
 
     @staticmethod
-    def _schema_version(db_path: str) -> int:
-        return _schema_version(db_path)
-
-    @staticmethod
     def _make_v9_db(tmp_path, name: str, transactions) -> str:
         db_path = str(tmp_path / name)
         for transaction in transactions:
@@ -3767,7 +3763,7 @@ class TestInspectionDefaultDeprecation:
 
         self._assert_one_load_warning(caught)
         assert path.exists()
-        assert self._schema_version(db_path) == 11
+        assert _schema_version(db_path) == 11
 
     @pytest.mark.parametrize(
         "schema",
@@ -3796,7 +3792,7 @@ class TestInspectionDefaultDeprecation:
 
         assert loaded.id == transaction_id
         self._assert_one_load_warning(caught)
-        assert self._schema_version(db_path) == 11
+        assert _schema_version(db_path) == 11
 
     @pytest.mark.parametrize(
         "scenario",
@@ -3816,12 +3812,12 @@ class TestInspectionDefaultDeprecation:
                 transaction = make_transaction()
                 db_path = str(tmp_path / "tx.db")
                 save_transaction(transaction, db_path)
-                assert self._schema_version(db_path) == 11
+                assert _schema_version(db_path) == 11
             elif scenario == "query-writable-missing":
                 db_path = str(tmp_path / "tx.db")
                 page = query_transactions(db_path, readonly=False)
                 assert page.transactions == ()
-                assert self._schema_version(db_path) == 11
+                assert _schema_version(db_path) == 11
             elif scenario == "resume-v9":
                 completed = Step("completed", 1)
                 completed.status = Status.SUCCESSFUL
@@ -3840,7 +3836,7 @@ class TestInspectionDefaultDeprecation:
                     db_path=db_path,
                 )
                 assert resumed.id == transaction.id
-                assert self._schema_version(db_path) == 11
+                assert _schema_version(db_path) == 11
             elif scenario == "bound-load-v9":
                 transaction = make_transaction()
                 db_path = self._make_v9_db(tmp_path, "tx.db", [transaction])
@@ -3854,7 +3850,7 @@ class TestInspectionDefaultDeprecation:
                 )
                 assert loaded.id == transaction.id
                 assert isinstance(revision, int)
-                assert self._schema_version(db_path) == 11
+                assert _schema_version(db_path) == 11
             elif scenario == "guard-missing":
                 transaction = make_transaction()
                 result = runner_module._checkpoint_failure_allows_queue_retry(
@@ -3868,7 +3864,7 @@ class TestInspectionDefaultDeprecation:
                     transaction, db_path=db_path
                 )
                 assert isinstance(result, bool)
-                assert self._schema_version(db_path) == 11
+                assert _schema_version(db_path) == 11
             else:  # pragma: no cover - parametrize guards this
                 raise AssertionError(scenario)
 
@@ -3889,7 +3885,7 @@ class TestInspectionDefaultDeprecation:
         assert first_reads == [expected_version]
         assert loaded.id == transaction.id
         self._assert_no_readonly_warning(caught)
-        assert self._schema_version(db_path) == 11
+        assert _schema_version(db_path) == 11
 
     @pytest.mark.parametrize(
         "scenario",
@@ -4027,7 +4023,7 @@ class TestInspectionDefaultDeprecation:
                 result_ids = [t.id for t in iter_transactions(db_path, readonly=False)]
 
         self._assert_no_readonly_warning(caught)
-        assert self._schema_version(db_path) == 11
+        assert _schema_version(db_path) == 11
         assert result_ids == expected_ids
 
     @pytest.mark.parametrize(
@@ -4063,7 +4059,7 @@ class TestInspectionDefaultDeprecation:
                 assert call(str(missing_path)) == []
         self._assert_one_warning(caught, expected)
         assert missing_path.exists()
-        assert self._schema_version(str(missing_path)) == 11
+        assert _schema_version(str(missing_path)) == 11
 
         transaction = make_transaction()
         db_path = self._make_v9_db(tmp_path, "tx.db", [transaction])
@@ -4075,7 +4071,7 @@ class TestInspectionDefaultDeprecation:
         else:
             assert [t.id for t in result] == [transaction.id]
         self._assert_one_warning(caught, expected)
-        assert self._schema_version(db_path) == 11
+        assert _schema_version(db_path) == 11
 
     @pytest.mark.parametrize(
         "case",
@@ -4196,7 +4192,7 @@ class TestInspectionDefaultDeprecation:
             assert result == []
         else:
             assert {t.id for t in result} == {t.id for t in transactions}
-        assert self._schema_version(db_path) == 11
+        assert _schema_version(db_path) == 11
 
     @pytest.mark.parametrize(
         "scenario",
@@ -4234,7 +4230,7 @@ class TestInspectionDefaultDeprecation:
                 assert {t.id for t in [first, *rest]} == {t.id for t in transactions}
             self._assert_one_warning(caught, self._ITER_WARNING)
 
-        assert self._schema_version(db_path) == 11
+        assert _schema_version(db_path) == 11
 
     @pytest.mark.parametrize(
         "reader",
@@ -4319,7 +4315,7 @@ class TestInspectionDefaultDeprecation:
 
         assert warned_before_failure == [True]
         self._assert_one_warning(caught, expected)
-        assert self._schema_version(db_path) == 11
+        assert _schema_version(db_path) == 11
 
     @pytest.mark.parametrize(
         "reader",
@@ -4345,7 +4341,7 @@ class TestInspectionDefaultDeprecation:
         assert first_reads == [9]
         assert {t.id for t in result} == {t.id for t in transactions}
         self._assert_no_readonly_warning(caught)
-        assert self._schema_version(db_path) == 11
+        assert _schema_version(db_path) == 11
 
     @pytest.mark.parametrize(
         "reader",
@@ -4379,7 +4375,7 @@ class TestInspectionDefaultDeprecation:
                     list(iter_transactions(db_path))
 
         self._assert_no_readonly_warning(caught)
-        assert self._schema_version(db_path) == 9
+        assert _schema_version(db_path) == 9
 
     @pytest.mark.parametrize(
         "reader",

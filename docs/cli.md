@@ -482,14 +482,17 @@ fields are closed and independently versioned from the nested transaction:
 Each list entry has exactly `transaction` (canonical transaction-v4) and
 `outcome` (`category`, `retry_disposition`, `failure_code`, all strings).
 Show has exactly `schema_version`, `command` (`transaction:show`), `transaction`,
-and `outcome` with the same meanings. Consumers migrating from CLI v3 must check
-`schema_version`, unwrap list entries as `entry.transaction` instead of treating
-entries as transaction records, keep show access at `payload.transaction`, and
-read the new outcome beside the record. There is no compatibility-mode flag.
-Transaction format v4, SQLite schema 11, and export format v3 also changed
-with this release (query/cursor-v1 is unchanged);
-a database still at schema 10 must be migrated by a write-capable call before
-read-only inspection works — see [Migrations](durability.md#migrations).
+and `outcome` with the same meanings. The v4 envelope has the same fields as v3;
+only the nested transaction changed, from format v3 to v4. Consumers migrating
+from CLI v3 must accept `schema_version: 4` and the two new fields of each step
+exception, `original_exception_class` and `cause_exception_classes`. Consumers
+still on CLI v2 must also unwrap list entries as `entry.transaction` and read
+the outcome beside the record. There is no compatibility-mode flag.
+
+The SQLite transaction schema is 11 and export is format v3; query/cursor-v1 is
+unchanged. A database still at schema 10 must be migrated by a write-capable
+call before read-only inspection works; see
+[Migrations](durability.md#migrations).
 
 Continue using the same filters and the returned `next_cursor` while
 `has_more` is true. Human list output supplies the token and continuation

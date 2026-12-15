@@ -21,7 +21,7 @@ import rpacore._schema_structure as schema_structure_module
 from rpacore._doctor_errors import input_error_details
 from rpacore.doctor import collect_doctor_result
 from rpacore.queue import QUEUE_SCHEMA_VERSION
-from rpacore.persistence import TRANSACTION_SCHEMA_VERSION
+from rpacore._sqlite import TRANSACTION_SCHEMA_VERSION
 from rpacore import (
     Artifact,
     BusinessException,

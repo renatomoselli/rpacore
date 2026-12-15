@@ -11,6 +11,8 @@ from contextvars import ContextVar
 from datetime import datetime, timezone
 from typing import Iterator, TextIO
 
+from rpacore.exceptions import _exception_text
+
 _LOGGER_NAME = "rpacore"
 LOG_FORMAT_VERSION = 3
 _RESERVED_RECORD_FIELDS = frozenset(logging.makeLogRecord({}).__dict__)
@@ -81,7 +83,17 @@ def _sanitized_extra_fields(
     }
 
 
-class TextFormatter(logging.Formatter):
+class _EventFormatter(logging.Formatter):
+    """Keep the event when an exception in the cause chain raises on read."""
+
+    def formatException(self, ei) -> str:
+        try:
+            return super().formatException(ei)
+        except Exception:
+            return "<traceback formatting failed>"
+
+
+class TextFormatter(_EventFormatter):
     """Human-readable formatter for rpacore events."""
 
     def format(self, record: logging.LogRecord) -> str:
@@ -106,7 +118,7 @@ class TextFormatter(logging.Formatter):
         return " | ".join(parts)
 
 
-class JsonFormatter(logging.Formatter):
+class JsonFormatter(_EventFormatter):
     """JSON log-v3 formatter with a protected structured envelope."""
 
     def format(self, record: logging.LogRecord) -> str:
@@ -129,20 +141,13 @@ class JsonFormatter(logging.Formatter):
         }
         if record.exc_info:
             exception_type, exception, _ = record.exc_info
-            if exception is None:
-                exception_message = ""
-            else:
-                try:
-                    exception_message = str(exception)
-                except Exception:
-                    exception_message = "<exception str() failed>"
             payload["exception"] = {
                 "type": (
                     exception_type.__name__
                     if exception_type is not None
                     else "Exception"
                 ),
-                "message": exception_message,
+                "message": "" if exception is None else _exception_text(exception),
                 "stacktrace": self.formatException(record.exc_info),
             }
         if record.stack_info:

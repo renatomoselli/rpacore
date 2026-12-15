@@ -1,4 +1,4 @@
-"""Durable exception class capture tests (EXC-01 to EXC-12, EXC-30)."""
+"""Durable exception class capture, storage and resume tests."""
 
 from __future__ import annotations
 
@@ -7,6 +7,7 @@ import json
 import logging
 import sqlite3
 import threading
+from collections.abc import Callable
 
 import pytest
 
@@ -43,24 +44,40 @@ class MainBoom(Exception):
     __module__ = "__main__"
 
 
-class _RaisingStep(Step):
-    def __init__(self, name: str, execution_order: int, exc: BaseException) -> None:
+class _CallStep(Step):
+    """Run a function, so each test names only the failure it raises."""
+
+    def __init__(self, name: str, execution_order: int, call: Callable[[], None]) -> None:
         super().__init__(name, execution_order)
-        self._exc = exc
+        self._call = call
 
     def execute(self, ctx: ProcessContext) -> None:
-        raise self._exc
+        self._call()
 
 
-class _ChainedStep(Step):
-    def execute(self, ctx: ProcessContext) -> None:
-        try:
-            try:
-                raise OSError("disk")
-            except OSError as exc:
-                raise ConnectionResetError("reset") from exc
-        except ConnectionResetError as exc:
-            raise ApiError("boom") from exc
+def _step(call: Callable[[], None]) -> Step:
+    return _CallStep("a", 1, call)
+
+
+def _raising(exc: BaseException, *, name: str = "a") -> Step:
+    def call() -> None:
+        raise exc
+
+    return _CallStep(name, 1, call)
+
+
+def _raise_from(exc: BaseException, *causes: BaseException) -> None:
+    """Raise exc from its causes, nearest first, through real ``raise ... from``."""
+    if not causes:
+        raise exc
+    try:
+        _raise_from(*causes)
+    except Exception as cause:
+        raise exc from cause
+
+
+def _raise_api_error_from_two_causes() -> None:
+    _raise_from(ApiError("boom"), ConnectionResetError("reset"), OSError("disk"))
 
 
 class VendorBusiness(BusinessException):
@@ -126,174 +143,65 @@ class DualFailure(SystemException, BusinessException):
     halts_remaining_steps = True
 
 
-class _ImplicitStep(Step):
-    def execute(self, ctx: ProcessContext) -> None:
+def _raise_with_implicit_context() -> None:
+    try:
+        raise OSError("disk")
+    except OSError:
+        raise ApiError("boom")
+
+
+def _raise_with_explicit_then_implicit_cause() -> None:
+    try:
+        raise OSError("disk")
+    except OSError:
         try:
-            raise OSError("disk")
-        except OSError:
-            raise ApiError("boom")
+            raise RuntimeError("mid")
+        except RuntimeError as exc:
+            raise ApiError("top") from exc
 
 
-class _MixedStep(Step):
-    def execute(self, ctx: ProcessContext) -> None:
-        try:
-            raise OSError("disk")
-        except OSError:
-            try:
-                raise RuntimeError("mid")
-            except RuntimeError as exc:
-                raise ApiError("top") from exc
+def _raise_from_none() -> None:
+    try:
+        raise OSError("disk")
+    except OSError:
+        raise ApiError("boom") from None
 
 
-class _FromNoneStep(Step):
-    def execute(self, ctx: ProcessContext) -> None:
-        try:
-            raise OSError("disk")
-        except OSError:
-            raise ApiError("boom") from None
+def _raise_from_hostile_cause() -> None:
+    _raise_from(ApiError("top"), BadCause("mid"))
 
 
-class _BusinessChainedStep(Step):
-    def execute(self, ctx: ProcessContext) -> None:
-        try:
-            raise OSError("disk")
-        except OSError as exc:
-            try:
-                raise ConnectionResetError("reset") from exc
-            except ConnectionResetError as caught:
-                raise BusinessException("rule broke", code="acme.rule") from caught
+class _Attempts:
+    """Fail the first attempts with the given (failure, cause) pairs, then succeed."""
 
+    def __init__(self, *failures: tuple[BaseException, BaseException]) -> None:
+        self.count = 0
+        self._failures = failures
 
-class _FrameworkStep(Step):
-    def __init__(self, name: str, execution_order: int, kind: str) -> None:
-        super().__init__(name, execution_order)
-        self._kind = kind
-
-    def execute(self, ctx: ProcessContext) -> None:
-        try:
-            raise OSError("disk")
-        except OSError as exc:
-            if self._kind == "business":
-                raise BusinessException("rule broke") from exc
-            if self._kind == "system":
-                raise SystemException("rule broke") from exc
-            if self._kind == "business-subclass":
-                raise VendorBusiness("rule broke") from exc
-            if self._kind == "system-subclass":
-                raise VendorSystem("rule broke") from exc
-            raise ValueError(f"unknown framework step kind: {self._kind!r}")
-
-
-class _BadCauseChainStep(Step):
-    def execute(self, ctx: ProcessContext) -> None:
-        try:
-            raise BadCause("mid")
-        except BadCause as mid:
-            raise ApiError("top") from mid
-
-
-class _BadModuleStep(Step):
-    def execute(self, ctx: ProcessContext) -> None:
-        try:
-            raise OSError("disk")
-        except OSError as exc:
-            raise BadModuleBusiness("module broke") from exc
-
-
-class _DualStep(Step):
-    def execute(self, ctx: ProcessContext) -> None:
-        try:
-            try:
-                raise OSError("disk")
-            except OSError as exc:
-                raise ConnectionResetError("reset") from exc
-        except ConnectionResetError as exc:
-            raise DualFailure("dual category", code="test.dual") from exc
-
-
-class _FailOnceChainedStep(Step):
-    def __init__(self, name: str, execution_order: int, counter: list[int]) -> None:
-        super().__init__(name, execution_order)
-        self._counter = counter
-
-    def execute(self, ctx: ProcessContext) -> None:
-        self._counter[0] += 1
-        if self._counter[0] == 1:
-            try:
-                raise OSError("disk")
-            except OSError as exc:
-                raise ApiError("boom") from exc
-
-
-class _FailTwiceChainedStep(Step):
-    def __init__(self, name: str, execution_order: int, counter: list[int]) -> None:
-        super().__init__(name, execution_order)
-        self._counter = counter
-
-    def execute(self, ctx: ProcessContext) -> None:
-        self._counter[0] += 1
-        if self._counter[0] == 1:
-            try:
-                raise OSError("disk")
-            except OSError as exc:
-                raise ApiError("first") from exc
-        try:
-            raise ConnectionResetError("reset")
-        except ConnectionResetError as exc:
-            raise ApiError("second") from exc
-
-
-_DEEP_CYCLE = (RuntimeError, ValueError, TypeError, OSError)
-
-
-class _DeepStep(Step):
-    def execute(self, ctx: ProcessContext) -> None:
-        classes = [_DEEP_CYCLE[i % len(_DEEP_CYCLE)] for i in range(20)]
-        exc: BaseException = classes[19]("c20")
-        for index in range(18, -1, -1):
-            try:
-                try:
-                    raise exc
-                except Exception as caught:
-                    raise classes[index](f"c{index + 1}") from caught
-            except Exception as wrapped:
-                exc = wrapped
-        try:
-            try:
-                raise exc
-            except Exception as caught:
-                raise ApiError("top") from caught
-        except ApiError as top:
-            exc = top
-        raise exc
+    def __call__(self) -> None:
+        self.count += 1
+        if self.count <= len(self._failures):
+            _raise_from(*self._failures[self.count - 1])
 
 
 def _run_threaded(step: Step, db_path: str) -> Transaction:
     tx = Transaction(reference="T1", steps=[step])
     errors: list[BaseException] = []
-    # Disabled logger: pytest's capture handler re-raises traceback-format
-    # errors for hostile exceptions, outside the capture proven here.
-    logger = logging.getLogger("rpacore.test.exception_classes.threaded")
 
     def target() -> None:
         try:
-            Engine(logger=logger).run(
+            Engine().run(
                 ProcessContext(transaction=tx),
                 checkpoint=lambda transaction: save_transaction(transaction, db_path),
             )
         except BaseException as exc:
             errors.append(exc)
 
-    previous_disabled = logger.disabled
-    logger.disabled = True
-    try:
-        worker = threading.Thread(target=target, daemon=True)
-        worker.start()
-        worker.join(timeout=10)
-        assert not worker.is_alive()
-        assert not errors, f"Engine.run raised {errors!r}"
-    finally:
-        logger.disabled = previous_disabled
+    worker = threading.Thread(target=target, daemon=True)
+    worker.start()
+    worker.join(timeout=10)
+    assert not worker.is_alive()
+    assert not errors, f"Engine.run raised {errors!r}"
     return tx
 
 
@@ -321,7 +229,7 @@ def _recorded(tx: Transaction):
     ],
 )
 def test_EXC_01_original_exception_class(exc, expected) -> None:
-    recorded = _recorded(_run(_RaisingStep("a", 1, exc)))
+    recorded = _recorded(_run(_raising(exc)))
 
     assert recorded.original_exception_class == expected
     assert recorded.cause_exception_classes == ()
@@ -331,7 +239,7 @@ def test_EXC_01_original_exception_class_from_local_class() -> None:
     class InnerBoom(Exception):
         pass
 
-    recorded = _recorded(_run(_RaisingStep("a", 1, InnerBoom("boom"))))
+    recorded = _recorded(_run(_raising(InnerBoom("boom"))))
 
     assert "tests.test_exception_classes." in recorded.original_exception_class
     assert "<locals>" in recorded.original_exception_class
@@ -355,7 +263,7 @@ def test_EXC_01_original_exception_class_from_local_class() -> None:
     ],
 )
 def test_EXC_02_unexpected_failure_message(exc, expected) -> None:
-    recorded = _recorded(_run(_RaisingStep("a", 1, exc)))
+    recorded = _recorded(_run(_raising(exc)))
 
     assert str(recorded) == expected
 
@@ -366,7 +274,7 @@ def test_EXC_02_step_failed_log_message() -> None:
         name="rpacore.test.exception_classes.log", fmt="json", stream=stream
     )
     tx = Transaction(
-        reference="T1", steps=[_RaisingStep("a", 1, KeyError("missing_key"))]
+        reference="T1", steps=[_raising(KeyError("missing_key"))]
     )
     Engine(logger=logger).run(ProcessContext(transaction=tx))
 
@@ -379,13 +287,19 @@ def test_EXC_02_step_failed_log_message() -> None:
     ("step", "expected_original", "expected_message"),
     [
         pytest.param(
-            _ChainedStep("a", 1),
+            _step(_raise_api_error_from_two_causes),
             "tests.test_exception_classes.ApiError",
             "tests.test_exception_classes.ApiError: boom",
             id="EXC-03-unexpected",
         ),
         pytest.param(
-            _BusinessChainedStep("a", 1),
+            _step(
+                lambda: _raise_from(
+                    BusinessException("rule broke", code="acme.rule"),
+                    ConnectionResetError("reset"),
+                    OSError("disk"),
+                )
+            ),
             "rpacore.exceptions.BusinessException",
             "rule broke",
             id="EXC-03-business",
@@ -423,14 +337,14 @@ def test_EXC_03_exception_classes_survive_save_and_load(
 )
 def test_EXC_04_transaction_show_human_output(tmp_path, capsys, kind) -> None:
     if kind == "legacy":
-        step = _RaisingStep("a", 1, RuntimeError("unused"))
+        step = Step("a", 1)
         step.status = Status.FAILED
         step.exceptions.append(SystemException("legacy failure"))
         tx = Transaction(reference="T1", steps=[step])
     elif kind == "with-causes":
-        tx = _run(_ChainedStep("a", 1))
+        tx = _run(_step(_raise_api_error_from_two_causes))
     else:
-        tx = _run(_RaisingStep("a", 1, KeyError("missing_key")))
+        tx = _run(_raising(KeyError("missing_key")))
 
     db_path = str(tmp_path / "tx.db")
     save_transaction(tx, db_path)
@@ -454,17 +368,17 @@ def test_EXC_04_transaction_show_human_output(tmp_path, capsys, kind) -> None:
     ("step", "expected_causes"),
     [
         pytest.param(
-            _ChainedStep("a", 1),
+            _step(_raise_api_error_from_two_causes),
             ("builtins.ConnectionResetError", "builtins.OSError"),
             id="EXC-06-explicit-from-chain-of-two",
         ),
         pytest.param(
-            _ImplicitStep("a", 1),
+            _step(_raise_with_implicit_context),
             ("builtins.OSError",),
             id="EXC-06-implicit-context",
         ),
         pytest.param(
-            _MixedStep("a", 1),
+            _step(_raise_with_explicit_then_implicit_cause),
             ("builtins.RuntimeError", "builtins.OSError"),
             id="EXC-06-mixed-chain",
         ),
@@ -479,7 +393,7 @@ def test_EXC_06_cause_chain_nearest_first(step, expected_causes) -> None:
 
 @pytest.mark.parametrize("_exc_id", [0], ids=["EXC-07"])
 def test_EXC_07_raise_from_none_has_no_causes(_exc_id) -> None:
-    recorded = _recorded(_run(_FromNoneStep("a", 1)))
+    recorded = _recorded(_run(_step(_raise_from_none)))
 
     assert recorded.original_exception_class == "tests.test_exception_classes.ApiError"
     assert recorded.cause_exception_classes == ()
@@ -511,7 +425,7 @@ def test_EXC_08_cycle_walk_stops_before_repeat(tmp_path, kind) -> None:
         expected = ("builtins.RuntimeError", "builtins.ValueError")
 
     db_path = str(tmp_path / "tx.db")
-    tx = _run_threaded(_RaisingStep("a", 1, original), db_path)
+    tx = _run_threaded(_raising(original), db_path)
     recorded = _recorded(tx)
 
     assert recorded.original_exception_class == "tests.test_exception_classes.ApiError"
@@ -525,11 +439,14 @@ def test_EXC_08_cycle_walk_stops_before_repeat(tmp_path, kind) -> None:
 
 @pytest.mark.parametrize("_exc_id", [0], ids=["EXC-09"])
 def test_EXC_09_deep_chain_capped_at_first_16(_exc_id, tmp_path) -> None:
-    classes = [_DEEP_CYCLE[i % len(_DEEP_CYCLE)] for i in range(20)]
+    classes = [RuntimeError, ValueError, TypeError, OSError] * 5
+    causes = [cls(f"c{index}") for index, cls in enumerate(classes, start=1)]
     expected = tuple(f"builtins.{cls.__name__}" for cls in classes[:16])
 
     db_path = str(tmp_path / "tx.db")
-    tx = _run_threaded(_DeepStep("a", 1), db_path)
+    tx = _run_threaded(
+        _step(lambda: _raise_from(ApiError("top"), *causes)), db_path
+    )
     recorded = _recorded(tx)
 
     assert recorded.original_exception_class == "tests.test_exception_classes.ApiError"
@@ -542,24 +459,30 @@ def test_EXC_09_deep_chain_capped_at_first_16(_exc_id, tmp_path) -> None:
 
 
 @pytest.mark.parametrize(
-    ("kind", "expected_original"),
+    ("exception_class", "expected_original"),
     [
-        pytest.param("business", "rpacore.exceptions.BusinessException", id="EXC-10-business"),
-        pytest.param("system", "rpacore.exceptions.SystemException", id="EXC-10-system"),
         pytest.param(
-            "business-subclass",
+            BusinessException, "rpacore.exceptions.BusinessException", id="EXC-10-business"
+        ),
+        pytest.param(SystemException, "rpacore.exceptions.SystemException", id="EXC-10-system"),
+        pytest.param(
+            VendorBusiness,
             "tests.test_exception_classes.VendorBusiness",
             id="EXC-10-business-subclass",
         ),
         pytest.param(
-            "system-subclass",
+            VendorSystem,
             "tests.test_exception_classes.VendorSystem",
             id="EXC-10-system-subclass",
         ),
     ],
 )
-def test_EXC_10_framework_exceptions_record_own_class_and_message(kind, expected_original) -> None:
-    recorded = _recorded(_run(_FrameworkStep("a", 1, kind)))
+def test_EXC_10_framework_exceptions_record_own_class_and_message(
+    exception_class, expected_original
+) -> None:
+    recorded = _recorded(
+        _run(_step(lambda: _raise_from(exception_class("rule broke"), OSError("disk"))))
+    )
 
     assert recorded.original_exception_class == expected_original
     assert recorded.cause_exception_classes == ("builtins.OSError",)
@@ -569,7 +492,7 @@ def test_EXC_10_framework_exceptions_record_own_class_and_message(kind, expected
 @pytest.mark.parametrize("_exc_id", [0], ids=["EXC-11"])
 def test_EXC_11_bad_str_records_placeholder_and_checkpoints(_exc_id, tmp_path) -> None:
     db_path = str(tmp_path / "tx.db")
-    tx = _run_threaded(_RaisingStep("a", 1, Bad("x")), db_path)
+    tx = _run_threaded(_raising(Bad("x")), db_path)
     recorded = _recorded(tx)
 
     assert str(recorded) == "tests.test_exception_classes.Bad: <exception str() failed>"
@@ -584,7 +507,7 @@ def test_EXC_11_bad_str_records_placeholder_and_checkpoints(_exc_id, tmp_path) -
 @pytest.mark.parametrize("_exc_id", [0], ids=["EXC-11"])
 def test_EXC_11_keyboard_interrupt_propagates(_exc_id) -> None:
     tx = Transaction(
-        reference="T1", steps=[_RaisingStep("a", 1, KeyboardInterrupt("stop"))]
+        reference="T1", steps=[_raising(KeyboardInterrupt("stop"))]
     )
     errors: list[BaseException] = []
 
@@ -605,7 +528,7 @@ def test_EXC_11_keyboard_interrupt_propagates(_exc_id) -> None:
 @pytest.mark.parametrize("_exc_id", [0], ids=["EXC-30"])
 def test_EXC_30_raising_cause_property_ends_walk(_exc_id, tmp_path) -> None:
     db_path = str(tmp_path / "tx.db")
-    tx = _run_threaded(_BadCauseChainStep("a", 1), db_path)
+    tx = _run_threaded(_step(_raise_from_hostile_cause), db_path)
     recorded = _recorded(tx)
 
     assert recorded.original_exception_class == "tests.test_exception_classes.ApiError"
@@ -619,24 +542,39 @@ def test_EXC_30_raising_cause_property_ends_walk(_exc_id, tmp_path) -> None:
 
 
 @pytest.mark.parametrize(
-    "fmt",
+    ("fmt", "has_stderr"),
     [
-        pytest.param("json", id="EXC-30-hostile-cause-json-logger"),
-        pytest.param("text", id="EXC-30-hostile-cause-text-logger"),
+        pytest.param("json", True, id="EXC-30-hostile-cause-json-logger"),
+        pytest.param("text", True, id="EXC-30-hostile-cause-text-logger"),
+        pytest.param("stdlib", True, id="EXC-30-hostile-cause-stdlib-logger"),
+        pytest.param("json", False, id="EXC-30-hostile-cause-json-logger-no-stderr"),
+        pytest.param("text", False, id="EXC-30-hostile-cause-text-logger-no-stderr"),
     ],
 )
-def test_EXC_30_hostile_cause_checkpoints_despite_real_logger(tmp_path, fmt) -> None:
+def test_EXC_30_hostile_cause_checkpoints_despite_real_logger(
+    tmp_path, monkeypatch, fmt, has_stderr
+) -> None:
+    if not has_stderr:
+        # As under pythonw: logging then drops a record it cannot format.
+        monkeypatch.setattr("sys.stderr", None)
     db_path = str(tmp_path / "tx.db")
     stream = io.StringIO()
-    logger = configure_logger(
-        name=f"rpacore.test.exception_classes.hostile.{fmt}", fmt=fmt, stream=stream
-    )
-    tx = Transaction(reference="T1", steps=[_BadCauseChainStep("a", 1)])
+    if fmt == "stdlib":
+        logger = logging.Logger("rpacore.test.exception_classes.hostile")
+        logger.addHandler(logging.StreamHandler(stream))
+    else:
+        logger = configure_logger(
+            name=f"rpacore.test.exception_classes.hostile.{fmt}", fmt=fmt, stream=stream
+        )
+    tx = Transaction(reference="T1", steps=[_step(_raise_from_hostile_cause)])
     Engine(logger=logger).run(
         ProcessContext(transaction=tx),
         checkpoint=lambda current: save_transaction(current, db_path),
     )
 
+    assert (
+        "Step failed: tests.test_exception_classes.ApiError: top" in stream.getvalue()
+    )
     assert tx.steps[0].status is Status.FAILED
     loaded = load_transaction(tx.id, db_path, readonly=True)
     loaded_recorded = _recorded(loaded)
@@ -649,10 +587,40 @@ def test_EXC_30_hostile_cause_checkpoints_despite_real_logger(tmp_path, fmt) -> 
     )
 
 
+@pytest.mark.parametrize(
+    ("step", "error"),
+    [
+        pytest.param(
+            _raising(KeyError("missing_key")), MemoryError("no memory"), id="EXC-30-memory-error"
+        ),
+        pytest.param(
+            _raising(BusinessException("rule broke")),
+            RuntimeError("handler down"),
+            id="EXC-30-no-traceback-to-drop",
+        ),
+    ],
+)
+def test_EXC_30_log_guard_covers_only_traceback_formatting(step, error) -> None:
+    class FailingHandler(logging.Handler):
+        def emit(self, record: logging.LogRecord) -> None:
+            if getattr(record, "event", "") == "step_failed":
+                raise error
+
+    logger = logging.Logger("rpacore.test.exception_classes.failing")
+    logger.addHandler(FailingHandler())
+
+    with pytest.raises(type(error)) as raised:
+        Engine(logger=logger).run(
+            ProcessContext(transaction=Transaction(reference="T1", steps=[step]))
+        )
+
+    assert raised.value is error
+
+
 @pytest.mark.parametrize("_exc_id", [0], ids=["EXC-30"])
 def test_EXC_30_raising_qualname_records_unknown(_exc_id, tmp_path) -> None:
     db_path = str(tmp_path / "tx.db")
-    tx = _run_threaded(_RaisingStep("a", 1, BadQualname("boom")), db_path)
+    tx = _run_threaded(_raising(BadQualname("boom")), db_path)
     recorded = _recorded(tx)
 
     assert recorded.original_exception_class == "tests.test_exception_classes.<unknown>"
@@ -667,7 +635,7 @@ def test_EXC_30_raising_qualname_records_unknown(_exc_id, tmp_path) -> None:
 
 def test_EXC_30_non_string_qualname_records_unknown(tmp_path) -> None:
     db_path = str(tmp_path / "tx.db")
-    tx = _run_threaded(_RaisingStep("a", 1, NonStringQualname("boom")), db_path)
+    tx = _run_threaded(_raising(NonStringQualname("boom")), db_path)
     recorded = _recorded(tx)
 
     assert recorded.original_exception_class == "tests.test_exception_classes.<unknown>"
@@ -682,7 +650,7 @@ def test_EXC_30_non_string_qualname_records_unknown(tmp_path) -> None:
 @pytest.mark.parametrize("_exc_id", [0], ids=["EXC-30"])
 def test_EXC_30_raising_module_read_records_unknown(_exc_id, tmp_path) -> None:
     db_path = str(tmp_path / "tx.db")
-    tx = _run_threaded(_BadModuleStep("a", 1), db_path)
+    tx = _run_threaded(_step(lambda: _raise_from(BadModuleBusiness("module broke"), OSError("disk"))), db_path)
     recorded = _recorded(tx)
 
     assert recorded.original_exception_class == "<unknown>.BadModuleBusiness"
@@ -697,7 +665,7 @@ def test_EXC_30_raising_module_read_records_unknown(_exc_id, tmp_path) -> None:
 @pytest.mark.parametrize("_exc_id", [0], ids=["EXC-30"])
 def test_EXC_30_raising_cause_read_on_original_records_no_causes(_exc_id, tmp_path) -> None:
     db_path = str(tmp_path / "tx.db")
-    tx = _run_threaded(_RaisingStep("a", 1, BadCauseBusiness("rule broke")), db_path)
+    tx = _run_threaded(_raising(BadCauseBusiness("rule broke")), db_path)
     recorded = _recorded(tx)
 
     assert recorded.original_exception_class == "tests.test_exception_classes.BadCauseBusiness"
@@ -709,8 +677,15 @@ def test_EXC_30_raising_cause_read_on_original_records_no_causes(_exc_id, tmp_pa
 
 
 def test_EXC_10_dual_category_records_own_class_and_chain() -> None:
-    tx = Transaction(reference="T1", steps=[_DualStep("a", 1)])
-    Engine().run(ProcessContext(transaction=tx))
+    tx = _run(
+        _step(
+            lambda: _raise_from(
+                DualFailure("dual category", code="test.dual"),
+                ConnectionResetError("reset"),
+                OSError("disk"),
+            )
+        )
+    )
     recorded = _recorded(tx)
 
     assert recorded.original_exception_class == "tests.test_exception_classes.DualFailure"
@@ -732,7 +707,7 @@ def test_EXC_10_dual_category_records_own_class_and_chain() -> None:
 )
 def test_EXC_12_failure_fields_unchanged_by_class_recording(kind) -> None:
     if kind == "business":
-        step = _RaisingStep("a", 1, BusinessException("rule broke", code="acme.rule"))
+        step = _raising(BusinessException("rule broke", code="acme.rule"))
         expected = (
             "business",
             "acme.rule",
@@ -742,7 +717,7 @@ def test_EXC_12_failure_fields_unchanged_by_class_recording(kind) -> None:
             "",
         )
     elif kind == "system":
-        step = _RaisingStep("a", 1, SystemException("io broke", code="acme.io"))
+        step = _raising(SystemException("io broke", code="acme.io"))
         expected = (
             "system",
             "acme.io",
@@ -752,7 +727,7 @@ def test_EXC_12_failure_fields_unchanged_by_class_recording(kind) -> None:
             "",
         )
     else:
-        step = _RaisingStep("lookup", 1, KeyError("missing_key"))
+        step = _raising(KeyError("missing_key"), name="lookup")
         expected = (
             "system",
             "rpacore.system.unexpected",
@@ -812,67 +787,85 @@ def test_EXC_18_resaving_legacy_exception_keeps_empty_classes(_exc_id, tmp_path)
     ] == [("", ()), ("builtins.KeyError", ("builtins.OSError",))]
 
 
-def _assert_first_attempt_preserved(loaded: Transaction, db_path: str) -> None:
-    assert len(loaded.steps[0].exceptions) == 1
-    assert loaded.steps[0].exceptions[0].original_exception_class == (
-        "tests.test_exception_classes.ApiError"
-    )
-    assert loaded.steps[0].exceptions[0].cause_exception_classes == ("builtins.OSError",)
+_EXC_19_FAILURES = {
+    "EXC-19-fails-once": [
+        (ApiError("first"), OSError("disk")),
+    ],
+    "EXC-19-fails-twice": [
+        (ApiError("first"), OSError("disk")),
+        (ApiError("second"), ConnectionResetError("reset")),
+    ],
+}
+_EXC_19_CASES = pytest.mark.parametrize(
+    "failures", list(_EXC_19_FAILURES.values()), ids=list(_EXC_19_FAILURES)
+)
+
+
+def _assert_every_attempt_preserved(transaction_id, db_path, failures) -> None:
+    loaded = load_transaction(transaction_id, db_path, readonly=True)
+    assert [
+        (exc.original_exception_class, exc.cause_exception_classes, str(exc))
+        for exc in loaded.steps[0].exceptions
+    ] == [
+        (
+            "tests.test_exception_classes.ApiError",
+            (f"builtins.{type(cause).__name__}",),
+            f"tests.test_exception_classes.ApiError: {failure}",
+        )
+        for failure, cause in failures
+    ]
     assert _raw_exception_columns(db_path) == [
-        ("tests.test_exception_classes.ApiError", '["builtins.OSError"]')
+        ("tests.test_exception_classes.ApiError", f'["builtins.{type(cause).__name__}"]')
+        for _, cause in failures
     ]
 
 
-@pytest.mark.parametrize("_exc_id", [0], ids=["EXC-19"])
-def test_EXC_19_resume_transaction_preserves_first_attempt_classes(_exc_id, tmp_path) -> None:
+@_EXC_19_CASES
+def test_EXC_19_resume_transaction_preserves_attempt_classes(tmp_path, failures) -> None:
     db_path = str(tmp_path / "tx.db")
-    counter = [0]
+    attempts = _Attempts(*failures)
+
+    def run(transaction: Transaction) -> None:
+        Engine(max_retries=0).run(
+            ProcessContext(transaction=transaction),
+            checkpoint=lambda current: save_transaction(current, db_path),
+        )
+
     tx = Transaction(
         reference="T1",
-        steps=[_FailOnceChainedStep("a", 1, counter)],
+        steps=[_step(attempts)],
         definition_identity="tests.exception_classes/v1",
     )
-    Engine(max_retries=0).run(
-        ProcessContext(transaction=tx),
-        checkpoint=lambda current: save_transaction(current, db_path),
-    )
-    first = tx.steps[0].exceptions[-1]
-    assert first.original_exception_class == "tests.test_exception_classes.ApiError"
-    assert first.cause_exception_classes == ("builtins.OSError",)
+    run(tx)
+    _assert_every_attempt_preserved(tx.id, db_path, failures[:1])
 
-    resumed = resume_transaction(
-        tx.id,
-        [_FailOnceChainedStep("a", 1, counter)],
-        db_path=db_path,
-        definition_identity="tests.exception_classes/v1",
-    )
-    copied = resumed.steps[0].exceptions[0]
-    assert copied.original_exception_class == "tests.test_exception_classes.ApiError"
-    assert copied.cause_exception_classes == ("builtins.OSError",)
-
-    Engine(max_retries=0).run(
-        ProcessContext(transaction=resumed),
-        checkpoint=lambda current: save_transaction(current, db_path),
+    run(
+        resume_transaction(
+            tx.id,
+            [_step(attempts)],
+            db_path=db_path,
+            definition_identity="tests.exception_classes/v1",
+        )
     )
 
-    loaded = load_transaction(tx.id, db_path, readonly=True)
-    _assert_first_attempt_preserved(loaded, db_path)
+    assert attempts.count == 2
+    _assert_every_attempt_preserved(tx.id, db_path, failures)
 
 
-@pytest.mark.parametrize("_exc_id", [0], ids=["EXC-19"])
-def test_EXC_19_queue_bound_resume_preserves_first_attempt_classes(_exc_id, tmp_path) -> None:
+@_EXC_19_CASES
+def test_EXC_19_queue_bound_resume_preserves_attempt_classes(tmp_path, failures) -> None:
     transaction_db = str(tmp_path / "transactions.db")
     queue = SqliteQueue(
         {"db_path": str(tmp_path / "queue.db"), "max_retries": 1, "retry_delay": 0}
     )
     item = QueueItem(reference="exc19-queue", payload={})
     queue.add(item)
-    counter = [0]
+    attempts = _Attempts(*failures)
 
     def build(queue_item: QueueItem) -> Transaction:
         return Transaction(
             reference=queue_item.reference,
-            steps=[_FailOnceChainedStep("a", 1, counter)],
+            steps=[_step(attempts)],
             definition_identity="tests.exception_classes/v1",
         )
 
@@ -886,115 +879,43 @@ def test_EXC_19_queue_bound_resume_preserves_first_attempt_classes(_exc_id, tmp_
         transaction_db_path=transaction_db,
     )
 
-    assert summary.processed == 2
-    assert summary.failed == 1
-    assert summary.completed == 1
-    assert counter == [2]
+    assert attempts.count == 2
+    assert (summary.processed, summary.failed, summary.completed) == (
+        2,
+        len(failures),
+        2 - len(failures),
+    )
     stored = queue.get_item(item.id)
     assert stored is not None and stored.transaction_id
-    loaded = load_transaction(stored.transaction_id, transaction_db, readonly=True)
-    _assert_first_attempt_preserved(loaded, transaction_db)
+    _assert_every_attempt_preserved(stored.transaction_id, transaction_db, failures)
 
 
-@pytest.mark.parametrize("_exc_id", [0], ids=["EXC-19"])
-def test_EXC_19_resume_second_failure_preserves_both_attempts(_exc_id, tmp_path) -> None:
-    db_path = str(tmp_path / "tx.db")
-    counter = [0]
-    tx = Transaction(
-        reference="T1",
-        steps=[_FailTwiceChainedStep("a", 1, counter)],
-        definition_identity="tests.exception_classes/v1",
-    )
-    Engine(max_retries=0).run(
-        ProcessContext(transaction=tx),
-        checkpoint=lambda current: save_transaction(current, db_path),
-    )
-
-    resumed = resume_transaction(
-        tx.id,
-        [_FailTwiceChainedStep("a", 1, counter)],
-        db_path=db_path,
-        definition_identity="tests.exception_classes/v1",
-    )
-    Engine(max_retries=0).run(
-        ProcessContext(transaction=resumed),
-        checkpoint=lambda current: save_transaction(current, db_path),
-    )
-
-    loaded = load_transaction(tx.id, db_path, readonly=True)
-    assert [
-        (exc.original_exception_class, exc.cause_exception_classes, str(exc))
-        for exc in loaded.steps[0].exceptions
-    ] == [
-        (
-            "tests.test_exception_classes.ApiError",
-            ("builtins.OSError",),
-            "tests.test_exception_classes.ApiError: first",
-        ),
-        (
-            "tests.test_exception_classes.ApiError",
-            ("builtins.ConnectionResetError",),
-            "tests.test_exception_classes.ApiError: second",
-        ),
-    ]
-    assert _raw_exception_columns(db_path) == [
-        ("tests.test_exception_classes.ApiError", '["builtins.OSError"]'),
-        ("tests.test_exception_classes.ApiError", '["builtins.ConnectionResetError"]'),
-    ]
+def _save_failed_transaction(db_path: str, *step_names: str) -> Transaction:
+    steps = []
+    for order, name in enumerate(step_names, start=1):
+        recorded = SystemException("KeyError: 'missing_key'", code="rpacore.system.unexpected")
+        recorded.original_exception_class = "builtins.KeyError"
+        recorded.cause_exception_classes = ("builtins.OSError",)
+        step = Step(name, order)
+        step.status = Status.FAILED
+        step.exceptions.append(recorded)
+        steps.append(step)
+    tx = Transaction(id="exc26-tx", reference="T1", status=Status.FAILED, steps=steps)
+    save_transaction(tx, db_path)
+    return tx
 
 
-@pytest.mark.parametrize("_exc_id", [0], ids=["EXC-19"])
-def test_EXC_19_queue_second_failure_preserves_both_attempts(_exc_id, tmp_path) -> None:
-    transaction_db = str(tmp_path / "transactions.db")
-    queue = SqliteQueue(
-        {"db_path": str(tmp_path / "queue.db"), "max_retries": 1, "retry_delay": 0}
-    )
-    item = QueueItem(reference="exc19-queue-twice", payload={})
-    queue.add(item)
-    counter = [0]
-
-    def build(queue_item: QueueItem) -> Transaction:
-        return Transaction(
-            reference=queue_item.reference,
-            steps=[_FailTwiceChainedStep("a", 1, counter)],
-            definition_identity="tests.exception_classes/v1",
+def _overwrite_stored_class(db_path: str, step_name: str, column: str, stored: object) -> None:
+    conn = sqlite3.connect(db_path)
+    try:
+        conn.execute(
+            f"UPDATE exceptions SET {column} = ? "
+            "WHERE step_id IN (SELECT id FROM steps WHERE name = ?)",
+            (stored, step_name),
         )
-
-    summary = run_queue_loop(
-        queue=queue,
-        engine=Engine(max_retries=0),
-        build_transaction=build,
-        config={},
-        credentials=EnvCredentialProvider(),
-        worker_id="test-worker",
-        transaction_db_path=transaction_db,
-    )
-
-    assert summary.processed == 2
-    assert summary.failed == 2
-    assert counter == [2]
-    stored = queue.get_item(item.id)
-    assert stored is not None and stored.transaction_id
-    loaded = load_transaction(stored.transaction_id, transaction_db, readonly=True)
-    assert [
-        (exc.original_exception_class, exc.cause_exception_classes, str(exc))
-        for exc in loaded.steps[0].exceptions
-    ] == [
-        (
-            "tests.test_exception_classes.ApiError",
-            ("builtins.OSError",),
-            "tests.test_exception_classes.ApiError: first",
-        ),
-        (
-            "tests.test_exception_classes.ApiError",
-            ("builtins.ConnectionResetError",),
-            "tests.test_exception_classes.ApiError: second",
-        ),
-    ]
-    assert _raw_exception_columns(transaction_db) == [
-        ("tests.test_exception_classes.ApiError", '["builtins.OSError"]'),
-        ("tests.test_exception_classes.ApiError", '["builtins.ConnectionResetError"]'),
-    ]
+        conn.commit()
+    finally:
+        conn.close()
 
 
 @pytest.mark.parametrize(
@@ -1066,21 +987,8 @@ def test_EXC_26_corrupt_exception_classes_raise_repair_error(
     tmp_path, column, stored, wording
 ) -> None:
     db_path = str(tmp_path / "tx.db")
-    step = Step("lookup", 1)
-    step.status = Status.FAILED
-    recorded = SystemException("KeyError: 'missing_key'", code="rpacore.system.unexpected")
-    recorded.original_exception_class = "builtins.KeyError"
-    recorded.cause_exception_classes = ("builtins.OSError",)
-    step.exceptions.append(recorded)
-    tx = Transaction(id="exc26-tx", reference="T1", status=Status.FAILED, steps=[step])
-    save_transaction(tx, db_path)
-
-    conn = sqlite3.connect(db_path)
-    try:
-        conn.execute(f"UPDATE exceptions SET {column} = ?", (stored,))
-        conn.commit()
-    finally:
-        conn.close()
+    tx = _save_failed_transaction(db_path, "lookup")
+    _overwrite_stored_class(db_path, "lookup", column, stored)
 
     with pytest.raises(SystemException) as exc_info:
         load_transaction(tx.id, db_path, readonly=True)
@@ -1092,29 +1000,11 @@ def test_EXC_26_corrupt_exception_classes_raise_repair_error(
     assert wording in message
 
 
-def test_EXC_26_corrupt_later_step_names_that_step(tmp_path) -> None:
+@pytest.mark.parametrize("_exc_id", [0], ids=["EXC-26-later-step"])
+def test_EXC_26_corrupt_later_step_names_that_step(_exc_id, tmp_path) -> None:
     db_path = str(tmp_path / "tx.db")
-    steps = []
-    for name, order in (("first", 1), ("second", 2)):
-        step = Step(name, order)
-        step.status = Status.FAILED
-        recorded = SystemException("boom", code="rpacore.system.unexpected")
-        recorded.original_exception_class = "builtins.KeyError"
-        recorded.cause_exception_classes = ()
-        step.exceptions.append(recorded)
-        steps.append(step)
-    tx = Transaction(id="exc26-later", reference="T1", status=Status.FAILED, steps=steps)
-    save_transaction(tx, db_path)
-
-    conn = sqlite3.connect(db_path)
-    try:
-        conn.execute(
-            "UPDATE exceptions SET cause_exception_classes = '{}' "
-            "WHERE step_id IN (SELECT id FROM steps WHERE name = 'second')"
-        )
-        conn.commit()
-    finally:
-        conn.close()
+    tx = _save_failed_transaction(db_path, "first", "second")
+    _overwrite_stored_class(db_path, "second", "cause_exception_classes", "{}")
 
     with pytest.raises(SystemException) as exc_info:
         load_transaction(tx.id, db_path, readonly=True)
@@ -1123,26 +1013,13 @@ def test_EXC_26_corrupt_later_step_names_that_step(tmp_path) -> None:
     assert "step 'second'" in str(exc_info.value)
 
 
-def test_EXC_26_blob_causes_with_valid_json_loads(tmp_path) -> None:
+@pytest.mark.parametrize("_exc_id", [0], ids=["EXC-26-valid-json-blob"])
+def test_EXC_26_blob_causes_with_valid_json_loads(_exc_id, tmp_path) -> None:
     db_path = str(tmp_path / "tx.db")
-    step = Step("lookup", 1)
-    step.status = Status.FAILED
-    recorded = SystemException("KeyError: 'missing_key'", code="rpacore.system.unexpected")
-    recorded.original_exception_class = "builtins.KeyError"
-    recorded.cause_exception_classes = ("builtins.OSError",)
-    step.exceptions.append(recorded)
-    tx = Transaction(id="exc26-blob-ok", reference="T1", status=Status.FAILED, steps=[step])
-    save_transaction(tx, db_path)
-
-    conn = sqlite3.connect(db_path)
-    try:
-        conn.execute(
-            "UPDATE exceptions SET cause_exception_classes = ?",
-            (b'["builtins.OSError"]',),
-        )
-        conn.commit()
-    finally:
-        conn.close()
+    tx = _save_failed_transaction(db_path, "lookup")
+    _overwrite_stored_class(
+        db_path, "lookup", "cause_exception_classes", b'["builtins.OSError"]'
+    )
 
     loaded = load_transaction(tx.id, db_path, readonly=True)
     assert _recorded(loaded).cause_exception_classes == ("builtins.OSError",)

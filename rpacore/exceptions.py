@@ -80,94 +80,64 @@ class SystemException(Exception):
 
 
 _CAUSE_CHAIN_LIMIT = 16
+_UNKNOWN_NAME = "<unknown>"
 
 
-def _module_and_qualname(cls: type[BaseException]) -> tuple[str, str]:
-    def _safe_read(name: str) -> str:
-        try:
-            value = getattr(cls, name)
-        except Exception:
-            return "<unknown>"
-        return value if isinstance(value, str) else "<unknown>"
-
-    return _safe_read("__module__"), _safe_read("__qualname__")
+# These helpers read exceptions raised by user code, so every attribute read is
+# guarded: describing a failure must never prevent it from being recorded.
+def _class_name_part(cls: type[BaseException], attribute: str) -> str:
+    try:
+        value = getattr(cls, attribute)
+    except Exception:
+        return _UNKNOWN_NAME
+    return value if isinstance(value, str) else _UNKNOWN_NAME
 
 
 def _qualified_class_name(cls: type[BaseException]) -> str:
-    module, qualname = _module_and_qualname(cls)
-    return f"{module}.{qualname}"
+    return f"{_class_name_part(cls, '__module__')}.{_class_name_part(cls, '__qualname__')}"
 
 
 def _message_type_name(cls: type[BaseException]) -> str:
-    module, qualname = _module_and_qualname(cls)
-    if module in ("builtins", "__main__"):
-        return qualname
-    return f"{module}.{qualname}"
+    """Name a class as CPython's traceback does."""
+    if _class_name_part(cls, "__module__") in ("builtins", "__main__"):
+        return _class_name_part(cls, "__qualname__")
+    return _qualified_class_name(cls)
+
+
+def _exception_text(exc: BaseException) -> str:
+    """Return str(exc), or CPython's traceback placeholder when it raises."""
+    try:
+        return str(exc)
+    except Exception:
+        return "<exception str() failed>"
 
 
 def _unexpected_failure_message(exc: BaseException) -> str:
     type_name = _message_type_name(type(exc))
+    message = _exception_text(exc)
+    return f"{type_name}: {message}" if message else type_name
+
+
+def _next_in_chain(exc: BaseException) -> BaseException | None:
+    """Return the exception CPython's traceback would show as the cause of exc."""
     try:
-        message = str(exc)
+        cause = exc.__cause__
+        if cause is not None or exc.__suppress_context__:
+            return cause
+        return exc.__context__
     except Exception:
-        return f"{type_name}: <exception str() failed>"
-    if message:
-        return f"{type_name}: {message}"
-    return type_name
+        return None
 
 
 def _cause_class_names(exc: BaseException) -> tuple[str, ...]:
-    names: list[str] = []
-    # Keep walked exceptions alive so no id() in seen can be reused mid-walk.
-    _walk_keepalive: list[BaseException] = [exc]
-    seen = {id(exc)}
-    current: BaseException = exc
-    while len(names) < _CAUSE_CHAIN_LIMIT:
-        try:
-            cause = current.__cause__
-            if cause is not None:
-                nxt = cause
-            elif current.__suppress_context__:
-                nxt = None
-            else:
-                nxt = current.__context__
-        except Exception:
+    """Name the causes of exc, nearest first, stopping at a cycle or the limit."""
+    chain = [exc]
+    while len(chain) <= _CAUSE_CHAIN_LIMIT:
+        cause = _next_in_chain(chain[-1])
+        if cause is None or any(cause is seen for seen in chain):
             break
-        if nxt is None or id(nxt) in seen:
-            break
-        seen.add(id(nxt))
-        _walk_keepalive.append(nxt)
-        names.append(_qualified_class_name(type(nxt)))
-        current = nxt
-    return tuple(names)
-
-
-def _exception_class_display(
-    original_class: object, cause_classes: object
-) -> tuple[str, str | None]:
-    """Return (class label, joined causes) for recorded exception classes."""
-    label = (
-        original_class
-        if isinstance(original_class, str) and original_class
-        else "(not recorded)"
-    )
-    if isinstance(cause_classes, (list, tuple)) and cause_classes:
-        causes_text = ", ".join(str(cause) for cause in cause_classes)
-    else:
-        causes_text = None
-    return label, causes_text
-
-
-def _invalid_exception_class_field(exc: object) -> str | None:
-    """Return the first invalid recorded-class field name, or None when valid."""
-    if not isinstance(getattr(exc, "original_exception_class", None), str):
-        return "original_exception_class"
-    causes = getattr(exc, "cause_exception_classes", None)
-    if not isinstance(causes, tuple) or not all(
-        isinstance(cause, str) for cause in causes
-    ):
-        return "cause_exception_classes"
-    return None
+        chain.append(cause)
+    return tuple(_qualified_class_name(type(cause)) for cause in chain[1:])
 
 
 def _record_exception_classes(
@@ -175,3 +145,28 @@ def _record_exception_classes(
 ) -> None:
     recorded.original_exception_class = _qualified_class_name(type(raised))
     recorded.cause_exception_classes = _cause_class_names(raised)
+
+
+def _exception_class_error(exc: object) -> str | None:
+    """Describe the first invalid recorded-class field, or return None when valid."""
+    original = getattr(exc, "original_exception_class", None)
+    if not isinstance(original, str):
+        return (
+            "original_exception_class expected str; "
+            f"got {type(original).__name__} value={original!r}"
+        )
+    causes = getattr(exc, "cause_exception_classes", None)
+    if not isinstance(causes, tuple) or not all(isinstance(cause, str) for cause in causes):
+        return (
+            "cause_exception_classes expected tuple of str; "
+            f"got {type(causes).__name__} value={causes!r}"
+        )
+    return None
+
+
+def _exception_class_lines(original_class: object, cause_classes: object) -> list[str]:
+    """Return the human-readable class line and, when recorded, the causes line."""
+    lines = [f"class: {original_class or '(not recorded)'}"]
+    if isinstance(cause_classes, (list, tuple)) and cause_classes:
+        lines.append(f"causes: {', '.join(map(str, cause_classes))}")
+    return lines

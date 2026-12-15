@@ -178,7 +178,7 @@ explicit same-ID resume, applies this rule.
 | `TransactionSummary`, `TransactionPage`, `query_transactions(...)` | Versioned, lightweight transaction query page. | Read-only by default and requires a current schema. Supports exact status-set, UTC window, reference, and top-level metadata filters. Results are ordered by normalized UTC creation time descending then id ascending; opaque cursors are bound to those filters. |
 | `resume_transaction(transaction_id, steps, db_path=..., definition_identity=...)` | Load, validate, and prepare a persisted transaction for retry. | Requires an exact identity match for non-successful records before any in-memory mutation, reattaches executable steps, preserves history-proven skips caused by a halting business failure, and appends resume history when needed, including one `step_interrupted` entry for each step persisted `IN_PROGRESS`, which then runs again. Successful records return unchanged as an idempotent no-op. |
 | `serialize_transaction(transaction)` | Convert a transaction to a JSON-safe format-v4 record. | Includes `definition_identity`, validates durable JSON fields without requiring executable wiring, and performs no I/O. |
-| `TRANSACTION_FORMAT_VERSION` | Current format version (`4`). | No side effects. |
+| `TRANSACTION_FORMAT_VERSION` | Serialized transaction format (`4`). | No side effects. |
 
 ## Configuration and Paths
 
@@ -353,8 +353,11 @@ record carries an exception. On `step_failed` for an unexpected exception,
 the log message is `Step failed: ` followed by the recorded wrapper message
 (`KeyError: 'missing_key'` for a missing key), `exception.type` names the
 original class while `attributes.exception_type` stays the recorded
-`SystemException`. V3 intentionally keeps attributes
-separate from the envelope and omits automatic config, credential, resource,
+`SystemException`. When an exception in the cause chain raises while its
+traceback is formatted, `stacktrace` is `<traceback formatting failed>`. If a
+formatter that is not RPA Core's raises instead, the event is logged again
+without the exception.
+V3 intentionally keeps attributes separate from the envelope and omits automatic config, credential, resource,
 state, metadata, path, and URL fields. Framework event names are prefixed
 with `rpacore.` and use dot separators; for example, `queue_run_completed`
 is `rpacore.queue.run_completed` in v3. Old JSON log format selection is no

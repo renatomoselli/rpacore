@@ -12,7 +12,7 @@ from datetime import datetime, timezone
 
 from rpacore import __version__
 from rpacore._json_state import validate_json_safe
-from rpacore.exceptions import BusinessException, _exception_class_display
+from rpacore.exceptions import BusinessException, _exception_class_lines
 from rpacore.manifest import load_project_manifest
 from rpacore.persistence import TransactionPage, load_transaction, query_transactions
 from rpacore.serialization import serialize_transaction
@@ -204,13 +204,10 @@ def _write_transaction_detail(transaction: Transaction) -> None:
         print(f"  {step.execution_order}. {step.name}: {step.status}")
         for exc in step.exceptions:
             print(f"     - {_exception_kind(exc)}: {exc}")
-            class_label, causes_text = _exception_class_display(
-                getattr(exc, "original_exception_class", None),
-                getattr(exc, "cause_exception_classes", None),
-            )
-            print(f"       class: {class_label}")
-            if causes_text is not None:
-                print(f"       causes: {causes_text}")
+            for line in _exception_class_lines(
+                exc.original_exception_class, exc.cause_exception_classes
+            ):
+                print(f"       {line}")
     print(f"History:     {len(transaction.history)}")
     for entry in transaction.history:
         step_label = "" if not entry.step_name else f" step={entry.step_name}"

@@ -4,7 +4,7 @@ from __future__ import annotations
 
 from datetime import datetime, timezone
 
-from rpacore.exceptions import BusinessException
+from rpacore.exceptions import BusinessException, SystemException
 from rpacore.step import Step
 from rpacore.transaction import Artifact, HistoryEntry, Transaction
 
@@ -46,7 +46,9 @@ def _step_record(step: Step) -> dict[str, object]:
     }
 
 
-def _exception_record(exc: BaseException, step: Step) -> dict[str, object]:
+def _exception_record(
+    exc: BusinessException | SystemException, step: Step
+) -> dict[str, object]:
     return {
         "type": "business" if isinstance(exc, BusinessException) else "system",
         "message": str(exc),
@@ -58,8 +60,8 @@ def _exception_record(exc: BaseException, step: Step) -> dict[str, object]:
         ),
         "screenshot_path": str(getattr(exc, "screenshot_path", "")),
         "halts_remaining_steps": bool(getattr(exc, "halts_remaining_steps", True)),
-        "original_exception_class": str(getattr(exc, "original_exception_class", "")),
-        "cause_exception_classes": list(getattr(exc, "cause_exception_classes", ())),
+        "original_exception_class": exc.original_exception_class,
+        "cause_exception_classes": list(exc.cause_exception_classes),
     }
 
 

@@ -9,7 +9,7 @@ from enum import StrEnum
 
 from rpacore._definition import validate_definition_identity
 from rpacore._json_state import validate_json_object
-from rpacore.exceptions import ExecutionValidationError, _invalid_exception_class_field
+from rpacore.exceptions import ExecutionValidationError, _exception_class_error
 from rpacore.outcome import OutcomeCategory, RetryDisposition, validate_failure_code
 from rpacore.step import Step
 from rpacore.status import Status
@@ -197,17 +197,8 @@ class Transaction:
                 path=f"transaction.steps[{step.name!r}].arguments",
             )
             for index, exc in enumerate(step.exceptions):
-                path = f"transaction.steps[{step.name!r}].exceptions[{index}]"
-                field = _invalid_exception_class_field(exc)
-                if field == "original_exception_class":
-                    original = getattr(exc, "original_exception_class", None)
+                error = _exception_class_error(exc)
+                if error is not None:
                     raise TypeError(
-                        f"{path}.original_exception_class expected str; "
-                        f"got {type(original).__name__} value={original!r}"
-                    )
-                if field == "cause_exception_classes":
-                    causes = getattr(exc, "cause_exception_classes", None)
-                    raise TypeError(
-                        f"{path}.cause_exception_classes expected tuple of str; "
-                        f"got {type(causes).__name__} value={causes!r}"
+                        f"transaction.steps[{step.name!r}].exceptions[{index}].{error}"
                     )

@@ -183,18 +183,6 @@ def test_query_cursor_v1_fixture_remains_accepted_and_rejects_future_versions(tm
         query_transactions(str(db_path), cursor=future_cursor)
 
 
-def test_cli_list_and_show_v4_fixtures_match_live_output(tmp_path: Path, capsys: pytest.CaptureFixture[str]) -> None:
-    db_path = tmp_path / "transactions.db"
-    transaction = _fixture_failed_transaction()
-    save_transaction(transaction, str(db_path))
-
-    assert cli_module.main(["transaction", "list", "--db", str(db_path), "--json"]) == 0
-    assert json.loads(capsys.readouterr().out) == _json_fixture("cli-transaction-list-v4.json")
-
-    assert cli_module.main(["transaction", "show", transaction.id, "--db", str(db_path), "--json"]) == 0
-    assert json.loads(capsys.readouterr().out) == _json_fixture("cli-transaction-show-v4.json")
-
-
 def test_queue_v3_fixtures_match_all_live_commands(tmp_path: Path, capsys: pytest.CaptureFixture[str]) -> None:
     db_path = tmp_path / "queue.db"
     stamp = datetime(2026, 10, 22, 12, tzinfo=timezone.utc)
@@ -249,19 +237,6 @@ def test_queue_admin_v3_fixtures_match_live_output(tmp_path: Path, capsys: pytes
     assert not output.err
     assert json.loads(output.out) == _json_fixture(f"cli-queue-{command}-v3.json")
     assert _json_fixture(f"cli-queue-{command}-v2.json")["schema_version"] == 2
-
-
-def test_export_v3_fixtures_match_live_output(capsys: pytest.CaptureFixture[str]) -> None:
-    transaction = _fixture_failed_transaction()
-
-    transaction_cli._write_transaction_export([transaction], export_format="json")
-    assert _normalize_export(json.loads(capsys.readouterr().out)) == _json_fixture("export-json-v3.json")
-
-    transaction_cli._write_transaction_export([transaction], export_format="ndjson")
-    ndjson = json.loads(capsys.readouterr().out)
-    assert _normalize_export(ndjson) == json.loads(
-        (_FIXTURES / "export-ndjson-v3.ndjson").read_text(encoding="utf-8")
-    )
 
 
 def test_report_v4_complete_and_incomplete_fixtures_match_live_output() -> None:
@@ -424,7 +399,7 @@ def test_EXC_21_report_text_and_html_class_lines(case: str) -> None:
 
 
 @pytest.mark.parametrize("_exc_id", [0], ids=["EXC-22"])
-def test_EXC_22_cli_json_v4_envelopes(
+def test_EXC_22_cli_json_v4_fixtures_match_live_output(
     _exc_id, tmp_path: Path, capsys: pytest.CaptureFixture[str]
 ) -> None:
     db_path = tmp_path / "transactions.db"
@@ -447,7 +422,7 @@ def test_EXC_22_cli_json_v4_envelopes(
 
 
 @pytest.mark.parametrize("_exc_id", [0], ids=["EXC-23"])
-def test_EXC_23_export_v3_envelopes(_exc_id, capsys: pytest.CaptureFixture[str]) -> None:
+def test_EXC_23_export_v3_fixtures_match_live_output(_exc_id, capsys: pytest.CaptureFixture[str]) -> None:
     transaction = _fixture_failed_transaction()
 
     transaction_cli._write_transaction_export([transaction], export_format="json")

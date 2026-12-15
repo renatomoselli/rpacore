@@ -38,7 +38,6 @@ from rpacore.transaction import Artifact, Transaction
 
 _QUERY_PAGE_FORMAT_VERSION = 1
 _QUERY_MAX_LIMIT = 1_000
-TRANSACTION_SCHEMA_VERSION = _TRANSACTION_SCHEMA_VERSION
 # UTC sort/filter key for list/iter. Saves and the v7 migration fill
 # created_at_utc from every aware created_at, so a non-empty created_at beside
 # an empty created_at_utc is a naive isoformat() value, compared as UTC. Rows

@@ -161,8 +161,6 @@ from rpacore import (
     validate_config,
 )
 from rpacore.testing import check_queue_provider
-from rpacore._transaction_cli import _write_transaction_export
-from contextlib import redirect_stdout
 
 repo_root = Path({str(repo_root.resolve())!r})
 checkout_package = repo_root / "rpacore"
@@ -288,14 +286,6 @@ assert mixed_report.outcome.failure_code == "smoke.business"
 mixed_entry = mixed_report.record.to_dict()["steps"][0]["exceptions"][0]
 assert mixed_entry["original_exception_class"] == "rpacore.exceptions.BusinessException"
 assert mixed_entry["cause_exception_classes"] == []
-export_stream = io.StringIO()
-with redirect_stdout(export_stream):
-    _write_transaction_export([mixed], export_format="json")
-export_payload = json.loads(export_stream.getvalue())
-assert export_payload["export_format_version"] == 3
-export_entry = export_payload["transactions"][0]["steps"][0]["exceptions"][0]
-assert export_entry["original_exception_class"] == "rpacore.exceptions.BusinessException"
-assert export_entry["cause_exception_classes"] == []
 print("Installed unresolved terminal outcome passed")
 
 class ScreenshotLinks(HTMLParser):
@@ -763,6 +753,9 @@ for format in ("json", "ndjson"):
     assert len(records) == 1 and records[0]["id"] == saved["id"]
     assert exported["export_format_version"] == 3
     assert records[0]["transaction_format_version"] == 4
+    recorded = records[0]["steps"][1]["exceptions"][0]
+    assert recorded["original_exception_class"] == "builtins.RuntimeError", recorded
+    assert recorded["cause_exception_classes"] == [], recorded
     if format == "json":
         assert records[0] == final
     else:

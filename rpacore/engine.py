@@ -496,21 +496,26 @@ class Engine:
         level: Literal["warning", "error"],
         cause: Exception | None = None,
     ) -> None:
-        # A formatter re-reading a hostile exception must never lose the checkpoint.
+        log = getattr(self.logger, level)
+        message = f"Step failed: {exc}"
+        extra = {
+            "event": "step_failed",
+            "transaction_id": transaction.id,
+            "step_name": step.name,
+            "step_execution_order": step.execution_order,
+            "step_status": step.status,
+            "retry_count": transaction.retry_count,
+            "retry_number": exc.retry_number,
+            "exception_type": type(exc).__name__,
+        }
         try:
-            getattr(self.logger, level)(
-                f"Step failed: {exc}",
-                extra={
-                    "event": "step_failed",
-                    "transaction_id": transaction.id,
-                    "step_name": step.name,
-                    "step_execution_order": step.execution_order,
-                    "step_status": step.status,
-                    "retry_count": transaction.retry_count,
-                    "retry_number": exc.retry_number,
-                    "exception_type": type(exc).__name__,
-                },
-                exc_info=cause,
-            )
+            log(message, extra=extra, exc_info=cause)
+        except MemoryError:
+            raise
         except Exception:
-            pass
+            if cause is None:
+                raise
+            # Formatters other than rpacore's re-read the cause chain unguarded,
+            # and user code can make that raise. Keep the event, without the
+            # traceback, so the failure still reaches the checkpoint.
+            log(message, extra=extra)
