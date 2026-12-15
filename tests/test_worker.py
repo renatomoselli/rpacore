@@ -60,7 +60,8 @@ def _sqlite_queue(tmp_path, name: str = "queue.db") -> SqliteQueue:
     return SqliteQueue({"db_path": str(tmp_path / name), "retry_delay": 0})
 
 
-def test_WRK_01_worker_processes_item_added_later_without_returning(tmp_path) -> None:
+@pytest.mark.parametrize("_wrk_id", [0], ids=["WRK-01"])
+def test_WRK_01_worker_processes_item_added_later_without_returning(_wrk_id, tmp_path) -> None:
     queue = _sqlite_queue(tmp_path)
     stop_event = threading.Event()
     ran: list[str] = []
@@ -104,7 +105,8 @@ def test_WRK_01_worker_processes_item_added_later_without_returning(tmp_path) ->
     assert stored.status is QueueStatus.SUCCESSFUL
 
 
-def test_WRK_14_stop_event_set_in_flight_finishes_item_and_claims_no_more(tmp_path) -> None:
+@pytest.mark.parametrize("_wrk_id", [0], ids=["WRK-14"])
+def test_WRK_14_stop_event_set_in_flight_finishes_item_and_claims_no_more(_wrk_id, tmp_path) -> None:
     queue = _sqlite_queue(tmp_path)
     first = QueueItem(reference="first", payload={})
     second = QueueItem(reference="second", payload={})
@@ -143,7 +145,8 @@ def test_WRK_14_stop_event_set_in_flight_finishes_item_and_claims_no_more(tmp_pa
     assert stored_pending is not None and stored_pending.status is QueueStatus.PENDING
 
 
-def test_WRK_18_worker_returns_worker_summary_with_stop_reason(tmp_path, caplog) -> None:
+@pytest.mark.parametrize("_wrk_id", [0], ids=["WRK-18"])
+def test_WRK_18_worker_returns_worker_summary_with_stop_reason(_wrk_id, tmp_path, caplog) -> None:
     queue = _sqlite_queue(tmp_path)
     item = QueueItem(reference="only", payload={})
     queue.add(item)
@@ -225,7 +228,8 @@ class _FakeQueue:
         return QueueAttemptOutcome.RETRY_SCHEDULED if retry else QueueAttemptOutcome.FAILED
 
 
-def test_WRK_21_run_queue_loop_still_stops_on_lease_loss_with_todays_message(caplog) -> None:
+@pytest.mark.parametrize("_wrk_id", [0], ids=["WRK-21"])
+def test_WRK_21_run_queue_loop_still_stops_on_lease_loss_with_todays_message(_wrk_id, caplog) -> None:
     first = QueueItem(id="first", reference="first", payload={})
     second = QueueItem(id="second", reference="second", payload={})
 
@@ -265,7 +269,8 @@ def test_WRK_21_run_queue_loop_still_stops_on_lease_loss_with_todays_message(cap
     assert "continuing with the next claim" not in lost_records[0].getMessage()
 
 
-def test_WRK_20_worker_continues_after_lease_loss(caplog) -> None:
+@pytest.mark.parametrize("_wrk_id", [0], ids=["WRK-20"])
+def test_WRK_20_worker_continues_after_lease_loss(_wrk_id, caplog) -> None:
     first = QueueItem(id="first", reference="first", payload={})
     second = QueueItem(id="second", reference="second", payload={})
 
@@ -393,7 +398,8 @@ def _expected_backoff_waits(
     return [base * rng.uniform(0.75, 1.0) for base in bases]
 
 
-def test_WRK_02_worker_wakes_at_due_time_within_quarter_poll_interval(tmp_path) -> None:
+@pytest.mark.parametrize("_wrk_id", [0], ids=["WRK-02"])
+def test_WRK_02_worker_wakes_at_due_time_within_quarter_poll_interval(_wrk_id, tmp_path) -> None:
     clock = _FakeClock()
     queue = _fake_sqlite_queue(tmp_path, clock)
     due = _T0 + timedelta(seconds=5)
@@ -437,7 +443,8 @@ def test_WRK_02_worker_wakes_at_due_time_within_quarter_poll_interval(tmp_path) 
     assert abs(sum(clock.sleeps) - (claim_time - _T0).total_seconds()) < 1e-6
 
 
-def test_WRK_02_naive_next_due_at_raises_type_error_naming_next_due_at() -> None:
+@pytest.mark.parametrize("_wrk_id", [0], ids=["WRK-02"])
+def test_WRK_02_naive_next_due_at_raises_type_error_naming_next_due_at(_wrk_id) -> None:
     class NaiveDueQueue(FakeRemoteQueue):
         def next_due_at(self):
             return datetime(2026, 7, 27, 12, 0, 0)  # naive: no tzinfo
@@ -454,7 +461,8 @@ def test_WRK_02_naive_next_due_at_raises_type_error_naming_next_due_at() -> None
         )
 
 
-def test_WRK_03_empty_polls_backoff_doubles_capped_at_max_poll_interval() -> None:
+@pytest.mark.parametrize("_wrk_id", [0], ids=["WRK-03"])
+def test_WRK_03_empty_polls_backoff_doubles_capped_at_max_poll_interval(_wrk_id) -> None:
     clock = _FakeClock()
     stop_event = threading.Event()
     clock.stop_event = stop_event
@@ -483,7 +491,8 @@ def test_WRK_03_empty_polls_backoff_doubles_capped_at_max_poll_interval() -> Non
     assert summary.stop_reason is QueueWorkerStopReason.STOP_EVENT
 
 
-def test_WRK_03_backoff_restarts_at_poll_interval_after_a_claim() -> None:
+@pytest.mark.parametrize("_wrk_id", [0], ids=["WRK-03"])
+def test_WRK_03_backoff_restarts_at_poll_interval_after_a_claim(_wrk_id) -> None:
     clock = _FakeClock()
     stop_event = threading.Event()
     clock.stop_event = stop_event
@@ -524,7 +533,8 @@ def test_WRK_03_backoff_restarts_at_poll_interval_after_a_claim() -> None:
     assert summary.stop_reason is QueueWorkerStopReason.STOP_EVENT
 
 
-def test_WRK_04_no_next_item_while_due_at_in_far_future(tmp_path) -> None:
+@pytest.mark.parametrize("_wrk_id", [0], ids=["WRK-04"])
+def test_WRK_04_no_next_item_while_due_at_in_far_future(_wrk_id, tmp_path) -> None:
     clock = _FakeClock()
     queue = _fake_sqlite_queue(tmp_path, clock)
     due = _T0 + timedelta(hours=1)
@@ -569,7 +579,8 @@ def test_WRK_04_no_next_item_while_due_at_in_far_future(tmp_path) -> None:
     assert clock.sleeps == expected_sleeps
 
 
-def test_WRK_04_first_next_item_only_after_clock_reaches_due(tmp_path) -> None:
+@pytest.mark.parametrize("_wrk_id", [0], ids=["WRK-04"])
+def test_WRK_04_first_next_item_only_after_clock_reaches_due(_wrk_id, tmp_path) -> None:
     clock = _FakeClock()
     queue = _fake_sqlite_queue(tmp_path, clock)
     due = _T0 + timedelta(seconds=2)
@@ -601,7 +612,8 @@ def test_WRK_04_first_next_item_only_after_clock_reaches_due(tmp_path) -> None:
     assert (queue.next_item_calls[0] - due).total_seconds() <= 0.25 + 1e-6
 
 
-def test_WRK_06_provider_without_probes_claims_every_poll_with_backoff() -> None:
+@pytest.mark.parametrize("_wrk_id", [0], ids=["WRK-06"])
+def test_WRK_06_provider_without_probes_claims_every_poll_with_backoff(_wrk_id) -> None:
     clock = _FakeClock()
     inner = FakeRemoteQueue()
     item = QueueItem(reference="appears-later", payload={})
@@ -655,7 +667,8 @@ class _FixedDueQueue(FakeRemoteQueue):
         return self._due_value
 
 
-def test_WRK_04_next_due_at_none_never_claims_and_backs_off() -> None:
+@pytest.mark.parametrize("_wrk_id", [0], ids=["WRK-04"])
+def test_WRK_04_next_due_at_none_never_claims_and_backs_off(_wrk_id) -> None:
     clock = _FakeClock()
     stop_event = threading.Event()
     clock.stop_event = stop_event
@@ -702,7 +715,8 @@ class _OffsetlessTzInfo(tzinfo):
         ),
     ],
 )
-def test_WRK_02_invalid_next_due_at_raises_and_finishes_once(due_value) -> None:
+@pytest.mark.parametrize("_wrk_id", [0], ids=["WRK-02"])
+def test_WRK_02_invalid_next_due_at_raises_and_finishes_once(_wrk_id, due_value) -> None:
     queue = _FixedDueQueue(due_value)
     finishes: list[QueueWorkerSummary] = []
 
@@ -723,7 +737,8 @@ def test_WRK_02_invalid_next_due_at_raises_and_finishes_once(due_value) -> None:
     assert queue.call_count("next_item") == 0
 
 
-def test_WRK_04_past_due_at_claims_immediately_without_jitter_draw() -> None:
+@pytest.mark.parametrize("_wrk_id", [0], ids=["WRK-04"])
+def test_WRK_04_past_due_at_claims_immediately_without_jitter_draw(_wrk_id) -> None:
     clock = _FakeClock()
     stop_event = threading.Event()
     clock.stop_event = stop_event
@@ -775,7 +790,8 @@ class _BusinessFailStep(Step):
         raise BusinessException("bad data", action=self.name)
 
 
-def test_WRK_03_backoff_resets_on_claim_receipt_for_failed_item() -> None:
+@pytest.mark.parametrize("_wrk_id", [0], ids=["WRK-03"])
+def test_WRK_03_backoff_resets_on_claim_receipt_for_failed_item(_wrk_id) -> None:
     clock = _FakeClock()
     stop_event = threading.Event()
     clock.stop_event = stop_event
@@ -806,7 +822,8 @@ def test_WRK_03_backoff_resets_on_claim_receipt_for_failed_item() -> None:
     assert summary.failed == summary.terminal_failed == 1
 
 
-def test_WRK_03_backoff_resets_on_claim_receipt_for_lease_lost_item() -> None:
+@pytest.mark.parametrize("_wrk_id", [0], ids=["WRK-03"])
+def test_WRK_03_backoff_resets_on_claim_receipt_for_lease_lost_item(_wrk_id) -> None:
     clock = _FakeClock()
     stop_event = threading.Event()
     clock.stop_event = stop_event
@@ -835,7 +852,8 @@ def test_WRK_03_backoff_resets_on_claim_receipt_for_lease_lost_item() -> None:
     assert summary.failed == summary.lease_lost == 1
 
 
-def test_WRK_06_noncallable_next_due_at_claims_every_poll() -> None:
+@pytest.mark.parametrize("_wrk_id", [0], ids=["WRK-06"])
+def test_WRK_06_noncallable_next_due_at_claims_every_poll(_wrk_id) -> None:
     # A present-but-non-callable next_due_at must not be treated as a probe
     # (and must not raise): the provider falls back to has_due_item mode,
     # whose first poll claims without probing, so this due item is claimed
@@ -875,7 +893,8 @@ def test_WRK_06_noncallable_next_due_at_claims_every_poll() -> None:
     assert clock.sleeps == []
 
 
-def test_WRK_03_backoff_cap_overshoot_doubling() -> None:
+@pytest.mark.parametrize("_wrk_id", [0], ids=["WRK-03"])
+def test_WRK_03_backoff_cap_overshoot_doubling(_wrk_id) -> None:
     clock = _FakeClock()
     stop_event = threading.Event()
     clock.stop_event = stop_event
@@ -1008,7 +1027,8 @@ def test_worker_preparation_stop_returns_stop_event_summary(tmp_path, monkeypatc
     assert completed_records[0].__dict__.get("stop_reason") == "stop_event"
 
 
-def test_WRK_34_import_and_worker_run_leave_signal_handlers_unchanged(tmp_path) -> None:
+@pytest.mark.parametrize("_wrk_id", [0], ids=["WRK-34"])
+def test_WRK_34_import_and_worker_run_leave_signal_handlers_unchanged(_wrk_id, tmp_path) -> None:
     script = textwrap.dedent("""\
         import json
         import signal
@@ -1098,12 +1118,14 @@ def _signal_import_offenders(root: Path) -> list[str]:
     return offenders
 
 
-def test_WRK_34_rpacore_source_never_calls_signal_signal() -> None:
+@pytest.mark.parametrize("_wrk_id", [0], ids=["WRK-34"])
+def test_WRK_34_rpacore_source_never_calls_signal_signal(_wrk_id) -> None:
     repo_root = Path(__file__).resolve().parents[1]
     assert _signal_import_offenders(repo_root / "rpacore") == []
 
 
-def test_WRK_34_signal_import_scan_flags_planted_imports(tmp_path) -> None:
+@pytest.mark.parametrize("_wrk_id", [0], ids=["WRK-34"])
+def test_WRK_34_signal_import_scan_flags_planted_imports(_wrk_id, tmp_path) -> None:
     (tmp_path / "aliased.py").write_text("import signal as sig\nsig.signal(2, sig.SIG_DFL)\n", encoding="utf-8")
     (tmp_path / "from_import.py").write_text("from signal import signal\nsignal(2, None)\n", encoding="utf-8")
     (tmp_path / "star.py").write_text("from signal import *\n", encoding="utf-8")
@@ -1157,7 +1179,8 @@ def test_signal_recipe_restores_handlers_when_worker_raises() -> None:
 # ---------------------------------------------------------------------------
 
 
-def test_WRK_05_first_poll_reclaims_expired_lease_without_probing_has_due_only_provider(
+@pytest.mark.parametrize("_wrk_id", [0], ids=["WRK-05"])
+def test_WRK_05_first_poll_reclaims_expired_lease_without_probing_has_due_only_provider(_wrk_id,
     tmp_path, monkeypatch
 ) -> None:
     clock = _FakeClock()
@@ -1225,7 +1248,8 @@ def test_WRK_05_first_poll_reclaims_expired_lease_without_probing_has_due_only_p
     assert stored is not None and stored.status is QueueStatus.SUCCESSFUL
 
 
-def test_WRK_05_reclaim_pass_only_after_lease_timeout_despite_false_probe(
+@pytest.mark.parametrize("_wrk_id", [0], ids=["WRK-05"])
+def test_WRK_05_reclaim_pass_only_after_lease_timeout_despite_false_probe(_wrk_id,
     monkeypatch,
 ) -> None:
     clock = _FakeClock()
@@ -1291,7 +1315,8 @@ def test_WRK_05_reclaim_pass_only_after_lease_timeout_despite_false_probe(
     assert summary.stop_reason is QueueWorkerStopReason.STOP_EVENT
 
 
-def test_WRK_05_probe_true_claims_before_reclaim_interval(monkeypatch) -> None:
+@pytest.mark.parametrize("_wrk_id", [0], ids=["WRK-05"])
+def test_WRK_05_probe_true_claims_before_reclaim_interval(_wrk_id, monkeypatch) -> None:
     clock = _FakeClock()
     events: list[str] = []
     item = QueueItem(reference="probe-true", payload={})
@@ -1346,7 +1371,8 @@ def test_WRK_05_probe_true_claims_before_reclaim_interval(monkeypatch) -> None:
     assert summary.stop_reason is QueueWorkerStopReason.STOP_EVENT
 
 
-def test_WRK_07_builtin_next_due_at_transient_lock_treated_as_due(
+@pytest.mark.parametrize("_wrk_id", [0], ids=["WRK-07"])
+def test_WRK_07_builtin_next_due_at_transient_lock_treated_as_due(_wrk_id,
     tmp_path, monkeypatch
 ) -> None:
     queue = _sqlite_queue(tmp_path)
@@ -1387,7 +1413,8 @@ def test_WRK_07_builtin_next_due_at_transient_lock_treated_as_due(
     assert stored is not None and stored.status is QueueStatus.SUCCESSFUL
 
 
-def test_WRK_07_builtin_has_due_item_transient_lock_treated_as_due(
+@pytest.mark.parametrize("_wrk_id", [0], ids=["WRK-07"])
+def test_WRK_07_builtin_has_due_item_transient_lock_treated_as_due(_wrk_id,
     tmp_path, monkeypatch
 ) -> None:
     clock = _FakeClock()
@@ -1447,7 +1474,8 @@ def test_WRK_07_builtin_has_due_item_transient_lock_treated_as_due(
     assert stored is not None and stored.status is QueueStatus.SUCCESSFUL
 
 
-def test_WRK_07_nonbuiltin_probe_transient_lock_propagates() -> None:
+@pytest.mark.parametrize("_wrk_id", [0], ids=["WRK-07"])
+def test_WRK_07_nonbuiltin_probe_transient_lock_propagates(_wrk_id) -> None:
     boom = sqlite3.OperationalError("database is locked")
 
     class LockingDueQueue(FakeRemoteQueue):
@@ -1476,7 +1504,8 @@ def test_WRK_07_nonbuiltin_probe_transient_lock_propagates() -> None:
     assert finishes[0].stop_reason is None
 
 
-def test_WRK_08_claim_contention_logs_warning_keeps_running_then_processes(
+@pytest.mark.parametrize("_wrk_id", [0], ids=["WRK-08"])
+def test_WRK_08_claim_contention_logs_warning_keeps_running_then_processes(_wrk_id,
     tmp_path, caplog
 ) -> None:
     # connect_sqlite uses timeout=1 (a 1s busy timeout), so each of the
@@ -1561,7 +1590,8 @@ def test_WRK_08_claim_contention_logs_warning_keeps_running_then_processes(
     assert elapsed < 20
 
 
-def test_WRK_15_stop_event_during_long_idle_wait_returns_promptly_without_another_claim(
+@pytest.mark.parametrize("_wrk_id", [0], ids=["WRK-15"])
+def test_WRK_15_stop_event_during_long_idle_wait_returns_promptly_without_another_claim(_wrk_id,
     tmp_path,
 ) -> None:
     class CountingQueue(SqliteQueue):
@@ -1624,7 +1654,8 @@ def _contended_records(caplog) -> list[logging.LogRecord]:
     ]
 
 
-def test_WRK_08_nonbuiltin_claim_transient_lock_propagates(caplog) -> None:
+@pytest.mark.parametrize("_wrk_id", [0], ids=["WRK-08"])
+def test_WRK_08_nonbuiltin_claim_transient_lock_propagates(_wrk_id, caplog) -> None:
     sentinel = sqlite3.OperationalError("database is locked")
 
     class LockedClaimQueue(FakeRemoteQueue):
@@ -1660,7 +1691,8 @@ def test_WRK_08_nonbuiltin_claim_transient_lock_propagates(caplog) -> None:
     assert finishes[0].stop_reason is None
 
 
-def test_WRK_08_builtin_claim_nontransient_error_propagates(
+@pytest.mark.parametrize("_wrk_id", [0], ids=["WRK-08"])
+def test_WRK_08_builtin_claim_nontransient_error_propagates(_wrk_id,
     tmp_path, monkeypatch, caplog
 ) -> None:
     sentinel = sqlite3.OperationalError("disk I/O error")
@@ -1698,7 +1730,8 @@ def test_WRK_08_builtin_claim_nontransient_error_propagates(
     assert finishes[0].stop_reason is None
 
 
-def test_WRK_07_builtin_probe_nontransient_error_propagates(tmp_path, monkeypatch) -> None:
+@pytest.mark.parametrize("_wrk_id", [0], ids=["WRK-07"])
+def test_WRK_07_builtin_probe_nontransient_error_propagates(_wrk_id, tmp_path, monkeypatch) -> None:
     sentinel = sqlite3.OperationalError("disk I/O error")
 
     def flaky_next_due_at(self):
@@ -1728,7 +1761,8 @@ def test_WRK_07_builtin_probe_nontransient_error_propagates(tmp_path, monkeypatc
     assert finishes[0].stop_reason is None
 
 
-def test_WRK_07_builtin_has_due_nontransient_error_propagates(tmp_path, monkeypatch) -> None:
+@pytest.mark.parametrize("_wrk_id", [0], ids=["WRK-07"])
+def test_WRK_07_builtin_has_due_nontransient_error_propagates(_wrk_id, tmp_path, monkeypatch) -> None:
     sentinel = sqlite3.OperationalError("disk I/O error")
 
     def flaky_has_due_item(self):
@@ -1767,7 +1801,8 @@ def test_WRK_07_builtin_has_due_nontransient_error_propagates(tmp_path, monkeypa
     assert finishes[0].stop_reason is None
 
 
-def test_WRK_07_nonbuiltin_has_due_transient_lock_propagates() -> None:
+@pytest.mark.parametrize("_wrk_id", [0], ids=["WRK-07"])
+def test_WRK_07_nonbuiltin_has_due_transient_lock_propagates(_wrk_id) -> None:
     sentinel = sqlite3.OperationalError("database is locked")
 
     class LockedHasDueQueue(FakeRemoteQueue):
@@ -1833,7 +1868,8 @@ class _StubHasDueProvider:
         pytest.param("30", id="string"),
     ],
 )
-def test_WRK_05_reclaim_interval_defaults_to_30_for_invalid_lease_timeout(
+@pytest.mark.parametrize("_wrk_id", [0], ids=["WRK-05"])
+def test_WRK_05_reclaim_interval_defaults_to_30_for_invalid_lease_timeout(_wrk_id,
     lease_value, monkeypatch
 ) -> None:
     clock = _FakeClock()
@@ -1863,7 +1899,8 @@ def test_WRK_05_reclaim_interval_defaults_to_30_for_invalid_lease_timeout(
     assert 30.0 <= stub.claim_times[1] < 61.0
 
 
-def test_WRK_05_reclaim_interval_honors_positive_float_lease_timeout(monkeypatch) -> None:
+@pytest.mark.parametrize("_wrk_id", [0], ids=["WRK-05"])
+def test_WRK_05_reclaim_interval_honors_positive_float_lease_timeout(_wrk_id, monkeypatch) -> None:
     clock = _FakeClock()
     stop_event = threading.Event()
     clock.stop_event = stop_event
@@ -1888,7 +1925,8 @@ def test_WRK_05_reclaim_interval_honors_positive_float_lease_timeout(monkeypatch
     assert 2.5 <= stub.claim_times[1] < 10.0
 
 
-def test_WRK_05_reclaim_boundary_exact_interval_claims_without_probing(monkeypatch) -> None:
+@pytest.mark.parametrize("_wrk_id", [0], ids=["WRK-05"])
+def test_WRK_05_reclaim_boundary_exact_interval_claims_without_probing(_wrk_id, monkeypatch) -> None:
     clock = _FakeClock()
     stop_event = threading.Event()
     clock.stop_event = stop_event
@@ -1915,7 +1953,8 @@ def test_WRK_05_reclaim_boundary_exact_interval_claims_without_probing(monkeypat
     assert stub.probe_calls == 0
 
 
-def test_WRK_05_reclaim_boundary_just_before_interval_still_probes(monkeypatch) -> None:
+@pytest.mark.parametrize("_wrk_id", [0], ids=["WRK-05"])
+def test_WRK_05_reclaim_boundary_just_before_interval_still_probes(_wrk_id, monkeypatch) -> None:
     clock = _FakeClock()
     stop_event = threading.Event()
     clock.stop_event = stop_event
@@ -1940,7 +1979,8 @@ def test_WRK_05_reclaim_boundary_just_before_interval_still_probes(monkeypatch) 
     assert stub.probe_calls == 1
 
 
-def test_WRK_08_repeated_claim_contention_warns_twice_then_processes(
+@pytest.mark.parametrize("_wrk_id", [0], ids=["WRK-08"])
+def test_WRK_08_repeated_claim_contention_warns_twice_then_processes(_wrk_id,
     tmp_path, monkeypatch, caplog
 ) -> None:
     clock = _FakeClock()
@@ -1989,7 +2029,8 @@ def test_WRK_08_repeated_claim_contention_warns_twice_then_processes(
     assert len(calls) == 7
 
 
-def test_WRK_15_stop_just_after_first_slice_ends_long_wait(tmp_path) -> None:
+@pytest.mark.parametrize("_wrk_id", [0], ids=["WRK-15"])
+def test_WRK_15_stop_just_after_first_slice_ends_long_wait(_wrk_id, tmp_path) -> None:
     queue = _CountingSqliteQueue(
         {"db_path": str(tmp_path / "queue.db"), "retry_delay": 0}
     )
@@ -2027,7 +2068,8 @@ def test_WRK_15_stop_just_after_first_slice_ends_long_wait(tmp_path) -> None:
 # ---------------------------------------------------------------------------
 
 
-def test_WRK_16_max_items_stops_after_limit_without_another_claim(tmp_path) -> None:
+@pytest.mark.parametrize("_wrk_id", [0], ids=["WRK-16"])
+def test_WRK_16_max_items_stops_after_limit_without_another_claim(_wrk_id, tmp_path) -> None:
     queue = _sqlite_queue(tmp_path)
     items = [
         QueueItem(reference=f"item-{index}", payload={}, created_at=_T0 + timedelta(seconds=index))
@@ -2063,7 +2105,8 @@ def test_WRK_16_max_items_stops_after_limit_without_another_claim(tmp_path) -> N
     assert statuses == [QueueStatus.SUCCESSFUL, QueueStatus.SUCCESSFUL, QueueStatus.PENDING]
 
 
-def test_WRK_17_max_duration_stops_idle_worker_at_the_deadline(
+@pytest.mark.parametrize("_wrk_id", [0], ids=["WRK-17"])
+def test_WRK_17_max_duration_stops_idle_worker_at_the_deadline(_wrk_id,
     tmp_path, monkeypatch, caplog
 ) -> None:
     clock = _FakeClock()
@@ -2119,7 +2162,8 @@ def _wrk17_two_item_queue(tmp_path, clock: _FakeClock):
     return queue, first, second, AdvanceClockStep
 
 
-def test_WRK_17_max_duration_finishes_in_flight_item_and_claims_no_more(
+@pytest.mark.parametrize("_wrk_id", [0], ids=["WRK-17"])
+def test_WRK_17_max_duration_finishes_in_flight_item_and_claims_no_more(_wrk_id,
     tmp_path, monkeypatch
 ) -> None:
     clock = _FakeClock()
@@ -2148,7 +2192,8 @@ def test_WRK_17_max_duration_finishes_in_flight_item_and_claims_no_more(
     assert stored_second is not None and stored_second.status is QueueStatus.PENDING
 
 
-def test_WRK_17_stop_event_beats_max_items_and_max_duration_at_loop_top(
+@pytest.mark.parametrize("_wrk_id", [0], ids=["WRK-17"])
+def test_WRK_17_stop_event_beats_max_items_and_max_duration_at_loop_top(_wrk_id,
     tmp_path, monkeypatch
 ) -> None:
     clock = _FakeClock()
@@ -2184,7 +2229,8 @@ def test_WRK_17_stop_event_beats_max_items_and_max_duration_at_loop_top(
     assert stored_second is not None and stored_second.status is QueueStatus.PENDING
 
 
-def test_WRK_17_max_items_beats_max_duration_at_loop_top(tmp_path, monkeypatch) -> None:
+@pytest.mark.parametrize("_wrk_id", [0], ids=["WRK-17"])
+def test_WRK_17_max_items_beats_max_duration_at_loop_top(_wrk_id, tmp_path, monkeypatch) -> None:
     clock = _FakeClock()
     queue, _first, second, step_type = _wrk17_two_item_queue(tmp_path, clock)
     monkeypatch.setattr(worker_module, "_monotonic", clock.monotonic)
@@ -2332,7 +2378,8 @@ class _CountingProbeQueue(SqliteQueue):
         pytest.param("scope_check", {"scope_check": lambda resources: True}, id="scope-check-without-factory"),
     ],
 )
-def test_WRK_19_invalid_options_raise_before_any_probe_or_claim(
+@pytest.mark.parametrize("_wrk_id", [0], ids=["WRK-19"])
+def test_WRK_19_invalid_options_raise_before_any_probe_or_claim(_wrk_id,
     tmp_path, caplog, expected_arg, overrides
 ) -> None:
     queue = _CountingProbeQueue(
@@ -2371,7 +2418,8 @@ def test_WRK_19_invalid_options_raise_before_any_probe_or_claim(
     assert len(aborted_records) == 1
 
 
-def test_WRK_19_valid_edge_options_are_accepted(tmp_path) -> None:
+@pytest.mark.parametrize("_wrk_id", [0], ids=["WRK-19"])
+def test_WRK_19_valid_edge_options_are_accepted(_wrk_id, tmp_path) -> None:
     queue = _sqlite_queue(tmp_path)
     item = QueueItem(reference="only", payload={})
     queue.add(item)
@@ -2395,7 +2443,8 @@ def test_WRK_19_valid_edge_options_are_accepted(tmp_path) -> None:
     assert stored is not None and stored.status is QueueStatus.SUCCESSFUL
 
 
-def test_WRK_20_worker_continues_after_step_force_completes_in_flight_item(
+@pytest.mark.parametrize("_wrk_id", [0], ids=["WRK-20"])
+def test_WRK_20_worker_continues_after_step_force_completes_in_flight_item(_wrk_id,
     tmp_path, caplog
 ) -> None:
     class RecordingQueue(SqliteQueue):
@@ -2495,7 +2544,8 @@ def test_WRK_20_worker_continues_after_step_force_completes_in_flight_item(
     assert "stopping worker" not in lost_records[0].getMessage()
 
 
-def test_WRK_17_duration_cap_before_far_due_time_never_claims(tmp_path, monkeypatch) -> None:
+@pytest.mark.parametrize("_wrk_id", [0], ids=["WRK-17"])
+def test_WRK_17_duration_cap_before_far_due_time_never_claims(_wrk_id, tmp_path, monkeypatch) -> None:
     clock = _FakeClock()
     queue = _fake_sqlite_queue(tmp_path, clock)
     monkeypatch.setattr(worker_module, "_monotonic", clock.monotonic)
@@ -2526,7 +2576,8 @@ def test_WRK_17_duration_cap_before_far_due_time_never_claims(tmp_path, monkeypa
     assert stored is not None and stored.status is QueueStatus.PENDING
 
 
-def test_WRK_17_duration_cap_passes_shorter_wake_wait_through(tmp_path, monkeypatch) -> None:
+@pytest.mark.parametrize("_wrk_id", [0], ids=["WRK-17"])
+def test_WRK_17_duration_cap_passes_shorter_wake_wait_through(_wrk_id, tmp_path, monkeypatch) -> None:
     clock = _FakeClock()
     queue = _fake_sqlite_queue(tmp_path, clock)
     monkeypatch.setattr(worker_module, "_monotonic", clock.monotonic)
@@ -2558,7 +2609,8 @@ def test_WRK_17_duration_cap_passes_shorter_wake_wait_through(tmp_path, monkeypa
     assert (queue.next_item_calls[0] - due).total_seconds() <= 0.25 + 1e-6
 
 
-def test_WRK_17_duration_caps_empty_claim_backoff_waits(monkeypatch) -> None:
+@pytest.mark.parametrize("_wrk_id", [0], ids=["WRK-17"])
+def test_WRK_17_duration_caps_empty_claim_backoff_waits(_wrk_id, monkeypatch) -> None:
     clock = _FakeClock()
     monkeypatch.setattr(worker_module, "_monotonic", clock.monotonic)
     queue = NoProbeQueue(FakeRemoteQueue(), clock=clock)
@@ -2582,7 +2634,8 @@ def test_WRK_17_duration_caps_empty_claim_backoff_waits(monkeypatch) -> None:
     assert queue.call_count("next_item") >= 3
 
 
-def test_WRK_17_duration_caps_contended_claim_wait(tmp_path, monkeypatch, caplog) -> None:
+@pytest.mark.parametrize("_wrk_id", [0], ids=["WRK-17"])
+def test_WRK_17_duration_caps_contended_claim_wait(_wrk_id, tmp_path, monkeypatch, caplog) -> None:
     clock = _FakeClock()
     queue = SqliteQueue({"db_path": str(tmp_path / "queue.db"), "retry_delay": 0})
     queue._clock = clock
@@ -2617,7 +2670,8 @@ def test_WRK_17_duration_caps_contended_claim_wait(tmp_path, monkeypatch, caplog
     assert stored is not None and stored.status is QueueStatus.PENDING
 
 
-def test_WRK_17_already_expired_at_idle_tail_sleeps_nothing(monkeypatch) -> None:
+@pytest.mark.parametrize("_wrk_id", [0], ids=["WRK-17"])
+def test_WRK_17_already_expired_at_idle_tail_sleeps_nothing(_wrk_id, monkeypatch) -> None:
     clock = _FakeClock()
     monkeypatch.setattr(worker_module, "_monotonic", clock.monotonic)
 
@@ -2647,7 +2701,8 @@ def test_WRK_17_already_expired_at_idle_tail_sleeps_nothing(monkeypatch) -> None
     assert queue.call_count("next_item") == 1
 
 
-def test_WRK_20_worker_continues_after_force_complete_without_transaction_db(
+@pytest.mark.parametrize("_wrk_id", [0], ids=["WRK-20"])
+def test_WRK_20_worker_continues_after_force_complete_without_transaction_db(_wrk_id,
     tmp_path, caplog
 ) -> None:
     class RecordingQueue(SqliteQueue):
@@ -2743,7 +2798,8 @@ def test_WRK_20_worker_continues_after_force_complete_without_transaction_db(
     assert "continuing with the next claim" in lost_records[0].getMessage()
 
 
-def test_WRK_17_max_duration_exact_deadline_after_item_stops_claiming(
+@pytest.mark.parametrize("_wrk_id", [0], ids=["WRK-17"])
+def test_WRK_17_max_duration_exact_deadline_after_item_stops_claiming(_wrk_id,
     tmp_path, monkeypatch
 ) -> None:
     clock = _FakeClock()
@@ -2774,7 +2830,8 @@ def test_WRK_17_max_duration_exact_deadline_after_item_stops_claiming(
     assert stored_second is not None and stored_second.status is QueueStatus.PENDING
 
 
-def test_WRK_16_max_items_counts_failed_claims(tmp_path) -> None:
+@pytest.mark.parametrize("_wrk_id", [0], ids=["WRK-16"])
+def test_WRK_16_max_items_counts_failed_claims(_wrk_id, tmp_path) -> None:
     queue = _sqlite_queue(tmp_path)
     items = [
         QueueItem(reference=f"item-{index}", payload={}, created_at=_T0 + timedelta(seconds=index))
@@ -2810,7 +2867,8 @@ def test_WRK_16_max_items_counts_failed_claims(tmp_path) -> None:
     assert stored_third is not None and stored_third.status is QueueStatus.PENDING
 
 
-def test_WRK_19_option_validation_precedes_transition_arg_validation(tmp_path) -> None:
+@pytest.mark.parametrize("_wrk_id", [0], ids=["WRK-19"])
+def test_WRK_19_option_validation_precedes_transition_arg_validation(_wrk_id, tmp_path) -> None:
     queue = _CountingProbeQueue(
         {"db_path": str(tmp_path / "queue.db"), "retry_delay": 0}
     )
@@ -2835,7 +2893,8 @@ def test_WRK_19_option_validation_precedes_transition_arg_validation(tmp_path) -
     assert len(finishes) == 1
 
 
-def test_WRK_19_no_monotonic_read_when_validation_fails(tmp_path, monkeypatch) -> None:
+@pytest.mark.parametrize("_wrk_id", [0], ids=["WRK-19"])
+def test_WRK_19_no_monotonic_read_when_validation_fails(_wrk_id, tmp_path, monkeypatch) -> None:
     reads: list[int] = []
 
     def counting_monotonic() -> float:
@@ -2918,7 +2977,8 @@ def _released_records(caplog, reason: str) -> list[logging.LogRecord]:
     ]
 
 
-def test_WRK_22_scope_opened_on_first_claim_and_shared_shallow_copy(
+@pytest.mark.parametrize("_wrk_id", [0], ids=["WRK-22"])
+def test_WRK_22_scope_opened_on_first_claim_and_shared_shallow_copy(_wrk_id,
     monkeypatch, caplog
 ) -> None:
     clock = _FakeClock()
@@ -2982,7 +3042,8 @@ def test_WRK_22_scope_opened_on_first_claim_and_shared_shallow_copy(
     assert len(_scope_records(caplog, "resource_scope_acquired")) == 1
 
 
-def test_WRK_23_default_release_on_first_empty_poll_then_fresh_scope(
+@pytest.mark.parametrize("_wrk_id", [0], ids=["WRK-23"])
+def test_WRK_23_default_release_on_first_empty_poll_then_fresh_scope(_wrk_id,
     monkeypatch, caplog
 ) -> None:
     clock = _FakeClock()
@@ -3035,7 +3096,8 @@ def test_WRK_23_default_release_on_first_empty_poll_then_fresh_scope(
     assert len(_released_records(caplog, "stop")) == 1
 
 
-def test_WRK_23_grace_period_keeps_scope_then_releases_after_idle_grace(
+@pytest.mark.parametrize("_wrk_id", [0], ids=["WRK-23"])
+def test_WRK_23_grace_period_keeps_scope_then_releases_after_idle_grace(_wrk_id,
     monkeypatch, caplog
 ) -> None:
     clock = _FakeClock()
@@ -3104,7 +3166,8 @@ def test_WRK_23_grace_period_keeps_scope_then_releases_after_idle_grace(
     assert len(_released_records(caplog, "idle")) == 1
 
 
-def test_WRK_23_idle_release_time_caps_the_wait(monkeypatch, caplog) -> None:
+@pytest.mark.parametrize("_wrk_id", [0], ids=["WRK-23"])
+def test_WRK_23_idle_release_time_caps_the_wait(_wrk_id, monkeypatch, caplog) -> None:
     clock = _FakeClock()
     stop_event = threading.Event()
     clock.stop_event = stop_event
@@ -3147,7 +3210,8 @@ def test_WRK_23_idle_release_time_caps_the_wait(monkeypatch, caplog) -> None:
     assert _released_records(caplog, "stop") == []
 
 
-def test_WRK_29_none_release_keeps_one_scope_for_the_run(monkeypatch, caplog) -> None:
+@pytest.mark.parametrize("_wrk_id", [0], ids=["WRK-29"])
+def test_WRK_29_none_release_keeps_one_scope_for_the_run(_wrk_id, monkeypatch, caplog) -> None:
     clock = _FakeClock()
     inner = FakeRemoteQueue()
     queue = NoProbeQueue(inner, clock=clock)
@@ -3207,7 +3271,8 @@ def test_WRK_29_none_release_keeps_one_scope_for_the_run(monkeypatch, caplog) ->
     assert _released_records(caplog, "idle") == []
 
 
-def test_WRK_29_stop_event_releases_open_scope_once(monkeypatch, caplog) -> None:
+@pytest.mark.parametrize("_wrk_id", [0], ids=["WRK-29"])
+def test_WRK_29_stop_event_releases_open_scope_once(_wrk_id, monkeypatch, caplog) -> None:
     clock = _FakeClock()
     inner = FakeRemoteQueue()
     queue = NoProbeQueue(inner, clock=clock)
@@ -3244,7 +3309,8 @@ def test_WRK_29_stop_event_releases_open_scope_once(monkeypatch, caplog) -> None
     assert _released_records(caplog, "idle") == []
 
 
-def test_WRK_32_ordinary_error_exits_scope_once_with_error(
+@pytest.mark.parametrize("_wrk_id", [0], ids=["WRK-32"])
+def test_WRK_32_ordinary_error_exits_scope_once_with_error(_wrk_id,
     monkeypatch, caplog
 ) -> None:
     clock = _FakeClock()
@@ -3336,7 +3402,8 @@ def _run_scope_sink_scenario(tmp_path, factory: _RecordingScopeFactory):
     return excinfo, finishes, boom, queue, first
 
 
-def test_WRK_32_sink_error_exits_scope_with_original_and_unwraps(
+@pytest.mark.parametrize("_wrk_id", [0], ids=["WRK-32"])
+def test_WRK_32_sink_error_exits_scope_with_original_and_unwraps(_wrk_id,
     tmp_path, caplog
 ) -> None:
     factory = _RecordingScopeFactory()
@@ -3365,7 +3432,8 @@ def test_WRK_32_sink_error_exits_scope_with_original_and_unwraps(
     assert stored is not None and stored.status is QueueStatus.PENDING
 
 
-def test_WRK_32_suppressing_exit_does_not_suppress_sink_error(
+@pytest.mark.parametrize("_wrk_id", [0], ids=["WRK-32"])
+def test_WRK_32_suppressing_exit_does_not_suppress_sink_error(_wrk_id,
     tmp_path, caplog
 ) -> None:
     factory = _RecordingScopeFactory(exit_returns_true=True)
@@ -3404,7 +3472,8 @@ class _BadYieldManager:
         return False
 
 
-def test_WRK_22_bad_scope_yield_exits_once_with_type_error(tmp_path, caplog) -> None:
+@pytest.mark.parametrize("_wrk_id", [0], ids=["WRK-22"])
+def test_WRK_22_bad_scope_yield_exits_once_with_type_error(_wrk_id, tmp_path, caplog) -> None:
     queue = _sqlite_queue(tmp_path)
     item = QueueItem(reference="bad-yield", payload={})
     queue.add(item)
@@ -3453,7 +3522,8 @@ def test_WRK_22_bad_scope_yield_exits_once_with_type_error(tmp_path, caplog) -> 
     assert finishes[0].retry_scheduled == 1
 
 
-def test_WRK_22_none_scope_yield_runs_items_with_empty_resources(tmp_path, caplog) -> None:
+@pytest.mark.parametrize("_wrk_id", [0], ids=["WRK-22"])
+def test_WRK_22_none_scope_yield_runs_items_with_empty_resources(_wrk_id, tmp_path, caplog) -> None:
     class NoneYieldManager:
         def __init__(self) -> None:
             self.exits = 0
@@ -3510,7 +3580,8 @@ def test_WRK_22_none_scope_yield_runs_items_with_empty_resources(tmp_path, caplo
     assert getattr(acquired[0], "resource_names", None) == []
 
 
-def test_WRK_23_idle_release_on_probe_wait_tail(tmp_path, monkeypatch, caplog) -> None:
+@pytest.mark.parametrize("_wrk_id", [0], ids=["WRK-23"])
+def test_WRK_23_idle_release_on_probe_wait_tail(_wrk_id, tmp_path, monkeypatch, caplog) -> None:
     clock = _FakeClock()
     queue = _fake_sqlite_queue(tmp_path, clock)
     monkeypatch.setattr(worker_module, "_monotonic", clock.monotonic)
@@ -3547,7 +3618,8 @@ def test_WRK_23_idle_release_on_probe_wait_tail(tmp_path, monkeypatch, caplog) -
     assert len(_released_records(caplog, "idle")) == 1
 
 
-def test_WRK_23_idle_release_on_contended_claim_tail(tmp_path, monkeypatch, caplog) -> None:
+@pytest.mark.parametrize("_wrk_id", [0], ids=["WRK-23"])
+def test_WRK_23_idle_release_on_contended_claim_tail(_wrk_id, tmp_path, monkeypatch, caplog) -> None:
     clock = _FakeClock()
     queue = SqliteQueue({"db_path": str(tmp_path / "queue.db"), "retry_delay": 0})
     queue._clock = clock
@@ -3604,7 +3676,8 @@ def test_WRK_23_idle_release_on_contended_claim_tail(tmp_path, monkeypatch, capl
     assert _contended_records(caplog)
 
 
-def test_WRK_32_raising_exit_during_error_exit_notes_cleanup_and_reraises_primary() -> None:
+@pytest.mark.parametrize("_wrk_id", [0], ids=["WRK-32"])
+def test_WRK_32_raising_exit_during_error_exit_notes_cleanup_and_reraises_primary(_wrk_id) -> None:
     clock = _FakeClock()
     sentinel = RuntimeError("second claim boom")
     cleanup = RuntimeError("scope exit boom")
@@ -3658,7 +3731,8 @@ def test_WRK_32_raising_exit_during_error_exit_notes_cleanup_and_reraises_primar
     assert len(finishes) == 1
 
 
-def test_WRK_32_fatal_signal_in_step_exits_scope_once_and_propagates(tmp_path) -> None:
+@pytest.mark.parametrize("_wrk_id", [0], ids=["WRK-32"])
+def test_WRK_32_fatal_signal_in_step_exits_scope_once_and_propagates(_wrk_id, tmp_path) -> None:
     queue = _sqlite_queue(tmp_path)
     item = QueueItem(reference="fatal", payload={}, created_at=_T0)
     queue.add(item)
@@ -3697,7 +3771,8 @@ def test_WRK_32_fatal_signal_in_step_exits_scope_once_and_propagates(tmp_path) -
     assert stored is not None and stored.status is QueueStatus.IN_PROGRESS
 
 
-def test_WRK_23_grace_measured_from_first_empty_poll_after_long_item(monkeypatch) -> None:
+@pytest.mark.parametrize("_wrk_id", [0], ids=["WRK-23"])
+def test_WRK_23_grace_measured_from_first_empty_poll_after_long_item(_wrk_id, monkeypatch) -> None:
     clock = _FakeClock()
     monkeypatch.setattr(worker_module, "_monotonic", clock.monotonic)
     inner = FakeRemoteQueue()
@@ -3748,7 +3823,8 @@ def test_WRK_23_grace_measured_from_first_empty_poll_after_long_item(monkeypatch
     assert len(factory.enters[0].exits) == 1
 
 
-def test_WRK_22_scope_entered_before_build_transaction(tmp_path) -> None:
+@pytest.mark.parametrize("_wrk_id", [0], ids=["WRK-22"])
+def test_WRK_22_scope_entered_before_build_transaction(_wrk_id, tmp_path) -> None:
     queue = _sqlite_queue(tmp_path)
     queue.add(QueueItem(reference="one", payload={}, created_at=_T0))
     factory = _RecordingScopeFactory()
@@ -3815,7 +3891,8 @@ class _NestedScopeFactory:
         return manager
 
 
-def test_WRK_24_recycle_after_items_recycles_every_n_items(monkeypatch, caplog) -> None:
+@pytest.mark.parametrize("_wrk_id", [0], ids=["WRK-24"])
+def test_WRK_24_recycle_after_items_recycles_every_n_items(_wrk_id, monkeypatch, caplog) -> None:
     clock = _FakeClock()
     inner = FakeRemoteQueue()
     queue = NoProbeQueue(inner, clock=clock)
@@ -3856,7 +3933,8 @@ def test_WRK_24_recycle_after_items_recycles_every_n_items(monkeypatch, caplog) 
     assert summary.processed == summary.completed == 5
 
 
-def test_WRK_25_recycle_after_seconds_recycles_on_age_at_settle(monkeypatch, caplog) -> None:
+@pytest.mark.parametrize("_wrk_id", [0], ids=["WRK-25"])
+def test_WRK_25_recycle_after_seconds_recycles_on_age_at_settle(_wrk_id, monkeypatch, caplog) -> None:
     clock = _FakeClock()
     inner = FakeRemoteQueue()
     queue = NoProbeQueue(inner, clock=clock)
@@ -3900,7 +3978,8 @@ def test_WRK_25_recycle_after_seconds_recycles_on_age_at_settle(monkeypatch, cap
     assert summary.processed == summary.completed == 3
 
 
-def test_WRK_26_recycle_after_failures_in_a_row_mixing_fail_and_lease_loss(
+@pytest.mark.parametrize("_wrk_id", [0], ids=["WRK-26"])
+def test_WRK_26_recycle_after_failures_in_a_row_mixing_fail_and_lease_loss(_wrk_id,
     monkeypatch, caplog
 ) -> None:
     clock = _FakeClock()
@@ -3975,7 +4054,8 @@ def test_WRK_26_recycle_after_failures_in_a_row_mixing_fail_and_lease_loss(
     assert summary.lease_lost == 1
 
 
-def test_WRK_27_scope_check_false_recycles_unhealthy_and_gets_copy(
+@pytest.mark.parametrize("_wrk_id", [0], ids=["WRK-27"])
+def test_WRK_27_scope_check_false_recycles_unhealthy_and_gets_copy(_wrk_id,
     monkeypatch, caplog
 ) -> None:
     clock = _FakeClock()
@@ -4033,7 +4113,8 @@ def test_WRK_27_scope_check_false_recycles_unhealthy_and_gets_copy(
     assert _released_reasons(caplog) == ["unhealthy", "stop"]
 
 
-def test_WRK_27_scope_check_raising_recycles_unhealthy_outcome_unchanged(
+@pytest.mark.parametrize("_wrk_id", [0], ids=["WRK-27"])
+def test_WRK_27_scope_check_raising_recycles_unhealthy_outcome_unchanged(_wrk_id,
     monkeypatch, caplog
 ) -> None:
     clock = _FakeClock()
@@ -4091,7 +4172,8 @@ def test_WRK_27_scope_check_raising_recycles_unhealthy_outcome_unchanged(
     assert _released_reasons(caplog) == ["unhealthy", "stop"]
 
 
-def test_WRK_27_scope_check_fatal_signal_propagates_and_exits_scope_once(
+@pytest.mark.parametrize("_wrk_id", [0], ids=["WRK-27"])
+def test_WRK_27_scope_check_fatal_signal_propagates_and_exits_scope_once(_wrk_id,
     monkeypatch, caplog
 ) -> None:
     clock = _FakeClock()
@@ -4154,7 +4236,8 @@ def _nested_mutation_step(
     return MutatingStep("step", 1)
 
 
-def test_WRK_28_recycled_scope_objects_never_reach_later_item(monkeypatch) -> None:
+@pytest.mark.parametrize("_wrk_id", [0], ids=["WRK-28"])
+def test_WRK_28_recycled_scope_objects_never_reach_later_item(_wrk_id, monkeypatch) -> None:
     clock = _FakeClock()
     inner = FakeRemoteQueue()
     queue = NoProbeQueue(inner, clock=clock)
@@ -4195,7 +4278,8 @@ def test_WRK_28_recycled_scope_objects_never_reach_later_item(monkeypatch) -> No
     assert has_new_key == [False, False]
 
 
-def test_WRK_28_idle_released_scope_objects_never_reach_later_item(
+@pytest.mark.parametrize("_wrk_id", [0], ids=["WRK-28"])
+def test_WRK_28_idle_released_scope_objects_never_reach_later_item(_wrk_id,
     monkeypatch, caplog
 ) -> None:
     clock = _FakeClock()
@@ -4260,7 +4344,8 @@ def _precedence_queue(clock, items):
     return inner, NoProbeQueue(inner, clock=clock)
 
 
-def test_WRK_27_unhealthy_beats_items_failures_and_age_on_failed_settle(
+@pytest.mark.parametrize("_wrk_id", [0], ids=["WRK-27"])
+def test_WRK_27_unhealthy_beats_items_failures_and_age_on_failed_settle(_wrk_id,
     monkeypatch, caplog
 ) -> None:
     clock = _FakeClock()
@@ -4327,7 +4412,8 @@ def test_WRK_27_unhealthy_beats_items_failures_and_age_on_failed_settle(
     assert len(unhealthy) == 2
 
 
-def test_WRK_24_items_beats_failures_and_age_on_failed_settle(monkeypatch, caplog) -> None:
+@pytest.mark.parametrize("_wrk_id", [0], ids=["WRK-24"])
+def test_WRK_24_items_beats_failures_and_age_on_failed_settle(_wrk_id, monkeypatch, caplog) -> None:
     clock = _FakeClock()
     monkeypatch.setattr(worker_module, "_monotonic", clock.monotonic)
     items = [
@@ -4378,7 +4464,8 @@ def test_WRK_24_items_beats_failures_and_age_on_failed_settle(monkeypatch, caplo
     assert summary.completed == 1
 
 
-def test_WRK_26_failures_beats_age_on_failed_settle(monkeypatch, caplog) -> None:
+@pytest.mark.parametrize("_wrk_id", [0], ids=["WRK-26"])
+def test_WRK_26_failures_beats_age_on_failed_settle(_wrk_id, monkeypatch, caplog) -> None:
     clock = _FakeClock()
     monkeypatch.setattr(worker_module, "_monotonic", clock.monotonic)
     items = [
@@ -4425,7 +4512,8 @@ def test_WRK_26_failures_beats_age_on_failed_settle(monkeypatch, caplog) -> None
     assert summary.completed == 1
 
 
-def test_WRK_25_age_recycles_at_exact_boundary_but_not_before(monkeypatch, caplog) -> None:
+@pytest.mark.parametrize("_wrk_id", [0], ids=["WRK-25"])
+def test_WRK_25_age_recycles_at_exact_boundary_but_not_before(_wrk_id, monkeypatch, caplog) -> None:
     clock = _FakeClock()
     monkeypatch.setattr(worker_module, "_monotonic", clock.monotonic)
     items = [
@@ -4472,7 +4560,8 @@ def test_WRK_25_age_recycles_at_exact_boundary_but_not_before(monkeypatch, caplo
     assert summary.completed == 3
 
 
-def test_WRK_26_failure_streak_forgotten_after_recycle(monkeypatch, caplog) -> None:
+@pytest.mark.parametrize("_wrk_id", [0], ids=["WRK-26"])
+def test_WRK_26_failure_streak_forgotten_after_recycle(_wrk_id, monkeypatch, caplog) -> None:
     clock = _FakeClock()
     monkeypatch.setattr(worker_module, "_monotonic", clock.monotonic)
     items = [QueueItem(reference=f"item-{index}", payload={}) for index in range(4)]
@@ -4523,7 +4612,8 @@ def test_WRK_26_failure_streak_forgotten_after_recycle(monkeypatch, caplog) -> N
     assert summary.completed == 1
 
 
-def test_WRK_24_recycle_on_final_item_has_no_trailing_stop_release(
+@pytest.mark.parametrize("_wrk_id", [0], ids=["WRK-24"])
+def test_WRK_24_recycle_on_final_item_has_no_trailing_stop_release(_wrk_id,
     monkeypatch, caplog
 ) -> None:
     clock = _FakeClock()
@@ -4559,7 +4649,8 @@ def test_WRK_24_recycle_on_final_item_has_no_trailing_stop_release(
     assert summary.stop_reason is QueueWorkerStopReason.MAX_ITEMS
 
 
-def test_WRK_27_scope_check_truthiness_contract(monkeypatch, caplog) -> None:
+@pytest.mark.parametrize("_wrk_id", [0], ids=["WRK-27"])
+def test_WRK_27_scope_check_truthiness_contract(_wrk_id, monkeypatch, caplog) -> None:
     clock = _FakeClock()
     monkeypatch.setattr(worker_module, "_monotonic", clock.monotonic)
     items = [QueueItem(reference=f"item-{index}", payload={}) for index in range(3)]
@@ -4598,7 +4689,8 @@ def test_WRK_27_scope_check_truthiness_contract(monkeypatch, caplog) -> None:
     assert summary.completed == 3
 
 
-def test_WRK_19_noncallable_scope_check_rejected_with_factory(tmp_path) -> None:
+@pytest.mark.parametrize("_wrk_id", [0], ids=["WRK-19"])
+def test_WRK_19_noncallable_scope_check_rejected_with_factory(_wrk_id, tmp_path) -> None:
     queue = _sqlite_queue(tmp_path)
     finishes: list[QueueWorkerSummary] = []
 
@@ -4663,7 +4755,8 @@ def _recording_build(builds: list[str]):
     return build_transaction
 
 
-def test_WRK_30_factory_raises_fails_item_for_retry_and_propagates(tmp_path) -> None:
+@pytest.mark.parametrize("_wrk_id", [0], ids=["WRK-30"])
+def test_WRK_30_factory_raises_fails_item_for_retry_and_propagates(_wrk_id, tmp_path) -> None:
     queue = _sqlite_queue(tmp_path)
     item = QueueItem(reference="factory-raises", payload={})
     queue.add(item)
@@ -4705,7 +4798,8 @@ def test_WRK_30_factory_raises_fails_item_for_retry_and_propagates(tmp_path) -> 
     assert stored.retry_count == 1
 
 
-def test_WRK_30_enter_raises_fails_item_for_retry_without_exit(tmp_path) -> None:
+@pytest.mark.parametrize("_wrk_id", [0], ids=["WRK-30"])
+def test_WRK_30_enter_raises_fails_item_for_retry_without_exit(_wrk_id, tmp_path) -> None:
     queue = _sqlite_queue(tmp_path)
     item = QueueItem(reference="enter-raises", payload={})
     queue.add(item)
@@ -4738,7 +4832,8 @@ def test_WRK_30_enter_raises_fails_item_for_retry_without_exit(tmp_path) -> None
     assert stored.retry_count == 1
 
 
-def test_WRK_30_entry_failure_with_lease_lost_during_fail_makes_no_transition(
+@pytest.mark.parametrize("_wrk_id", [0], ids=["WRK-30"])
+def test_WRK_30_entry_failure_with_lease_lost_during_fail_makes_no_transition(_wrk_id,
     tmp_path, caplog
 ) -> None:
     queue = _sqlite_queue(tmp_path)
@@ -4800,7 +4895,8 @@ def test_WRK_30_entry_failure_with_lease_lost_during_fail_makes_no_transition(
     assert "continuing with the next claim" in lost_records[0].getMessage()
 
 
-def test_WRK_31_idle_release_raises_propagates_once_without_further_claim(
+@pytest.mark.parametrize("_wrk_id", [0], ids=["WRK-31"])
+def test_WRK_31_idle_release_raises_propagates_once_without_further_claim(_wrk_id,
     tmp_path, monkeypatch, caplog
 ) -> None:
     clock = _FakeClock()
@@ -4861,7 +4957,8 @@ def test_WRK_31_idle_release_raises_propagates_once_without_further_claim(
     assert _released_records(caplog, "error") == []
 
 
-def test_WRK_31_recycle_release_raises_propagates_once_and_settles_unchanged(
+@pytest.mark.parametrize("_wrk_id", [0], ids=["WRK-31"])
+def test_WRK_31_recycle_release_raises_propagates_once_and_settles_unchanged(_wrk_id,
     tmp_path, caplog
 ) -> None:
     queue = _sqlite_queue(tmp_path)
@@ -4909,7 +5006,8 @@ def test_WRK_31_recycle_release_raises_propagates_once_and_settles_unchanged(
     assert _released_records(caplog, "error") == []
 
 
-def test_WRK_33_loop_logs_late_renewal_at_capped_threshold(tmp_path, monkeypatch, caplog) -> None:
+@pytest.mark.parametrize("_wrk_id", [0], ids=["WRK-33"])
+def test_WRK_33_loop_logs_late_renewal_at_capped_threshold(_wrk_id, tmp_path, monkeypatch, caplog) -> None:
     # lease_timeout=3 gives a real 1s renewal interval; the capped
     # threshold is min(2*1.0, 3/2) = 1.5. Scripted per-renewal gaps (exact
     # binary quarters so cumulative float sums stay exact):
@@ -4986,7 +5084,8 @@ def test_WRK_33_loop_logs_late_renewal_at_capped_threshold(tmp_path, monkeypatch
     assert 3.5 <= elapsed < 20
 
 
-def test_WRK_33_worker_logs_late_renewal_and_skips_on_time_renewal(
+@pytest.mark.parametrize("_wrk_id", [0], ids=["WRK-33"])
+def test_WRK_33_worker_logs_late_renewal_and_skips_on_time_renewal(_wrk_id,
     tmp_path, monkeypatch, caplog
 ) -> None:
     counter = [0.0]
@@ -5064,7 +5163,8 @@ def test_WRK_33_worker_logs_late_renewal_and_skips_on_time_renewal(
     assert 0.1 <= elapsed < 5
 
 
-def test_WRK_30_fatal_factory_failure_leaves_item_claimed(tmp_path) -> None:
+@pytest.mark.parametrize("_wrk_id", [0], ids=["WRK-30"])
+def test_WRK_30_fatal_factory_failure_leaves_item_claimed(_wrk_id, tmp_path) -> None:
     queue = _sqlite_queue(tmp_path)
     item = QueueItem(reference="fatal-entry", payload={})
     queue.add(item)
@@ -5103,7 +5203,8 @@ class _FatalMemoryError(MemoryError):
     pass
 
 
-def test_WRK_30_fatal_enter_failure_leaves_item_claimed_without_exit(tmp_path) -> None:
+@pytest.mark.parametrize("_wrk_id", [0], ids=["WRK-30"])
+def test_WRK_30_fatal_enter_failure_leaves_item_claimed_without_exit(_wrk_id, tmp_path) -> None:
     queue = _sqlite_queue(tmp_path)
     item = QueueItem(reference="fatal-enter", payload={})
     queue.add(item)
@@ -5142,7 +5243,8 @@ def test_WRK_30_fatal_enter_failure_leaves_item_claimed_without_exit(tmp_path) -
     assert stored.retry_count == 0
 
 
-def test_WRK_30_entry_validation_error_still_fails_for_retry(tmp_path) -> None:
+@pytest.mark.parametrize("_wrk_id", [0], ids=["WRK-30"])
+def test_WRK_30_entry_validation_error_still_fails_for_retry(_wrk_id, tmp_path) -> None:
     from rpacore.exceptions import ExecutionValidationError
 
     queue = _sqlite_queue(tmp_path)
@@ -5178,7 +5280,8 @@ def test_WRK_30_entry_validation_error_still_fails_for_retry(tmp_path) -> None:
     assert stored.retry_count == 1
 
 
-def test_WRK_30_entry_fail_transition_error_is_noted_not_masking(tmp_path) -> None:
+@pytest.mark.parametrize("_wrk_id", [0], ids=["WRK-30"])
+def test_WRK_30_entry_fail_transition_error_is_noted_not_masking(_wrk_id, tmp_path) -> None:
     entry_sentinel = RuntimeError("factory boom")
     transition_sentinel = sqlite3.OperationalError("db fail boom")
 
@@ -5215,7 +5318,8 @@ def test_WRK_30_entry_fail_transition_error_is_noted_not_masking(tmp_path) -> No
     assert stored is not None and stored.status is QueueStatus.IN_PROGRESS
 
 
-def test_WRK_31_stop_release_raises_propagates_once_and_keeps_outcome(tmp_path, caplog) -> None:
+@pytest.mark.parametrize("_wrk_id", [0], ids=["WRK-31"])
+def test_WRK_31_stop_release_raises_propagates_once_and_keeps_outcome(_wrk_id, tmp_path, caplog) -> None:
     queue = _sqlite_queue(tmp_path)
     item = QueueItem(reference="stop-release", payload={}, created_at=_T0)
     queue.add(item)
@@ -5264,7 +5368,8 @@ def test_WRK_31_stop_release_raises_propagates_once_and_keeps_outcome(tmp_path, 
     assert stored is not None and stored.status is QueueStatus.SUCCESSFUL
 
 
-def test_WRK_30_bad_yield_with_raising_exit_notes_cleanup_on_type_error(
+@pytest.mark.parametrize("_wrk_id", [0], ids=["WRK-30"])
+def test_WRK_30_bad_yield_with_raising_exit_notes_cleanup_on_type_error(_wrk_id,
     tmp_path, caplog
 ) -> None:
     queue = _sqlite_queue(tmp_path)
@@ -5316,7 +5421,8 @@ def test_WRK_30_bad_yield_with_raising_exit_notes_cleanup_on_type_error(
     assert stored.retry_count == 1
 
 
-def test_WRK_33_no_lease_timeout_provider_warns_with_null_lease(monkeypatch, caplog) -> None:
+@pytest.mark.parametrize("_wrk_id", [0], ids=["WRK-33"])
+def test_WRK_33_no_lease_timeout_provider_warns_with_null_lease(_wrk_id, monkeypatch, caplog) -> None:
     counter = [0.0]
 
     class NoLeaseQueue(FakeRemoteQueue):
@@ -5372,7 +5478,8 @@ def test_WRK_33_no_lease_timeout_provider_warns_with_null_lease(monkeypatch, cap
     assert getattr(late[0], "worker_id", None) == "wrk33-no-lease"
 
 
-def test_WRK_33_failing_renewal_produces_no_late_warning(monkeypatch, caplog) -> None:
+@pytest.mark.parametrize("_wrk_id", [0], ids=["WRK-33"])
+def test_WRK_33_failing_renewal_produces_no_late_warning(_wrk_id, monkeypatch, caplog) -> None:
     counter = [0.0]
 
     class FailingRenewalQueue(FakeRemoteQueue):
@@ -5428,7 +5535,8 @@ def test_WRK_33_failing_renewal_produces_no_late_warning(monkeypatch, caplog) ->
     assert summary.completed == 0
 
 
-def test_WRK_33_anchor_is_heartbeat_start_not_claim_time(tmp_path, monkeypatch, caplog) -> None:
+@pytest.mark.parametrize("_wrk_id", [0], ids=["WRK-33"])
+def test_WRK_33_anchor_is_heartbeat_start_not_claim_time(_wrk_id, tmp_path, monkeypatch, caplog) -> None:
     counter = [0.0]
 
     class AnchorQueue(SqliteQueue):

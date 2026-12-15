@@ -78,7 +78,8 @@ def _write_lock(queue: SqliteQueue):
 # WRK-09: read-only probes under another connection's BEGIN IMMEDIATE
 # ---------------------------------------------------------------------------
 
-def test_WRK_09_probes_answer_for_due_item_while_begin_immediate_held(tmp_path) -> None:
+@pytest.mark.parametrize("_wrk_id", [0], ids=["WRK-09"])
+def test_WRK_09_probes_answer_for_due_item_while_begin_immediate_held(_wrk_id, tmp_path) -> None:
     queue, clock = _make_queue(tmp_path)
     item = _add(queue, "due")
     before = _rows(queue)
@@ -92,7 +93,8 @@ def test_WRK_09_probes_answer_for_due_item_while_begin_immediate_held(tmp_path) 
     assert stored is not None and stored.status is QueueStatus.PENDING
 
 
-def test_WRK_09_probes_answer_for_delayed_item_while_begin_immediate_held(tmp_path) -> None:
+@pytest.mark.parametrize("_wrk_id", [0], ids=["WRK-09"])
+def test_WRK_09_probes_answer_for_delayed_item_while_begin_immediate_held(_wrk_id, tmp_path) -> None:
     queue, clock = _make_queue(tmp_path)
     future = _NOW + timedelta(hours=1)
     item = _add(queue, "delayed", available_at=future)
@@ -112,25 +114,29 @@ def test_WRK_09_probes_answer_for_delayed_item_while_begin_immediate_held(tmp_pa
 # WRK-10: has_due_item mirrors next_item's delivery conditions
 # ---------------------------------------------------------------------------
 
-def test_WRK_10_pending_with_no_available_at_is_due(tmp_path) -> None:
+@pytest.mark.parametrize("_wrk_id", [0], ids=["WRK-10"])
+def test_WRK_10_pending_with_no_available_at_is_due(_wrk_id, tmp_path) -> None:
     queue, clock = _make_queue(tmp_path)
     _add(queue, "due-null")
     assert queue.has_due_item() is True
 
 
-def test_WRK_10_pending_with_past_available_at_is_due(tmp_path) -> None:
+@pytest.mark.parametrize("_wrk_id", [0], ids=["WRK-10"])
+def test_WRK_10_pending_with_past_available_at_is_due(_wrk_id, tmp_path) -> None:
     queue, clock = _make_queue(tmp_path)
     _add(queue, "due-past", available_at=_NOW - timedelta(seconds=1))
     assert queue.has_due_item() is True
 
 
-def test_WRK_10_pending_with_future_available_at_is_not_due(tmp_path) -> None:
+@pytest.mark.parametrize("_wrk_id", [0], ids=["WRK-10"])
+def test_WRK_10_pending_with_future_available_at_is_not_due(_wrk_id, tmp_path) -> None:
     queue, clock = _make_queue(tmp_path)
     _add(queue, "future", available_at=_NOW + timedelta(seconds=1))
     assert queue.has_due_item() is False
 
 
-def test_WRK_10_stale_in_progress_with_zero_retry_delay_is_due(tmp_path) -> None:
+@pytest.mark.parametrize("_wrk_id", [0], ids=["WRK-10"])
+def test_WRK_10_stale_in_progress_with_zero_retry_delay_is_due(_wrk_id, tmp_path) -> None:
     queue, clock = _make_queue(tmp_path, lease_timeout=30)
     claimed = _claimed(queue)
     # Exactly lease_timeout seconds elapsed: next_item's rule is "greater
@@ -150,7 +156,8 @@ def test_WRK_10_stale_in_progress_with_zero_retry_delay_is_due(tmp_path) -> None
     assert queue.has_due_item() is True
 
 
-def test_WRK_10_stale_in_progress_with_positive_retry_delay_is_not_due(tmp_path) -> None:
+@pytest.mark.parametrize("_wrk_id", [0], ids=["WRK-10"])
+def test_WRK_10_stale_in_progress_with_positive_retry_delay_is_not_due(_wrk_id, tmp_path) -> None:
     queue, clock = _make_queue(tmp_path, lease_timeout=30, retry_delay=5)
     claimed = _claimed(queue)
     _update(
@@ -165,7 +172,8 @@ def test_WRK_10_stale_in_progress_with_positive_retry_delay_is_not_due(tmp_path)
     assert queue.has_due_item() is True
 
 
-def test_WRK_10_stale_in_progress_with_budget_spent_is_not_due(tmp_path) -> None:
+@pytest.mark.parametrize("_wrk_id", [0], ids=["WRK-10"])
+def test_WRK_10_stale_in_progress_with_budget_spent_is_not_due(_wrk_id, tmp_path) -> None:
     queue, clock = _make_queue(tmp_path, lease_timeout=30, max_retries=2)
     claimed = _claimed(queue)
     _update(
@@ -178,13 +186,15 @@ def test_WRK_10_stale_in_progress_with_budget_spent_is_not_due(tmp_path) -> None
     assert queue.has_due_item() is False
 
 
-def test_WRK_10_fresh_in_progress_is_not_due(tmp_path) -> None:
+@pytest.mark.parametrize("_wrk_id", [0], ids=["WRK-10"])
+def test_WRK_10_fresh_in_progress_is_not_due(_wrk_id, tmp_path) -> None:
     queue, clock = _make_queue(tmp_path, lease_timeout=30)
     _claimed(queue)
     assert queue.has_due_item() is False
 
 
-def test_WRK_10_due_pending_with_corrupt_payload_is_still_due(tmp_path) -> None:
+@pytest.mark.parametrize("_wrk_id", [0], ids=["WRK-10"])
+def test_WRK_10_due_pending_with_corrupt_payload_is_still_due(_wrk_id, tmp_path) -> None:
     queue, clock = _make_queue(tmp_path)
     item = _add(queue, "corrupt-payload")
     _update(queue, "UPDATE queue_items SET payload = ? WHERE id = ?", ("not json {", item.id))
@@ -198,12 +208,14 @@ def test_WRK_10_due_pending_with_corrupt_payload_is_still_due(tmp_path) -> None:
 # WRK-11: next_due_at earliest candidate
 # ---------------------------------------------------------------------------
 
-def test_WRK_11_no_items_returns_none(tmp_path) -> None:
+@pytest.mark.parametrize("_wrk_id", [0], ids=["WRK-11"])
+def test_WRK_11_no_items_returns_none(_wrk_id, tmp_path) -> None:
     queue, clock = _make_queue(tmp_path)
     assert queue.next_due_at() is None
 
 
-def test_WRK_11_due_item_returns_queue_clock_now(tmp_path) -> None:
+@pytest.mark.parametrize("_wrk_id", [0], ids=["WRK-11"])
+def test_WRK_11_due_item_returns_queue_clock_now(_wrk_id, tmp_path) -> None:
     now = datetime(2026, 7, 27, 12, 0, 0, 123456, tzinfo=timezone.utc)
     queue, clock = _make_queue(tmp_path, now=now)
     _add(queue, "due")
@@ -212,7 +224,8 @@ def test_WRK_11_due_item_returns_queue_clock_now(tmp_path) -> None:
     assert result is not None and result.tzinfo == timezone.utc
 
 
-def test_WRK_11_delayed_pending_returns_its_available_at(tmp_path) -> None:
+@pytest.mark.parametrize("_wrk_id", [0], ids=["WRK-11"])
+def test_WRK_11_delayed_pending_returns_its_available_at(_wrk_id, tmp_path) -> None:
     queue, clock = _make_queue(tmp_path)
     future = _NOW + timedelta(hours=2, microseconds=123456)
     _add(queue, "delayed", available_at=future)
@@ -221,7 +234,8 @@ def test_WRK_11_delayed_pending_returns_its_available_at(tmp_path) -> None:
     assert result is not None and result.tzinfo == timezone.utc
 
 
-def test_WRK_11_claimed_item_returns_reclaim_moment_before_it(tmp_path) -> None:
+@pytest.mark.parametrize("_wrk_id", [0], ids=["WRK-11"])
+def test_WRK_11_claimed_item_returns_reclaim_moment_before_it(_wrk_id, tmp_path) -> None:
     queue, clock = _make_queue(tmp_path, lease_timeout=60)
     _claimed(queue)  # claimed_at == _NOW
     clock.now = _NOW + timedelta(seconds=10)
@@ -230,7 +244,8 @@ def test_WRK_11_claimed_item_returns_reclaim_moment_before_it(tmp_path) -> None:
     assert result is not None and result.tzinfo == timezone.utc
 
 
-def test_WRK_11_reclaim_moment_floors_claimed_at_to_whole_seconds(tmp_path) -> None:
+@pytest.mark.parametrize("_wrk_id", [0], ids=["WRK-11"])
+def test_WRK_11_reclaim_moment_floors_claimed_at_to_whole_seconds(_wrk_id, tmp_path) -> None:
     claimed_at = datetime(2026, 7, 27, 12, 0, 0, 987654, tzinfo=timezone.utc)
     queue, clock = _make_queue(tmp_path, now=claimed_at, lease_timeout=30)
     _claimed(queue)
@@ -240,7 +255,8 @@ def test_WRK_11_reclaim_moment_floors_claimed_at_to_whole_seconds(tmp_path) -> N
     assert queue.next_due_at() == datetime(2026, 7, 27, 12, 0, 31, tzinfo=timezone.utc)
 
 
-def test_WRK_11_claimed_at_without_microseconds(tmp_path) -> None:
+@pytest.mark.parametrize("_wrk_id", [0], ids=["WRK-11"])
+def test_WRK_11_claimed_at_without_microseconds(_wrk_id, tmp_path) -> None:
     queue, clock = _make_queue(tmp_path, lease_timeout=30)
     claimed = _claimed(queue)
     _update(
@@ -252,7 +268,8 @@ def test_WRK_11_claimed_at_without_microseconds(tmp_path) -> None:
     assert queue.next_due_at() == _NOW + timedelta(seconds=31)
 
 
-def test_WRK_11_renew_lease_moves_reclaim_moment(tmp_path) -> None:
+@pytest.mark.parametrize("_wrk_id", [0], ids=["WRK-11"])
+def test_WRK_11_renew_lease_moves_reclaim_moment(_wrk_id, tmp_path) -> None:
     queue, clock = _make_queue(tmp_path, lease_timeout=30)
     claimed = _claimed(queue)  # claimed_at == _NOW
     assert queue.next_due_at() == _NOW + timedelta(seconds=31)
@@ -264,7 +281,8 @@ def test_WRK_11_renew_lease_moves_reclaim_moment(tmp_path) -> None:
     assert queue.next_due_at() == _NOW + timedelta(seconds=41)
 
 
-def test_WRK_11_unreadable_claimed_at_is_ignored(tmp_path) -> None:
+@pytest.mark.parametrize("_wrk_id", [0], ids=["WRK-11"])
+def test_WRK_11_unreadable_claimed_at_is_ignored(_wrk_id, tmp_path) -> None:
     queue, clock = _make_queue(tmp_path, lease_timeout=30)
     claimed = _claimed(queue)
     _update(
@@ -279,14 +297,16 @@ def test_WRK_11_unreadable_claimed_at_is_ignored(tmp_path) -> None:
     assert queue.next_due_at() == future
 
 
-def test_WRK_11_null_claimed_at_is_not_a_candidate(tmp_path) -> None:
+@pytest.mark.parametrize("_wrk_id", [0], ids=["WRK-11"])
+def test_WRK_11_null_claimed_at_is_not_a_candidate(_wrk_id, tmp_path) -> None:
     queue, clock = _make_queue(tmp_path)
     claimed = _claimed(queue)
     _update(queue, "UPDATE queue_items SET claimed_at = NULL WHERE id = ?", (claimed.id,))
     assert queue.next_due_at() is None
 
 
-def test_WRK_11_corrupt_pending_available_at_raises_naming_queue_available_at(tmp_path) -> None:
+@pytest.mark.parametrize("_wrk_id", [0], ids=["WRK-11"])
+def test_WRK_11_corrupt_pending_available_at_raises_naming_queue_available_at(_wrk_id, tmp_path) -> None:
     queue, clock = _make_queue(tmp_path)
     item = _add(queue, "corrupt-available", available_at=_NOW + timedelta(hours=1))
     # Non-canonical: no microseconds, so it is not its own canonical UTC text.
@@ -300,7 +320,8 @@ def test_WRK_11_corrupt_pending_available_at_raises_naming_queue_available_at(tm
     assert "queue.available_at" in str(exc_info.value)
 
 
-def test_WRK_11_earliest_of_delayed_pending_and_reclaim_wins(tmp_path) -> None:
+@pytest.mark.parametrize("_wrk_id", [0], ids=["WRK-11"])
+def test_WRK_11_earliest_of_delayed_pending_and_reclaim_wins(_wrk_id, tmp_path) -> None:
     queue, clock = _make_queue(tmp_path, lease_timeout=30)
     _claimed(queue)  # reclaim moment _NOW + 31s
     _add(queue, "delayed-late", available_at=_NOW + timedelta(hours=1))
@@ -310,7 +331,8 @@ def test_WRK_11_earliest_of_delayed_pending_and_reclaim_wins(tmp_path) -> None:
     assert queue.next_due_at() == _NOW + timedelta(seconds=10)
 
 
-def test_WRK_11_claimed_candidate_ignores_positive_retry_delay(tmp_path) -> None:
+@pytest.mark.parametrize("_wrk_id", [0], ids=["WRK-11"])
+def test_WRK_11_claimed_candidate_ignores_positive_retry_delay(_wrk_id, tmp_path) -> None:
     queue, clock = _make_queue(tmp_path, lease_timeout=30, retry_delay=5)
     claimed = _claimed(queue)  # claimed_at == _NOW
     clock.now = _NOW + timedelta(seconds=10)
@@ -335,7 +357,8 @@ def test_WRK_11_claimed_candidate_ignores_positive_retry_delay(tmp_path) -> None
     assert stored.retry_count == 0
 
 
-def test_WRK_11_claimed_candidate_ignores_spent_retry_budget(tmp_path) -> None:
+@pytest.mark.parametrize("_wrk_id", [0], ids=["WRK-11"])
+def test_WRK_11_claimed_candidate_ignores_spent_retry_budget(_wrk_id, tmp_path) -> None:
     queue, clock = _make_queue(tmp_path, lease_timeout=30, max_retries=2)
     claimed = _claimed(queue)
     _update(queue, "UPDATE queue_items SET retry_count = 2 WHERE id = ?", (claimed.id,))
@@ -356,7 +379,8 @@ def test_WRK_11_claimed_candidate_ignores_spent_retry_budget(tmp_path) -> None:
     assert stored.retry_count == 2
 
 
-def test_WRK_11_stale_branch_returns_exact_now_and_leaves_row(tmp_path) -> None:
+@pytest.mark.parametrize("_wrk_id", [0], ids=["WRK-11"])
+def test_WRK_11_stale_branch_returns_exact_now_and_leaves_row(_wrk_id, tmp_path) -> None:
     now = datetime(2026, 7, 27, 12, 0, 0, 123456, tzinfo=timezone.utc)
     queue, clock = _make_queue(tmp_path, now=now, lease_timeout=30)
     claimed = _claimed(queue)
@@ -375,7 +399,8 @@ def test_WRK_11_stale_branch_returns_exact_now_and_leaves_row(tmp_path) -> None:
     assert stored.retry_count == 0
 
 
-def test_WRK_11_due_row_short_circuits_corrupt_available_at(tmp_path) -> None:
+@pytest.mark.parametrize("_wrk_id", [0], ids=["WRK-11"])
+def test_WRK_11_due_row_short_circuits_corrupt_available_at(_wrk_id, tmp_path) -> None:
     queue, clock = _make_queue(tmp_path)
     corrupt = _add(queue, "corrupt", available_at=_NOW + timedelta(hours=1))
     _update(
@@ -394,7 +419,8 @@ def test_WRK_11_due_row_short_circuits_corrupt_available_at(tmp_path) -> None:
     assert queue.next_due_at() == _NOW
 
 
-def test_WRK_11_corrupt_available_at_raises_despite_claimed_candidate(tmp_path) -> None:
+@pytest.mark.parametrize("_wrk_id", [0], ids=["WRK-11"])
+def test_WRK_11_corrupt_available_at_raises_despite_claimed_candidate(_wrk_id, tmp_path) -> None:
     queue, clock = _make_queue(tmp_path, lease_timeout=30)
     _claimed(queue)  # reclaim candidate _NOW + 31s, nothing due
     corrupt = _add(queue, "corrupt", available_at=_NOW + timedelta(hours=1))
@@ -408,7 +434,8 @@ def test_WRK_11_corrupt_available_at_raises_despite_claimed_candidate(tmp_path) 
         queue.next_due_at()
 
 
-def test_WRK_10_pending_available_exactly_now_is_due(tmp_path) -> None:
+@pytest.mark.parametrize("_wrk_id", [0], ids=["WRK-10"])
+def test_WRK_10_pending_available_exactly_now_is_due(_wrk_id, tmp_path) -> None:
     queue, clock = _make_queue(tmp_path)
     _add(queue, "due-exact", available_at=_NOW)
     _add(queue, "delayed", available_at=_NOW + timedelta(hours=1))
@@ -417,7 +444,8 @@ def test_WRK_10_pending_available_exactly_now_is_due(tmp_path) -> None:
     assert queue.next_due_at() == _NOW
 
 
-def test_WRK_11_unreadable_claimed_at_does_not_shadow_readable_one(tmp_path) -> None:
+@pytest.mark.parametrize("_wrk_id", [0], ids=["WRK-11"])
+def test_WRK_11_unreadable_claimed_at_does_not_shadow_readable_one(_wrk_id, tmp_path) -> None:
     queue, clock = _make_queue(tmp_path, lease_timeout=30)
     first = _claimed(queue, "claimed-first")
     second = _claimed(queue, "claimed-second")
@@ -427,7 +455,8 @@ def test_WRK_11_unreadable_claimed_at_does_not_shadow_readable_one(tmp_path) -> 
     assert second.id != first.id
 
 
-def test_WRK_11_earliest_of_two_claimed_reclaim_moments_wins(tmp_path) -> None:
+@pytest.mark.parametrize("_wrk_id", [0], ids=["WRK-11"])
+def test_WRK_11_earliest_of_two_claimed_reclaim_moments_wins(_wrk_id, tmp_path) -> None:
     queue, clock = _make_queue(tmp_path, lease_timeout=30)
     _claimed(queue, "claimed-later")
     later = _claimed(queue, "claimed-earlier")
@@ -440,7 +469,8 @@ def test_WRK_11_earliest_of_two_claimed_reclaim_moments_wins(tmp_path) -> None:
     assert queue.next_due_at() == _NOW + timedelta(seconds=21)
 
 
-def test_WRK_11_exact_lease_boundary_returns_next_second(tmp_path) -> None:
+@pytest.mark.parametrize("_wrk_id", [0], ids=["WRK-11"])
+def test_WRK_11_exact_lease_boundary_returns_next_second(_wrk_id, tmp_path) -> None:
     queue, clock = _make_queue(tmp_path, lease_timeout=30)
     claimed = _claimed(queue)
     _update(
@@ -456,7 +486,8 @@ def test_WRK_11_exact_lease_boundary_returns_next_second(tmp_path) -> None:
     assert queue.next_due_at() == _NOW + timedelta(seconds=1)
 
 
-def test_WRK_10_terminal_status_rows_are_never_due(tmp_path) -> None:
+@pytest.mark.parametrize("_wrk_id", [0], ids=["WRK-10"])
+def test_WRK_10_terminal_status_rows_are_never_due(_wrk_id, tmp_path) -> None:
     queue, clock = _make_queue(tmp_path, lease_timeout=30)
     done = _claimed(queue, "done")
     failed = _claimed(queue, "failed")
@@ -475,7 +506,8 @@ def test_WRK_10_terminal_status_rows_are_never_due(tmp_path) -> None:
     assert queue.next_due_at() is None
 
 
-def test_WRK_09_probes_refuse_future_schema_without_modifying_file(tmp_path) -> None:
+@pytest.mark.parametrize("_wrk_id", [0], ids=["WRK-09"])
+def test_WRK_09_probes_refuse_future_schema_without_modifying_file(_wrk_id, tmp_path) -> None:
     queue, clock = _make_queue(tmp_path)
     _add(queue, "due")
     _update(
@@ -493,7 +525,8 @@ def test_WRK_09_probes_refuse_future_schema_without_modifying_file(tmp_path) -> 
     assert db_path.read_bytes() == before
 
 
-def test_WRK_09_probes_refuse_wal_database(tmp_path) -> None:
+@pytest.mark.parametrize("_wrk_id", [0], ids=["WRK-09"])
+def test_WRK_09_probes_refuse_wal_database(_wrk_id, tmp_path) -> None:
     queue, clock = _make_queue(tmp_path)
     _add(queue, "due")
     conn = sqlite3.connect(queue.db_path)
@@ -513,7 +546,8 @@ def test_WRK_09_probes_refuse_wal_database(tmp_path) -> None:
 # WRK-12: SqliteQueue passes the conformance kit, probes included
 # ---------------------------------------------------------------------------
 
-def test_WRK_12_sqlite_queue_passes_kit_and_probe_cases_run(tmp_path) -> None:
+@pytest.mark.parametrize("_wrk_id", [0], ids=["WRK-12"])
+def test_WRK_12_sqlite_queue_passes_kit_and_probe_cases_run(_wrk_id, tmp_path) -> None:
     class _CountingQueue(SqliteQueue):
         def __init__(self, config) -> None:
             super().__init__(config)
