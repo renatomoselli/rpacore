@@ -5593,3 +5593,110 @@ def test_WRK_33_anchor_is_heartbeat_start_not_claim_time(_wrk_id, tmp_path, monk
     assert late == []
     assert summary.completed == 1
     assert queue.renew_calls >= 2
+
+
+# ---------------------------------------------------------------------------
+# Final fix pass: fatal scope_check, idle expiry at claim, fatal entry,
+# force-retry entry, transition masking, stop-release raising, bad yield
+# with raising exit, no-lease warning, failing renewal, heartbeat anchor
+# ---------------------------------------------------------------------------
+
+class _FatalMemoryError2(MemoryError):
+    pass
+
+
+def test_WRK_27_scope_check_memory_error_propagates_fatally(monkeypatch, caplog) -> None:
+    clock = _FakeClock()
+    monkeypatch.setattr(worker_module, "_monotonic", clock.monotonic)
+    inner = FakeRemoteQueue()
+    inner.add(QueueItem(reference="only", payload={}))
+    queue = NoProbeQueue(inner, clock=clock)
+    factory = _RecordingScopeFactory(monotonic=clock.monotonic)
+    sentinel = _FatalMemoryError2("health boom")
+
+    def scope_check(resources) -> bool:
+        raise sentinel
+
+    finishes: list[QueueWorkerSummary] = []
+    logger = logging.getLogger("test.worker.wrk27-memory")
+    with caplog.at_level(logging.INFO, logger=logger.name):
+        with pytest.raises(_FatalMemoryError2) as excinfo:
+            run_queue_worker(
+                queue=queue,
+                engine=Engine(),
+                build_transaction=_success_transaction,
+                config={},
+                credentials=_CREDS,
+                worker_id="wrk27-memory",
+                logger=logger,
+                on_finish=finishes.append,
+                resource_scope_factory=factory,
+                release_scope_after_idle=None,
+                scope_check=scope_check,
+                poll_interval=0.5,
+                max_poll_interval=0.5,
+            )
+
+    # MemoryError is a fatal signal: it propagates identical after the
+    # scope is exited once with it, instead of recycling as unhealthy.
+    assert excinfo.value is sentinel
+    assert len(finishes) == 1
+    assert finishes[0].completed == 1
+    assert factory.calls == 1
+    assert len(factory.enters[0].exits) == 1
+    exc_type, exc, _tb = factory.enters[0].exits[0]
+    assert exc_type is _FatalMemoryError2
+    assert exc is sentinel
+    assert _unhealthy_records(caplog) == []
+
+
+def test_WRK_23_idle_scope_released_before_claim_at_grace_instant(monkeypatch, caplog) -> None:
+    clock = _FakeClock()
+    monkeypatch.setattr(worker_module, "_monotonic", clock.monotonic)
+    inner = FakeRemoteQueue()
+    first = QueueItem(reference="first", payload={})
+    second = QueueItem(reference="second", payload={})
+    inner.add(first)
+    queue = NoProbeQueue(inner, clock=clock)
+    factory = _RecordingScopeFactory(monotonic=clock.monotonic)
+    indices: list[object] = []
+
+    class RecordingStep(Step):
+        def execute(self, ctx: ProcessContext) -> None:
+            indices.append(ctx.resources["scope_index"])
+
+    def add_second(fake_clock: _FakeClock) -> None:
+        if len(fake_clock.sleeps) == 1:
+            inner.add(second)
+
+    clock.on_sleep = add_second
+    stop_event = threading.Event()
+    clock.stop_event = stop_event
+    clock.stop_after_sleeps = 2
+    logger = logging.getLogger("test.worker.wrk23-claim-expiry")
+    with caplog.at_level(logging.INFO, logger=logger.name):
+        summary = run_queue_worker(
+            queue=queue,
+            engine=Engine(),
+            build_transaction=lambda queued: Transaction(
+                reference=queued.reference, steps=[RecordingStep("step", 1)]
+            ),
+            config={},
+            credentials=_CREDS,
+            worker_id="wrk23-claim-expiry",
+            logger=logger,
+            stop_event=stop_event,
+            resource_scope_factory=factory,
+            release_scope_after_idle=2.0,
+            poll_interval=30.0,
+            max_poll_interval=30.0,
+        )
+
+    # The single capped idle sleep lands exactly on the grace instant and
+    # the item added during it is claimed into a FRESH scope: the expired
+    # scope is released before the claim, not reused.
+    assert clock.sleeps[0] == 2.0
+    assert indices == [1, 2]
+    assert factory.calls == 2
+    assert _released_reasons(caplog) == ["idle", "stop"]
+    assert summary.processed == summary.completed == 2

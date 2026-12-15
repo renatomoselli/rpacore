@@ -510,6 +510,63 @@ def _run_items(
     return summary
 
 
+def _settle_scope_entry_failure(
+    queue: QueueProvider,
+    item: QueueItem,
+    *,
+    worker_id: str,
+    log: logging.Logger,
+    summary: QueueRunSummary,
+    heartbeat: _LeaseHeartbeat,
+    error: Exception,
+    retry_business_failures: bool,
+    lease_loss_stops: bool,
+) -> None:
+    """Fail a claimed item whose resource scope could not be entered.
+
+    The caller re-raises ``error`` afterwards. A heartbeat-confirmed lease
+    loss records the loss with no transition; a transition failure is noted
+    on the entry error instead of masking it; fatal signals propagate.
+    """
+    log.error(
+        "Unexpected error processing queue item",
+        extra={"event": "queue_item_error", "queue_item_id": item.id, "queue_reference": item.reference, "worker_id": worker_id},
+        exc_info=(type(error), error, error.__traceback__),
+    )
+    try:
+        heartbeat.raise_if_failed()
+    except QueueLeaseLostError as lost:
+        _record_lease_loss(log, item, worker_id, lost, summary, stopping=lease_loss_stops)
+        return
+    except _FATAL_SIGNALS:
+        raise
+    except Exception:
+        pass
+    try:
+        _fail_claimed_item(
+            queue,
+            item,
+            worker_id=worker_id,
+            log=log,
+            summary=summary,
+            heartbeat=heartbeat,
+            transaction=None,
+            ctx=None,
+            error=error,
+            outcome_error=error,
+            callback_failed=False,
+            sink_error=None,
+            retry_business_failures=retry_business_failures,
+            lease_loss_stops=lease_loss_stops,
+            force_retry=True,
+        )
+    except _FATAL_SIGNALS:
+        raise
+    except Exception as transition_error:
+        if transition_error is not error:
+            _add_cleanup_failure_note(error, "queue.fail", transition_error)
+
+
 def _run_one_claimed_item(
     queue: QueueProvider,
     engine: Engine,
@@ -545,45 +602,17 @@ def _run_one_claimed_item(
             except _FATAL_SIGNALS:
                 raise
             except Exception as error:
-                log.error(
-                    "Unexpected error processing queue item",
-                    extra={"event": "queue_item_error", "queue_item_id": item.id, "queue_reference": item.reference, "worker_id": worker_id},
-                    exc_info=(type(error), error, error.__traceback__),
+                _settle_scope_entry_failure(
+                    queue,
+                    item,
+                    worker_id=worker_id,
+                    log=log,
+                    summary=summary,
+                    heartbeat=heartbeat,
+                    error=error,
+                    retry_business_failures=retry_business_failures,
+                    lease_loss_stops=lease_loss_stops,
                 )
-                try:
-                    heartbeat.raise_if_failed()
-                except QueueLeaseLostError as lost:
-                    _record_lease_loss(
-                        log, item, worker_id, lost, summary, stopping=lease_loss_stops
-                    )
-                    raise error
-                except _FATAL_SIGNALS:
-                    raise
-                except Exception:
-                    pass
-                try:
-                    _fail_claimed_item(
-                        queue,
-                        item,
-                        worker_id=worker_id,
-                        log=log,
-                        summary=summary,
-                        heartbeat=heartbeat,
-                        transaction=None,
-                        ctx=None,
-                        error=error,
-                        outcome_error=error,
-                        callback_failed=False,
-                        sink_error=None,
-                        retry_business_failures=retry_business_failures,
-                        lease_loss_stops=lease_loss_stops,
-                        force_retry=True,
-                    )
-                except _FATAL_SIGNALS:
-                    raise
-                except Exception as transition_error:
-                    if transition_error is not error:
-                        _add_cleanup_failure_note(error, "queue.fail", transition_error)
                 raise error
         elif shared_resources is None:
             shared_resources = {}

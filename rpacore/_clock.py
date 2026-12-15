@@ -4,7 +4,15 @@ from __future__ import annotations
 
 import time
 from datetime import datetime, timezone
-from typing import Protocol, runtime_checkable
+from typing import Protocol, TypeGuard, runtime_checkable
+
+
+def _is_aware_datetime(value: object) -> TypeGuard[datetime]:
+    return (
+        isinstance(value, datetime)
+        and value.tzinfo is not None
+        and value.tzinfo.utcoffset(value) is not None
+    )
 
 
 @runtime_checkable

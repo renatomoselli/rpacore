@@ -12,12 +12,11 @@ import time
 from collections.abc import Iterable
 from contextlib import AbstractContextManager
 from dataclasses import dataclass
-from datetime import datetime
 from enum import StrEnum
 from types import TracebackType
 from typing import Callable
 
-from rpacore._clock import _Clock, _SYSTEM_CLOCK
+from rpacore._clock import _Clock, _SYSTEM_CLOCK, _is_aware_datetime
 from rpacore._kernel import _TransitionSinkError, _sink_exc_info
 from rpacore._sqlite_retry import is_transient_sqlite_lock
 from rpacore._validation import type_error, value_error
@@ -27,6 +26,7 @@ from rpacore.logger import get_logger
 from rpacore.notify import Notifier
 from rpacore.queue import QueueItem, QueueProvider
 from rpacore.runner import (
+    _FATAL_SIGNALS,
     QueueRunSummary,
     _add_cleanup_failure_note,
     _clock_for_queue,
@@ -44,6 +44,11 @@ from rpacore.transition import ExecutionTransition
 
 
 _monotonic = time.monotonic
+
+
+def _primary_error(error: BaseException) -> BaseException:
+    """The sink's original exception for a sink wrapper, else the error itself."""
+    return error.original if isinstance(error, _TransitionSinkError) else error
 
 
 def _positive_finite_real(key: str, value: object, *, allow_zero: bool = False) -> float:
@@ -181,11 +186,7 @@ class _Poller:
             raise
         if due_at is None:
             return self._backoff.next_wait()
-        if not (
-            isinstance(due_at, datetime)
-            and due_at.tzinfo is not None
-            and due_at.tzinfo.utcoffset(due_at) is not None
-        ):
+        if not _is_aware_datetime(due_at):
             raise TypeError(
                 "run_queue_worker: queue.next_due_at() must return "
                 "an aware datetime or None"
@@ -320,6 +321,21 @@ class _ScopeHolder:
     def note_activity(self) -> None:
         self._idle_since = None
 
+    def release_if_idle_expired(self) -> None:
+        """Release an idle-anchored scope whose grace elapsed before a claim.
+
+        Unlike ``idle_poll`` this never anchors a new idle timestamp, so
+        back-to-back claims are unaffected.
+        """
+        if (
+            self._manager is None
+            or self._idle_since is None
+            or self._release_scope_after_idle is None
+        ):
+            return
+        if _monotonic() - self._idle_since >= self._release_scope_after_idle:
+            self.release("idle")
+
     def item_settled(self, completed: bool) -> str | None:
         if self._manager is None:
             return None
@@ -333,6 +349,8 @@ class _ScopeHolder:
             assert self._resources is not None
             try:
                 healthy = self._scope_check(dict(self._resources))
+            except _FATAL_SIGNALS:
+                raise
             except Exception as exc:
                 self._log.warning(
                     "Resource scope unhealthy: scope_check raised %s: %s",
@@ -386,13 +404,12 @@ class _ScopeHolder:
         if manager is None:
             return
         resources = resources or {}
+        primary = _primary_error(error)
         if isinstance(error, _TransitionSinkError):
-            primary: BaseException = error.original
             exc_info: tuple[type[BaseException], BaseException, TracebackType | None] = (
                 _sink_exc_info(error.original)
             )
         else:
-            primary = error
             exc_info = (type(error), error, error.__traceback__)
         try:
             manager.__exit__(*exc_info)
@@ -574,6 +591,7 @@ def run_queue_worker(
                 if wait_seconds is not None:
                     _idle(wait_seconds)
                     continue
+                holder.release_if_idle_expired()
                 poller.note_claim()
                 try:
                     item = _next_item_with_retries(
@@ -633,7 +651,7 @@ def run_queue_worker(
         except BaseException as error:
             holder.exit_with(error)
             if isinstance(error, _TransitionSinkError):
-                sink_error = error.original
+                sink_error = _primary_error(error)
             else:
                 raise
         # The one unwrap point: raised after the except clause, so the caller

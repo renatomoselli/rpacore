@@ -6,8 +6,9 @@ import uuid
 from collections.abc import Callable
 from dataclasses import dataclass
 from datetime import datetime, timezone
-from typing import Literal, NamedTuple, TypeGuard, TypeVar
+from typing import Literal, NamedTuple, TypeVar
 
+from rpacore._clock import _is_aware_datetime
 from rpacore.queue import (
     QueueAttemptOutcome,
     QueueItem,
@@ -548,14 +549,6 @@ def _case_due_probe_delayed_item(provider: QueueProvider) -> None:
 def _next_due_at(provider: QueueProvider) -> object:
     # next_due_at is optional and not part of the QueueProvider protocol.
     return getattr(provider, "next_due_at")()
-
-
-def _is_aware_datetime(value: object) -> TypeGuard[datetime]:
-    return (
-        isinstance(value, datetime)
-        and value.tzinfo is not None
-        and value.utcoffset() is not None
-    )
 
 
 def _case_due_time_empty_queue(provider: QueueProvider) -> None:
