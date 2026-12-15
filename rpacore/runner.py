@@ -10,7 +10,7 @@ import threading
 from collections.abc import Iterable
 from contextlib import AbstractContextManager
 from dataclasses import dataclass, field
-from typing import Callable
+from typing import Callable, TypeVar
 
 from rpacore._clock import _Clock, _SYSTEM_CLOCK
 from rpacore._definition import validate_definition_identity
@@ -119,6 +119,9 @@ class QueueRunSummary:
     terminal_failed: int = field(default=0)
     lease_lost: int = field(default=0)
     transition_unknown: int = field(default=0)
+
+
+_SummaryT = TypeVar("_SummaryT", bound=QueueRunSummary)
 
 
 def run_queue_loop(
@@ -241,26 +244,17 @@ def run_queue_loop(
 
     try:
         try:
-            fields_tuple = _validate_transition_args(
-                transition_sink, transition_state_fields
+            fields_tuple = _prepare_queue_run(
+                queue,
+                transaction_db_path=transaction_db_path,
+                transition_sink=transition_sink,
+                transition_state_fields=transition_state_fields,
+                log=log,
+                worker_id=worker_id,
+                stop_event=stop_event,
             )
-            if transaction_db_path is not None:
-                _require_checkpoint_provider(queue)
-                try:
-                    _run_preparation_with_retries(
-                        lambda: _prepare_transaction_database(transaction_db_path),
-                        max_attempts=_TRANSACTION_PREPARE_ATTEMPTS,
-                        delay_seconds=_TRANSACTION_PREPARE_RETRY_DELAY_SECONDS,
-                        clock=_clock_for_queue(queue),
-                        log_source=lambda: log,
-                        event="transaction_prepare_retry",
-                        operation="prepare_transaction_database",
-                        worker_id=worker_id,
-                        queue_item_id="",
-                        should_stop=stop_event.is_set if stop_event is not None else None,
-                    )
-                except _PreparationStopped:
-                    return summary
+            if fields_tuple is None:
+                return summary
             shared_resources: dict[str, object] = {}
             if resource_scope is None:
                 return _run_items(
@@ -351,42 +345,99 @@ def run_queue_loop(
         run_error = error
         raise
     finally:
+        _finish_queue_run(
+            on_finish=on_finish,
+            summary=summary,
+            run_error=run_error,
+            log=log,
+            worker_id=worker_id,
+        )
+
+
+def _prepare_queue_run(
+    queue: QueueProvider,
+    *,
+    transaction_db_path: str | None,
+    transition_sink: Callable[[ExecutionTransition], None] | None,
+    transition_state_fields: Iterable[str],
+    log: logging.Logger,
+    worker_id: str,
+    stop_event: threading.Event | None,
+) -> tuple[str, ...] | None:
+    fields_tuple = _validate_transition_args(transition_sink, transition_state_fields)
+    if transaction_db_path is not None:
+        _require_checkpoint_provider(queue)
         try:
-            if on_finish is not None:
-                try:
-                    on_finish(summary)
-                except _FATAL_SIGNALS as cleanup_error:
-                    if isinstance(run_error, _FATAL_SIGNALS):
-                        _add_cleanup_failure_note(run_error, "on_finish", cleanup_error)
-                    else:
-                        raise
-                except Exception:
-                    summary.lifecycle_errors += 1
-                    log.exception(
-                        "on_finish callback raised during lifecycle cleanup",
-                        extra={"event": "on_finish_error", "worker_id": worker_id},
-                    )
-        except BaseException as error:
-            run_error = error
-            raise
-        finally:
-            log.log(
-                logging.ERROR if run_error is not None else logging.INFO,
-                "Queue run aborted" if run_error is not None else "Queue run completed",
-                extra={
-                    "event": "queue_run_aborted" if run_error is not None else "queue_run_completed",
-                    "worker_id": worker_id,
-                    "processed": summary.processed,
-                    "completed": summary.completed,
-                    "failed": summary.failed,
-                    "retry_scheduled": summary.retry_scheduled,
-                    "terminal_failed": summary.terminal_failed,
-                    "lease_lost": summary.lease_lost,
-                    "transition_unknown": summary.transition_unknown,
-                },
-                exc_info=(type(run_error), run_error, run_error.__traceback__)
-                if run_error is not None else None,
+            _run_preparation_with_retries(
+                lambda: _prepare_transaction_database(transaction_db_path),
+                max_attempts=_TRANSACTION_PREPARE_ATTEMPTS,
+                delay_seconds=_TRANSACTION_PREPARE_RETRY_DELAY_SECONDS,
+                clock=_clock_for_queue(queue),
+                log_source=lambda: log,
+                event="transaction_prepare_retry",
+                operation="prepare_transaction_database",
+                worker_id=worker_id,
+                queue_item_id="",
+                should_stop=stop_event.is_set if stop_event is not None else None,
             )
+        except _PreparationStopped:
+            return None
+    return fields_tuple
+
+
+def _finish_queue_run(
+    *,
+    on_finish: Callable[[_SummaryT], None] | None,
+    summary: _SummaryT,
+    run_error: BaseException | None,
+    log: logging.Logger,
+    worker_id: str,
+    extra: dict[str, object] | None = None,
+) -> None:
+    try:
+        if on_finish is not None:
+            try:
+                on_finish(summary)
+            except _FATAL_SIGNALS as cleanup_error:
+                if isinstance(run_error, _FATAL_SIGNALS):
+                    _add_cleanup_failure_note(run_error, "on_finish", cleanup_error)
+                else:
+                    raise
+            except Exception:
+                summary.lifecycle_errors += 1
+                log.exception(
+                    "on_finish callback raised during lifecycle cleanup",
+                    extra={"event": "on_finish_error", "worker_id": worker_id},
+                )
+    except BaseException as error:
+        run_error = error
+        raise
+    finally:
+        log.log(
+            logging.ERROR if run_error is not None else logging.INFO,
+            "Queue run aborted" if run_error is not None else "Queue run completed",
+            extra={
+                "event": "queue_run_aborted" if run_error is not None else "queue_run_completed",
+                "worker_id": worker_id,
+                "processed": summary.processed,
+                "completed": summary.completed,
+                "failed": summary.failed,
+                "retry_scheduled": summary.retry_scheduled,
+                "terminal_failed": summary.terminal_failed,
+                "lease_lost": summary.lease_lost,
+                "transition_unknown": summary.transition_unknown,
+                **(extra or {}),
+            },
+            exc_info=(type(run_error), run_error, run_error.__traceback__)
+            if run_error is not None else None,
+        )
+
+
+def _uses_builtin_claim(queue: QueueProvider) -> bool:
+    return (
+        isinstance(queue, SqliteQueue)
+        and getattr(queue.next_item, "__func__", None) is SqliteQueue.next_item
+    )
 
 
 def _add_cleanup_failure_note(
@@ -426,39 +477,80 @@ def _run_items(
         if item is None:
             break
 
-        summary.processed += 1
-        log.info(
-            "Processing queue item",
-            extra={"event": "queue_item_start", "queue_item_id": item.id, "queue_reference": item.reference, "worker_id": worker_id},
+        should_continue = _run_one_claimed_item(
+            queue,
+            engine,
+            build_transaction,
+            config,
+            credentials,
+            item,
+            worker_id=worker_id,
+            notifiers=notifiers,
+            log=log,
+            after_item=after_item,
+            retry_business_failures=retry_business_failures,
+            transaction_db_path=transaction_db_path,
+            shared_resources=shared_resources,
+            summary=summary,
+            transition_sink=transition_sink,
+            transition_state_fields=transition_state_fields,
         )
-        heartbeat = _start_lease_heartbeat(queue, item, worker_id=worker_id, log=log)
-        try:
-            should_continue = _run_claimed_item(
-                queue=queue,
-                engine=engine,
-                build_transaction=build_transaction,
-                config=config,
-                credentials=credentials,
-                item=item,
-                worker_id=worker_id,
-                notifiers=notifiers,
-                log=log,
-                after_item=after_item,
-                retry_business_failures=retry_business_failures,
-                transaction_db_path=transaction_db_path,
-                shared_resources=shared_resources,
-                summary=summary,
-                heartbeat=heartbeat,
-                transition_sink=transition_sink,
-                transition_state_fields=transition_state_fields,
-            )
-        finally:
-            _stop_lease_heartbeat_preserving_error(heartbeat)
-
         if not should_continue:
             break
 
     return summary
+
+
+def _run_one_claimed_item(
+    queue: QueueProvider,
+    engine: Engine,
+    build_transaction: Callable[[QueueItem], Transaction],
+    config: dict[str, object],
+    credentials: CredentialProvider,
+    item: QueueItem,
+    *,
+    worker_id: str,
+    notifiers: list[Notifier],
+    log: logging.Logger,
+    after_item: Callable[[QueueItem, Transaction | None, Exception | None], None] | None,
+    retry_business_failures: bool,
+    transaction_db_path: str | None,
+    shared_resources: dict[str, object],
+    summary: QueueRunSummary,
+    transition_sink: Callable[[ExecutionTransition], None] | None,
+    transition_state_fields: tuple[str, ...],
+    lease_loss_stops: bool = True,
+) -> bool:
+    """Run one claimed item under its lease heartbeat; return whether to continue."""
+    summary.processed += 1
+    log.info(
+        "Processing queue item",
+        extra={"event": "queue_item_start", "queue_item_id": item.id, "queue_reference": item.reference, "worker_id": worker_id},
+    )
+    heartbeat = _start_lease_heartbeat(queue, item, worker_id=worker_id, log=log)
+    try:
+        return _run_claimed_item(
+            queue=queue,
+            engine=engine,
+            build_transaction=build_transaction,
+            config=config,
+            credentials=credentials,
+            item=item,
+            worker_id=worker_id,
+            notifiers=notifiers,
+            log=log,
+            after_item=after_item,
+            retry_business_failures=retry_business_failures,
+            transaction_db_path=transaction_db_path,
+            shared_resources=shared_resources,
+            summary=summary,
+            heartbeat=heartbeat,
+            transition_sink=transition_sink,
+            transition_state_fields=transition_state_fields,
+            lease_loss_stops=lease_loss_stops,
+        )
+    finally:
+        _stop_lease_heartbeat_preserving_error(heartbeat)
 
 
 def _next_item_with_retries(
@@ -470,10 +562,7 @@ def _next_item_with_retries(
 ) -> QueueItem | None:
     """Retry only the built-in claim, whose lock failures leave no new claim."""
     claim = queue.next_item
-    can_retry = (
-        isinstance(queue, SqliteQueue)
-        and getattr(claim, "__func__", None) is SqliteQueue.next_item
-    )
+    can_retry = _uses_builtin_claim(queue)
     for attempt in range(_CLAIM_ATTEMPTS):
         if stop_event is not None and stop_event.is_set():
             return None
@@ -516,6 +605,7 @@ def _run_claimed_item(
     heartbeat: _LeaseHeartbeat,
     transition_sink: Callable[[ExecutionTransition], None] | None,
     transition_state_fields: tuple[str, ...],
+    lease_loss_stops: bool = True,
 ) -> bool:
     """Process one claimed item; return whether the queue loop should continue."""
     with bind_log_context(
@@ -541,6 +631,7 @@ def _run_claimed_item(
             heartbeat=heartbeat,
             transition_sink=transition_sink,
             transition_state_fields=transition_state_fields,
+            lease_loss_stops=lease_loss_stops,
         )
 
 
@@ -563,6 +654,7 @@ def _run_claimed_item_with_context(
     heartbeat: _LeaseHeartbeat,
     transition_sink: Callable[[ExecutionTransition], None] | None,
     transition_state_fields: tuple[str, ...],
+    lease_loss_stops: bool = True,
 ) -> bool:
     """Process one claimed item with queue correlation bound."""
     transaction: Transaction | None = None
@@ -696,10 +788,9 @@ def _run_claimed_item_with_context(
 
     should_continue: bool
     if lease_lost:
-        summary.failed += 1
-        summary.lease_lost += 1
-        _log_lease_lost(log, item, worker_id, error)
-        should_continue = False
+        should_continue = _record_lease_loss(
+            log, item, worker_id, error, summary, stopping=lease_loss_stops
+        )
     elif originally_intended_complete:
         with heartbeat.operation_lock:
             transition_error = _complete_queue_item_with_retries(
@@ -709,10 +800,9 @@ def _run_claimed_item_with_context(
                 log=log,
             )
         if isinstance(transition_error, QueueLeaseLostError):
-            summary.failed += 1
-            summary.lease_lost += 1
-            _log_lease_lost(log, item, worker_id, transition_error)
-            should_continue = False
+            should_continue = _record_lease_loss(
+                log, item, worker_id, transition_error, summary, stopping=lease_loss_stops
+            )
         elif transition_error is not None:
             raise transition_error
         else:
@@ -739,6 +829,7 @@ def _run_claimed_item_with_context(
             callback_failed=callback_failed,
             sink_error=sink_error,
             retry_business_failures=retry_business_failures,
+            lease_loss_stops=lease_loss_stops,
         )
     if sink_error is not None:
         # The item is settled (or its lease is lost); now stop the worker.
@@ -761,6 +852,7 @@ def _fail_claimed_item(
     callback_failed: bool,
     sink_error: Exception | None,
     retry_business_failures: bool,
+    lease_loss_stops: bool = True,
 ) -> bool:
     """Fail the claimed item for retry or terminally; return whether to continue."""
     if sink_error is not None:
@@ -788,10 +880,9 @@ def _fail_claimed_item(
             log=log,
         )
     if isinstance(transition_error, QueueLeaseLostError):
-        summary.failed += 1
-        summary.lease_lost += 1
-        _log_lease_lost(log, item, worker_id, transition_error)
-        return False
+        return _record_lease_loss(
+            log, item, worker_id, transition_error, summary, stopping=lease_loss_stops
+        )
     if transition_error is not None:
         if sink_error is not None:
             log.error(
@@ -1090,14 +1181,34 @@ def _fail_queue_item_with_retries(
     return None, RuntimeError("Queue fail transition exhausted without a result")
 
 
+def _record_lease_loss(
+    log: logging.Logger,
+    item: QueueItem,
+    worker_id: str,
+    error: Exception | None,
+    summary: QueueRunSummary,
+    *,
+    stopping: bool,
+) -> bool:
+    """Count and log one lost lease; return whether the caller may continue."""
+    summary.failed += 1
+    summary.lease_lost += 1
+    _log_lease_lost(log, item, worker_id, error, stopping=stopping)
+    return not stopping
+
+
 def _log_lease_lost(
     log: logging.Logger,
     item: QueueItem,
     worker_id: str,
     error: Exception | None,
+    *,
+    stopping: bool = True,
 ) -> None:
     log.error(
-        "Queue item lease lost; skipping final queue transition and stopping worker",
+        "Queue item lease lost; skipping final queue transition and stopping worker"
+        if stopping
+        else "Queue item lease lost; skipping final queue transition and continuing with the next claim",
         extra={
             "event": "queue_item_lease_lost",
             "queue_item_id": item.id,

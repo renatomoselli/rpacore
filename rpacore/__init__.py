@@ -45,6 +45,7 @@ from rpacore._queue_read import (
     query_queue_items,
     query_queue_poison_events,
 )
+from rpacore._worker import QueueWorkerStopReason, QueueWorkerSummary, run_queue_worker
 from rpacore.queue import (
     QueueAdminEvent,
     QueueAttempt,
@@ -96,6 +97,8 @@ __all__ = [
     "QueueProvider",
     "QueueRunSummary",
     "QueueStatus",
+    "QueueWorkerStopReason",
+    "QueueWorkerSummary",
     "ReportRecord",
     "RetryDisposition",
     "SqliteQueue",
@@ -140,6 +143,7 @@ __all__ = [
     "resolve_project_entrypoint",
     "resume_transaction",
     "run_queue_loop",
+    "run_queue_worker",
     "save_transaction",
     "serialize_transaction",
     "validate_config",

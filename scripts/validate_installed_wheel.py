@@ -35,7 +35,8 @@ _FROZEN_PUBLIC_EXPORTS = (
     "ProcessContext", "ProjectManifest", "QueueAdminEvent", "QueueAttempt",
     "QueueAttemptOutcome", "QueueItem", "QueueLeaseLostError", "QueuePage",
     "QueuePoisonEvent",
-    "QueueProvider", "QueueRunSummary", "QueueStatus", "ReportRecord",
+    "QueueProvider", "QueueRunSummary", "QueueStatus", "QueueWorkerStopReason",
+    "QueueWorkerSummary", "ReportRecord",
     "RetryDisposition", "SqliteQueue", "Status", "Step", "StepReport",
     "SystemException", "TRANSACTION_FORMAT_VERSION", "Transaction", "TransactionFenceError",
     "TransactionPage", "TransactionReport", "TransactionSummary", "WebhookNotifier",
@@ -46,7 +47,8 @@ _FROZEN_PUBLIC_EXPORTS = (
     "query_queue_items", "query_queue_poison_events", "query_transactions",
     "render_html", "render_json", "render_text", "require_config", "require_section",
     "resolve_config_path", "resolve_config_paths", "resolve_project_entrypoint",
-    "resume_transaction", "run_queue_loop", "save_transaction", "serialize_transaction",
+    "resume_transaction", "run_queue_loop", "run_queue_worker", "save_transaction",
+    "serialize_transaction",
     "validate_config",
 )
 

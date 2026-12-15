@@ -82,7 +82,7 @@ class TestPackageVersion:
         repo_root = Path(__file__).resolve().parents[1]
         attributes = (repo_root / ".gitattributes").read_text(encoding="utf-8").splitlines()
 
-        assert "* text=auto" in attributes
+        assert "* text=auto eol=lf" in attributes
         for binary_pattern in [
             "*.db binary",
             "*.gif binary",
@@ -177,6 +177,8 @@ class TestPackageVersion:
             "QueueProvider",
             "QueueRunSummary",
             "QueueStatus",
+            "QueueWorkerStopReason",
+            "QueueWorkerSummary",
             "ReportRecord",
             "RetryDisposition",
             "Step",
@@ -221,6 +223,7 @@ class TestPackageVersion:
             "resolve_project_entrypoint",
             "resume_transaction",
             "run_queue_loop",
+            "run_queue_worker",
             "save_transaction",
             "serialize_transaction",
             "validate_config",
