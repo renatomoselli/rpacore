@@ -83,17 +83,14 @@ _CAUSE_CHAIN_LIMIT = 16
 
 
 def _module_and_qualname(cls: type[BaseException]) -> tuple[str, str]:
-    try:
-        module = cls.__module__
-    except Exception:
-        module = "<unknown>"
-    if not isinstance(module, str):
-        module = "<unknown>"
-    try:
-        qualname = cls.__qualname__
-    except Exception:
-        qualname = "<unknown>"
-    return module, qualname
+    def _safe_read(name: str) -> str:
+        try:
+            value = getattr(cls, name)
+        except Exception:
+            return "<unknown>"
+        return value if isinstance(value, str) else "<unknown>"
+
+    return _safe_read("__module__"), _safe_read("__qualname__")
 
 
 def _qualified_class_name(cls: type[BaseException]) -> str:
@@ -143,6 +140,22 @@ def _cause_class_names(exc: BaseException) -> tuple[str, ...]:
         names.append(_qualified_class_name(type(nxt)))
         current = nxt
     return tuple(names)
+
+
+def _exception_class_display(
+    original_class: object, cause_classes: object
+) -> tuple[str, str | None]:
+    """Return (class label, joined causes) for recorded exception classes."""
+    label = (
+        original_class
+        if isinstance(original_class, str) and original_class
+        else "(not recorded)"
+    )
+    if isinstance(cause_classes, (list, tuple)) and cause_classes:
+        causes_text = ", ".join(str(cause) for cause in cause_classes)
+    else:
+        causes_text = None
+    return label, causes_text
 
 
 def _invalid_exception_class_field(exc: object) -> str | None:

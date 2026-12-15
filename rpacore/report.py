@@ -13,6 +13,7 @@ from rpacore._report_links import screenshot_html
 from rpacore.exceptions import (
     BusinessException,
     SystemException,
+    _exception_class_display,
     _invalid_exception_class_field,
 )
 from rpacore.outcome import OutcomeCategory, RetryDisposition
@@ -115,14 +116,9 @@ def _exception_class_fields_valid(exc: object) -> bool:
 
 def _exception_class_lines(exc: dict[str, object]) -> tuple[str, str | None]:
     """Return (class label, causes text) for one report exception entry."""
-    label = str(exc.get("original_exception_class") or "(not recorded)")
-    causes = exc.get("cause_exception_classes")
-    causes_text = (
-        ", ".join(str(cause) for cause in causes)
-        if isinstance(causes, list) and causes
-        else None
+    return _exception_class_display(
+        exc.get("original_exception_class"), exc.get("cause_exception_classes")
     )
-    return label, causes_text
 
 
 def generate_report(transaction: Transaction) -> TransactionReport:

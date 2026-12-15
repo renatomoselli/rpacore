@@ -264,7 +264,7 @@ class TestGeneratedProject:
         saved = json.loads(inspection.stdout)["transaction"]
         assert saved["status"] == "failed" and saved["steps"][0]["status"] == "failed"
         assert saved["steps"][0]["exceptions"][-1]["type"] == "system"
-        assert saved["steps"][0]["exceptions"][-1]["message"] == "controlled-post-publication-failure"
+        assert saved["steps"][0]["exceptions"][-1]["message"] == "RuntimeError: controlled-post-publication-failure"
         assert saved["state"] == {} and saved["artifacts"] == []
         destination = project / "greeting.txt"
         before = destination.read_bytes()

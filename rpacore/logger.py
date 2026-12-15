@@ -129,13 +129,20 @@ class JsonFormatter(logging.Formatter):
         }
         if record.exc_info:
             exception_type, exception, _ = record.exc_info
+            if exception is None:
+                exception_message = ""
+            else:
+                try:
+                    exception_message = str(exception)
+                except Exception:
+                    exception_message = "<exception str() failed>"
             payload["exception"] = {
                 "type": (
                     exception_type.__name__
                     if exception_type is not None
                     else "Exception"
                 ),
-                "message": "" if exception is None else str(exception),
+                "message": exception_message,
                 "stacktrace": self.formatException(record.exc_info),
             }
         if record.stack_info:

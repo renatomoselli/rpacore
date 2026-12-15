@@ -23,7 +23,10 @@ from scripts.verify_docs import (
 def _write_minimal_repo(root: Path, *, release_metadata: bool = False) -> None:
     (root / "docs").mkdir()
     (root / "rpacore").mkdir()
-    (root / "README.md").write_text("# Root\n\n[Docs](docs/README.md)\n", encoding="utf-8")
+    (root / "README.md").write_text(
+        "# Root\n\n[Docs](docs/README.md)\n\nschema_version = 4 transaction_format_version = 4 export_format_version = 3\n",
+        encoding="utf-8",
+    )
     (root / "CHANGELOG.md").write_text("# Changelog\n", encoding="utf-8")
     (root / "SECURITY.md").write_text("# Security\n", encoding="utf-8")
     (root / "CONTRIBUTING.md").write_text("# Contributing\n", encoding="utf-8")
@@ -32,7 +35,29 @@ def _write_minimal_repo(root: Path, *, release_metadata: bool = False) -> None:
     (root / "AUTHORS.md").write_text("# Authors\n", encoding="utf-8")
     (root / "MAINTAINERS.md").write_text("# Maintainers\n", encoding="utf-8")
     (root / "docs" / "README.md").write_text("# Docs\n\n[API](api.md)\n", encoding="utf-8")
-    (root / "docs" / "api.md").write_text("# API Reference\n\n`Engine`\n", encoding="utf-8")
+    (root / "docs" / "api.md").write_text(
+        "# API Reference\n\n`Engine`\n\nreport_format_version: 4 transaction-v4\n",
+        encoding="utf-8",
+    )
+    (root / "docs" / "cli.md").write_text(
+        '# CLI\n\n{\n  "schema_version": 4\n}\n', encoding="utf-8"
+    )
+    (root / "docs" / "export-format.md").write_text(
+        '# Export\n\n{\n  "export_format_version": 3\n}\n', encoding="utf-8"
+    )
+    (root / "rpacore" / "_sqlite.py").write_text(
+        "TRANSACTION_SCHEMA_VERSION = 11\n", encoding="utf-8"
+    )
+    (root / "rpacore" / "serialization.py").write_text(
+        "TRANSACTION_FORMAT_VERSION = 4\n", encoding="utf-8"
+    )
+    (root / "rpacore" / "report.py").write_text(
+        "REPORT_FORMAT_VERSION = 4\n", encoding="utf-8"
+    )
+    (root / "rpacore" / "_transaction_cli.py").write_text(
+        "CLI_TRANSACTION_SCHEMA_VERSION = 4\nEXPORT_FORMAT_VERSION = 3\n",
+        encoding="utf-8",
+    )
     (root / "docs" / "config.md").write_text(
         "# Config\n\ncanonical transaction JSON v4 payload. report format v4;\n",
         encoding="utf-8",
@@ -44,7 +69,7 @@ def _write_minimal_repo(root: Path, *, release_metadata: bool = False) -> None:
     (root / "rpacore" / "__init__.py").write_text('__all__ = ["Engine"]\n', encoding="utf-8")
     if release_metadata:
         (root / "README.md").write_text(
-            "# Root\n\n[Docs](docs/README.md)\n",
+            "# Root\n\n[Docs](docs/README.md)\n\nschema_version = 4 transaction_format_version = 4 export_format_version = 3\n",
             encoding="utf-8",
         )
         (root / "CHANGELOG.md").write_text(
@@ -333,7 +358,10 @@ def test_public_exports_reports_non_string_entries(tmp_path: Path) -> None:
 
 def test_verify_docs_reports_directory_anchor_without_crashing(tmp_path: Path) -> None:
     _write_minimal_repo(tmp_path)
-    (tmp_path / "README.md").write_text("# Root\n\n[Docs](docs/#intro)\n", encoding="utf-8")
+    (tmp_path / "README.md").write_text(
+        "# Root\n\n[Docs](docs/#intro)\n\nschema_version = 4 transaction_format_version = 4 export_format_version = 3\n",
+        encoding="utf-8",
+    )
 
     findings = verify_docs(tmp_path)
 
@@ -344,7 +372,10 @@ def test_verify_docs_reports_directory_anchor_without_crashing(tmp_path: Path) -
 
 def test_verify_docs_validates_fragment_only_links_against_source_file(tmp_path: Path) -> None:
     _write_minimal_repo(tmp_path)
-    (tmp_path / "README.md").write_text("# Root\n\n[Missing](#missing)\n", encoding="utf-8")
+    (tmp_path / "README.md").write_text(
+        "# Root\n\n[Missing](#missing)\n\nschema_version = 4 transaction_format_version = 4 export_format_version = 3\n",
+        encoding="utf-8",
+    )
 
     findings = verify_docs(tmp_path)
 
@@ -413,7 +444,7 @@ def test_verify_docs_scans_root_governance_docs(tmp_path: Path) -> None:
         root.mkdir()
         _write_minimal_repo(root)
         (root / doc_name).write_text(
-            "# Governance\n\nUse `pip install -e .` for setup.\n",
+            "# Governance\n\nUse `pip install -e .` for setup.\n\nschema_version = 4 transaction_format_version = 4 export_format_version = 3\n",
             encoding="utf-8",
         )
 
@@ -470,7 +501,7 @@ def test_verify_docs_reports_public_forbidden_patterns(tmp_path: Path) -> None:
 def test_verify_docs_rejects_mutable_release_status_banners(tmp_path: Path) -> None:
     _write_minimal_repo(tmp_path)
     (tmp_path / "README.md").write_text(
-        "# Root\n\nCurrent development version: `0.3.0`\n",
+        "# Root\n\nCurrent development version: `0.3.0`\n\nschema_version = 4 transaction_format_version = 4 export_format_version = 3\n",
         encoding="utf-8",
     )
 
@@ -539,7 +570,10 @@ def test_verify_docs_allows_retired_vocabulary_in_durability_migration_section(
 
 def test_verify_docs_reports_missing_link_targets(tmp_path: Path) -> None:
     _write_minimal_repo(tmp_path)
-    (tmp_path / "README.md").write_text("# Root\n\n[Missing](docs/missing.md)\n", encoding="utf-8")
+    (tmp_path / "README.md").write_text(
+        "# Root\n\n[Missing](docs/missing.md)\n\nschema_version = 4 transaction_format_version = 4 export_format_version = 3\n",
+        encoding="utf-8",
+    )
 
     findings = verify_docs(tmp_path)
 
@@ -560,7 +594,9 @@ def test_verify_docs_reports_missing_api_reference(tmp_path: Path) -> None:
 
 def test_verify_docs_reports_missing_public_export_in_api_reference(tmp_path: Path) -> None:
     _write_minimal_repo(tmp_path)
-    (tmp_path / "docs" / "api.md").write_text("# API Reference\n", encoding="utf-8")
+    (tmp_path / "docs" / "api.md").write_text(
+        "# API Reference\n\nreport_format_version: 4 transaction-v4\n", encoding="utf-8"
+    )
 
     findings = verify_docs(tmp_path)
 

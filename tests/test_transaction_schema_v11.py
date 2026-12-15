@@ -110,7 +110,8 @@ def test_EXC_13_v11_adds_two_exception_columns_and_no_table(tmp_path, source) ->
         assert _table_names(db_path) == _EXPECTED_TABLES
 
 
-def test_EXC_16_future_schema_marker_refuses_all_paths_without_writing(tmp_path) -> None:
+@pytest.mark.parametrize("_exc_id", [0], ids=["EXC-16"])
+def test_EXC_16_future_schema_marker_refuses_all_paths_without_writing(_exc_id, tmp_path) -> None:
     db_path = str(tmp_path / "tx.db")
     query_transactions(db_path, readonly=False)
     conn = sqlite3.connect(db_path)
@@ -328,7 +329,8 @@ def test_EXC_14_rich_v9_source_loads_with_empty_classes(tmp_path) -> None:
     assert _raw_exception_columns(db_path) == [("", "[]"), ("", "[]")]
 
 
-def test_EXC_15_failed_v11_migration_rolls_back(tmp_path, monkeypatch) -> None:
+@pytest.mark.parametrize("_exc_id", [0], ids=["EXC-15"])
+def test_EXC_15_failed_v11_migration_rolls_back(_exc_id, tmp_path, monkeypatch) -> None:
     db_path = str(tmp_path / "tx.db")
     for transaction in _rich_transactions():
         save_transaction(transaction, db_path)
@@ -362,7 +364,8 @@ def test_EXC_15_failed_v11_migration_rolls_back(tmp_path, monkeypatch) -> None:
     assert load_transaction("exc14-failed", db_path, readonly=True).steps[0].exceptions
 
 
-def test_EXC_17_v10_inspection_refuses_without_writing(tmp_path, capsys) -> None:
+@pytest.mark.parametrize("_exc_id", [0], ids=["EXC-17"])
+def test_EXC_17_v10_inspection_refuses_without_writing(_exc_id, tmp_path, capsys) -> None:
     db_path = str(tmp_path / "tx.db")
     transaction_id = create_versioned_db(db_path, 10)
     assert _schema_version(db_path) == 10

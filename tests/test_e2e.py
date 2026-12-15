@@ -217,7 +217,7 @@ class TestEndToEndQueueWorkflow:
         assert transaction.status == Status.FAILED
         assert transaction.steps[0].status == Status.FAILED
         assert isinstance(transaction.steps[0].exceptions[0], SystemException)
-        assert str(transaction.steps[0].exceptions[0]) == "submit crashed"
+        assert str(transaction.steps[0].exceptions[0]) == "RuntimeError: submit crashed"
         assert transaction.steps[0].exceptions[0].action == "submit_invoice"
 
         assert callback_errors == [None]
@@ -227,4 +227,4 @@ class TestEndToEndQueueWorkflow:
         assert report.status == Status.FAILED
         assert report.steps[0].status == Status.FAILED
         assert isinstance(report.steps[0].exceptions[0], SystemException)
-        assert str(report.steps[0].exceptions[0]) == "submit crashed"
+        assert str(report.steps[0].exceptions[0]) == "RuntimeError: submit crashed"

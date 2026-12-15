@@ -93,6 +93,17 @@ class BadQualname(Exception, metaclass=_BadQualnameMeta):
     pass
 
 
+class _NonStringQualnameMeta(type):
+    def __getattribute__(cls, name):
+        if name == "__qualname__":
+            return 123
+        return super().__getattribute__(name)
+
+
+class NonStringQualname(Exception, metaclass=_NonStringQualnameMeta):
+    pass
+
+
 class _BadModuleMeta(type):
     def __getattribute__(cls, name):
         if name == "__module__":
@@ -466,7 +477,8 @@ def test_EXC_06_cause_chain_nearest_first(step, expected_causes) -> None:
     assert recorded.cause_exception_classes == expected_causes
 
 
-def test_EXC_07_raise_from_none_has_no_causes() -> None:
+@pytest.mark.parametrize("_exc_id", [0], ids=["EXC-07"])
+def test_EXC_07_raise_from_none_has_no_causes(_exc_id) -> None:
     recorded = _recorded(_run(_FromNoneStep("a", 1)))
 
     assert recorded.original_exception_class == "tests.test_exception_classes.ApiError"
@@ -511,7 +523,8 @@ def test_EXC_08_cycle_walk_stops_before_repeat(tmp_path, kind) -> None:
     assert _recorded(loaded).cause_exception_classes == expected
 
 
-def test_EXC_09_deep_chain_capped_at_first_16(tmp_path) -> None:
+@pytest.mark.parametrize("_exc_id", [0], ids=["EXC-09"])
+def test_EXC_09_deep_chain_capped_at_first_16(_exc_id, tmp_path) -> None:
     classes = [_DEEP_CYCLE[i % len(_DEEP_CYCLE)] for i in range(20)]
     expected = tuple(f"builtins.{cls.__name__}" for cls in classes[:16])
 
@@ -553,7 +566,8 @@ def test_EXC_10_framework_exceptions_record_own_class_and_message(kind, expected
     assert str(recorded) == "rule broke"
 
 
-def test_EXC_11_bad_str_records_placeholder_and_checkpoints(tmp_path) -> None:
+@pytest.mark.parametrize("_exc_id", [0], ids=["EXC-11"])
+def test_EXC_11_bad_str_records_placeholder_and_checkpoints(_exc_id, tmp_path) -> None:
     db_path = str(tmp_path / "tx.db")
     tx = _run_threaded(_RaisingStep("a", 1, Bad("x")), db_path)
     recorded = _recorded(tx)
@@ -567,7 +581,8 @@ def test_EXC_11_bad_str_records_placeholder_and_checkpoints(tmp_path) -> None:
     assert str(_recorded(loaded)) == "tests.test_exception_classes.Bad: <exception str() failed>"
 
 
-def test_EXC_11_keyboard_interrupt_propagates() -> None:
+@pytest.mark.parametrize("_exc_id", [0], ids=["EXC-11"])
+def test_EXC_11_keyboard_interrupt_propagates(_exc_id) -> None:
     tx = Transaction(
         reference="T1", steps=[_RaisingStep("a", 1, KeyboardInterrupt("stop"))]
     )
@@ -587,7 +602,8 @@ def test_EXC_11_keyboard_interrupt_propagates() -> None:
     assert [type(error) for error in errors] == [KeyboardInterrupt]
 
 
-def test_EXC_30_raising_cause_property_ends_walk(tmp_path) -> None:
+@pytest.mark.parametrize("_exc_id", [0], ids=["EXC-30"])
+def test_EXC_30_raising_cause_property_ends_walk(_exc_id, tmp_path) -> None:
     db_path = str(tmp_path / "tx.db")
     tx = _run_threaded(_BadCauseChainStep("a", 1), db_path)
     recorded = _recorded(tx)
@@ -602,7 +618,8 @@ def test_EXC_30_raising_cause_property_ends_walk(tmp_path) -> None:
     )
 
 
-def test_EXC_30_raising_qualname_records_unknown(tmp_path) -> None:
+@pytest.mark.parametrize("_exc_id", [0], ids=["EXC-30"])
+def test_EXC_30_raising_qualname_records_unknown(_exc_id, tmp_path) -> None:
     db_path = str(tmp_path / "tx.db")
     tx = _run_threaded(_RaisingStep("a", 1, BadQualname("boom")), db_path)
     recorded = _recorded(tx)
@@ -617,7 +634,22 @@ def test_EXC_30_raising_qualname_records_unknown(tmp_path) -> None:
     )
 
 
-def test_EXC_30_raising_module_read_records_unknown(tmp_path) -> None:
+def test_EXC_30_non_string_qualname_records_unknown(tmp_path) -> None:
+    db_path = str(tmp_path / "tx.db")
+    tx = _run_threaded(_RaisingStep("a", 1, NonStringQualname("boom")), db_path)
+    recorded = _recorded(tx)
+
+    assert recorded.original_exception_class == "tests.test_exception_classes.<unknown>"
+    assert str(recorded) == "tests.test_exception_classes.<unknown>: boom"
+
+    loaded = load_transaction(tx.id, db_path, readonly=True)
+    assert _recorded(loaded).original_exception_class == (
+        "tests.test_exception_classes.<unknown>"
+    )
+
+
+@pytest.mark.parametrize("_exc_id", [0], ids=["EXC-30"])
+def test_EXC_30_raising_module_read_records_unknown(_exc_id, tmp_path) -> None:
     db_path = str(tmp_path / "tx.db")
     tx = _run_threaded(_BadModuleStep("a", 1), db_path)
     recorded = _recorded(tx)
@@ -631,7 +663,8 @@ def test_EXC_30_raising_module_read_records_unknown(tmp_path) -> None:
     assert _recorded(loaded).cause_exception_classes == ("builtins.OSError",)
 
 
-def test_EXC_30_raising_cause_read_on_original_records_no_causes(tmp_path) -> None:
+@pytest.mark.parametrize("_exc_id", [0], ids=["EXC-30"])
+def test_EXC_30_raising_cause_read_on_original_records_no_causes(_exc_id, tmp_path) -> None:
     db_path = str(tmp_path / "tx.db")
     tx = _run_threaded(_RaisingStep("a", 1, BadCauseBusiness("rule broke")), db_path)
     recorded = _recorded(tx)
@@ -714,7 +747,8 @@ def test_EXC_12_failure_fields_unchanged_by_class_recording(kind) -> None:
     assert record["retry_number"] == 0
 
 
-def test_EXC_18_resaving_legacy_exception_keeps_empty_classes(tmp_path) -> None:
+@pytest.mark.parametrize("_exc_id", [0], ids=["EXC-18"])
+def test_EXC_18_resaving_legacy_exception_keeps_empty_classes(_exc_id, tmp_path) -> None:
     db_path = str(tmp_path / "tx.db")
     step = Step("lookup", 1)
     step.status = Status.FAILED
@@ -758,7 +792,8 @@ def _assert_first_attempt_preserved(loaded: Transaction, db_path: str) -> None:
     ]
 
 
-def test_EXC_19_resume_transaction_preserves_first_attempt_classes(tmp_path) -> None:
+@pytest.mark.parametrize("_exc_id", [0], ids=["EXC-19"])
+def test_EXC_19_resume_transaction_preserves_first_attempt_classes(_exc_id, tmp_path) -> None:
     db_path = str(tmp_path / "tx.db")
     counter = [0]
     tx = Transaction(
@@ -793,7 +828,8 @@ def test_EXC_19_resume_transaction_preserves_first_attempt_classes(tmp_path) -> 
     _assert_first_attempt_preserved(loaded, db_path)
 
 
-def test_EXC_19_queue_bound_resume_preserves_first_attempt_classes(tmp_path) -> None:
+@pytest.mark.parametrize("_exc_id", [0], ids=["EXC-19"])
+def test_EXC_19_queue_bound_resume_preserves_first_attempt_classes(_exc_id, tmp_path) -> None:
     transaction_db = str(tmp_path / "transactions.db")
     queue = SqliteQueue(
         {"db_path": str(tmp_path / "queue.db"), "max_retries": 1, "retry_delay": 0}
@@ -829,7 +865,8 @@ def test_EXC_19_queue_bound_resume_preserves_first_attempt_classes(tmp_path) -> 
     _assert_first_attempt_preserved(loaded, transaction_db)
 
 
-def test_EXC_19_resume_second_failure_preserves_both_attempts(tmp_path) -> None:
+@pytest.mark.parametrize("_exc_id", [0], ids=["EXC-19"])
+def test_EXC_19_resume_second_failure_preserves_both_attempts(_exc_id, tmp_path) -> None:
     db_path = str(tmp_path / "tx.db")
     counter = [0]
     tx = Transaction(
@@ -875,7 +912,8 @@ def test_EXC_19_resume_second_failure_preserves_both_attempts(tmp_path) -> None:
     ]
 
 
-def test_EXC_19_queue_second_failure_preserves_both_attempts(tmp_path) -> None:
+@pytest.mark.parametrize("_exc_id", [0], ids=["EXC-19"])
+def test_EXC_19_queue_second_failure_preserves_both_attempts(_exc_id, tmp_path) -> None:
     transaction_db = str(tmp_path / "transactions.db")
     queue = SqliteQueue(
         {"db_path": str(tmp_path / "queue.db"), "max_retries": 1, "retry_delay": 0}

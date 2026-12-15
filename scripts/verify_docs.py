@@ -473,17 +473,73 @@ def _check_release_version_docs(
     return findings
 
 
+_FORMAT_CONSTANT_SOURCES = {
+    "schema": (Path("rpacore/_sqlite.py"), "TRANSACTION_SCHEMA_VERSION"),
+    "transaction": (Path("rpacore/serialization.py"), "TRANSACTION_FORMAT_VERSION"),
+    "report": (Path("rpacore/report.py"), "REPORT_FORMAT_VERSION"),
+    "cli": (Path("rpacore/_transaction_cli.py"), "CLI_TRANSACTION_SCHEMA_VERSION"),
+    "export": (Path("rpacore/_transaction_cli.py"), "EXPORT_FORMAT_VERSION"),
+}
+
+
+def _format_version_constants(root: Path) -> dict[str, int]:
+    values: dict[str, int] = {}
+    for key, (relative, name) in _FORMAT_CONSTANT_SOURCES.items():
+        tree = ast.parse(
+            (root / relative).read_text(encoding="utf-8"), filename=str(relative)
+        )
+        for node in tree.body:
+            if not isinstance(node, ast.Assign):
+                continue
+            if not any(
+                isinstance(target, ast.Name) and target.id == name
+                for target in node.targets
+            ):
+                continue
+            if isinstance(node.value, ast.Constant) and isinstance(node.value.value, int):
+                values[key] = node.value.value
+    missing = sorted(set(_FORMAT_CONSTANT_SOURCES) - set(values))
+    if missing:
+        raise ValueError(f"missing format version constants: {missing}")
+    return values
+
+
 def _check_current_format_versions(root: Path) -> list[Finding]:
+    versions = _format_version_constants(root)
     findings: list[Finding] = []
     required = {
-        Path("docs/config.md"): ("transaction JSON v4", "report format v4"),
+        Path("docs/config.md"): (
+            f"transaction JSON v{versions['transaction']}",
+            f"report format v{versions['report']}",
+        ),
+        Path("README.md"): (
+            f"schema_version = {versions['cli']}",
+            f"transaction_format_version = {versions['transaction']}",
+            f"export_format_version = {versions['export']}",
+        ),
+        Path("docs/api.md"): (
+            f"report_format_version: {versions['report']}",
+            f"transaction-v{versions['transaction']}",
+        ),
+        Path("docs/cli.md"): (f'"schema_version": {versions["cli"]}',),
+        Path("docs/export-format.md"): (f'"export_format_version": {versions["export"]}',),
     }
     forbidden = {
-        Path("docs/config.md"): ("transaction JSON v3", "report format v3"),
+        Path("docs/config.md"): (
+            f"transaction JSON v{versions['transaction'] - 1}",
+            f"report format v{versions['report'] - 1}",
+        ),
     }
     for relative, expected_values in required.items():
         try:
             text = (root / relative).read_text(encoding="utf-8")
+        except FileNotFoundError:
+            if relative == Path("docs/api.md"):
+                continue
+            findings.append(
+                Finding(relative, 1, "cannot read release version documentation: missing file")
+            )
+            continue
         except (OSError, UnicodeError) as exc:
             findings.append(
                 Finding(relative, 1, f"cannot read release version documentation: {exc}")
@@ -507,13 +563,13 @@ def _check_current_format_versions(root: Path) -> list[Finding]:
             Finding(durability, 1, f"cannot read release version documentation: {exc}")
         )
     else:
-        match = re.search(r'component = "transactions"\s+version\s+= 11', durability_text)
-        if match is None:
+        pattern = rf'component = "transactions"\s+version\s+= {versions["schema"]}'
+        if re.search(pattern, durability_text) is None:
             findings.append(
                 Finding(
                     durability,
                     1,
-                    'current-version documentation must record the transactions component at version 11',
+                    f"current-version documentation must record the transactions component at version {versions['schema']}",
                 )
             )
     return findings

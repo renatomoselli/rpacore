@@ -326,7 +326,8 @@ def test_doctor_v1_fixture_matches_the_record_producer() -> None:
     assert payload == fixture
 
 
-def test_EXC_05_serialization_v4_exception_fields() -> None:
+@pytest.mark.parametrize("_exc_id", [0], ids=["EXC-05"])
+def test_EXC_05_serialization_v4_exception_fields(_exc_id) -> None:
     record = serialize_transaction(_fixture_failed_transaction())
     assert record["transaction_format_version"] == 4
     assert set(record) == set(_json_fixture("transaction-v3.json"))
@@ -348,7 +349,8 @@ def test_EXC_05_serialization_v4_exception_fields() -> None:
     assert all(isinstance(name, str) for name in entry["cause_exception_classes"])
 
 
-def test_EXC_20_report_v4_exception_fields() -> None:
+@pytest.mark.parametrize("_exc_id", [0], ids=["EXC-20"])
+def test_EXC_20_report_v4_exception_fields(_exc_id) -> None:
     report = generate_report(_fixture_failed_transaction())
     assert report.record is not None
     payload = report.record.to_dict()
@@ -421,8 +423,9 @@ def test_EXC_21_report_text_and_html_class_lines(case: str) -> None:
         assert "<b>Cause</b>" not in html
 
 
+@pytest.mark.parametrize("_exc_id", [0], ids=["EXC-22"])
 def test_EXC_22_cli_json_v4_envelopes(
-    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+    _exc_id, tmp_path: Path, capsys: pytest.CaptureFixture[str]
 ) -> None:
     db_path = tmp_path / "transactions.db"
     transaction = _fixture_failed_transaction()
@@ -443,7 +446,8 @@ def test_EXC_22_cli_json_v4_envelopes(
     assert shown["transaction"]["transaction_format_version"] == 4
 
 
-def test_EXC_23_export_v3_envelopes(capsys: pytest.CaptureFixture[str]) -> None:
+@pytest.mark.parametrize("_exc_id", [0], ids=["EXC-23"])
+def test_EXC_23_export_v3_envelopes(_exc_id, capsys: pytest.CaptureFixture[str]) -> None:
     transaction = _fixture_failed_transaction()
 
     transaction_cli._write_transaction_export([transaction], export_format="json")
@@ -465,7 +469,8 @@ def test_EXC_23_export_v3_envelopes(capsys: pytest.CaptureFixture[str]) -> None:
     assert record["transaction_format_version"] == 4
 
 
-def test_EXC_24_legacy_exception_surfaces(capsys: pytest.CaptureFixture[str]) -> None:
+@pytest.mark.parametrize("_exc_id", [0], ids=["EXC-24"])
+def test_EXC_24_legacy_exception_surfaces(_exc_id, capsys: pytest.CaptureFixture[str]) -> None:
     transaction = _fixture_failed_transaction()
     exc = transaction.steps[0].exceptions[0]
     _make_legacy(exc)

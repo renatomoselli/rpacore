@@ -161,14 +161,14 @@ storage paths are resolved relative to `rpacore.toml`. `transaction list`
 returns the latest 100 transactions by default; pass `--limit N` to choose a
 different cap. Human output is intended for operators; `--json` writes parseable
 JSON to stdout with diagnostics only on stderr. Transaction inspection JSON uses
-`schema_version = 2` and embeds the canonical transaction record with
-`transaction_format_version = 3`. The record includes the caller-owned
+`schema_version = 4` and embeds the canonical transaction record with
+`transaction_format_version = 4`. The record includes the caller-owned
 `definition_identity` used to guard recovery compatibility.
 
 Transaction export writes portable machine-readable records for all persisted
-transactions. JSON export uses an envelope with `export_format_version = 2`,
+transactions. JSON export uses an envelope with `export_format_version = 3`,
 `framework_version`, `exported_at`, and `transactions`. NDJSON export writes one
-record per line with `export_format_version = 2` on each record. Export selects
+record per line with `export_format_version = 3` on each record. Export selects
 records through normalized-UTC cursor pages in `created_at DESC, id ASC` order.
 It keeps one page of summaries at a time and releases the page query before
 loading records, so slow output or partial consumption does not hold a SQLite

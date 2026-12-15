@@ -339,6 +339,32 @@ class TestConfigureLogger:
         assert payload["exception"]["message"] == "diagnostic detail"
         assert "RuntimeError: diagnostic detail" in payload["exception"]["stacktrace"]
 
+    def test_json_format_survives_exception_whose_str_raises(self) -> None:
+        class BadStr(Exception):
+            def __str__(self) -> str:
+                raise RuntimeError("str boom")
+
+        logger = logging.getLogger("rpacore.test.exception-format")
+        try:
+            raise BadStr()
+        except BadStr:
+            exc_info = sys.exc_info()
+        record = logger.makeRecord(
+            logger.name,
+            logging.ERROR,
+            __file__,
+            1,
+            "operation failed",
+            (),
+            exc_info,
+            extra={"event": "operation_failed"},
+        )
+
+        payload = json.loads(JsonFormatter().format(record))
+
+        assert payload["exception"]["type"] == "BadStr"
+        assert payload["exception"]["message"] == "<exception str() failed>"
+
     def test_text_and_json_formats_include_stack_information(self) -> None:
         record = logging.makeLogRecord(
             {
