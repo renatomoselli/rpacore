@@ -689,6 +689,7 @@ class SqliteQueue:
 
     @contextmanager
     def _probe_connection(self) -> Iterator[sqlite3.Connection]:
+        """Open the database read-only, with every read in one transaction."""
         conn = open_readonly_queue(self.db_path)
         try:
             conn.execute("BEGIN")
@@ -742,24 +743,22 @@ class SqliteQueue:
             if self._has_due(conn, now):
                 return now
             candidates: list[datetime] = []
-            pending_row = conn.execute(
+            # An aggregate query always returns one row, NULL when nothing matched.
+            (earliest_pending,) = conn.execute(
                 "SELECT MIN(available_at) FROM queue_items WHERE status = 'pending'"
             ).fetchone()
-            earliest_pending = pending_row[0] if pending_row is not None else None
-            if earliest_pending is not None:
-                parsed = parse_available_at(earliest_pending)
-                if parsed is not None:
-                    candidates.append(parsed)
-            claimed_row = conn.execute(
+            pending_at = parse_available_at(earliest_pending)
+            if pending_at is not None:
+                candidates.append(pending_at)
+            (earliest_claimed,) = conn.execute(
                 "SELECT MIN(CAST(strftime('%s', claimed_at) AS INTEGER)) "
                 "FROM queue_items WHERE status = 'in_progress' AND claimed_at IS NOT NULL"
             ).fetchone()
-            earliest_claimed = claimed_row[0] if claimed_row is not None else None
             if earliest_claimed is not None:
+                # _STALE_IN_PROGRESS compares whole seconds with ">", hence the +1.
                 candidates.append(
                     datetime.fromtimestamp(
-                        int(earliest_claimed) + self.lease_timeout + 1,
-                        timezone.utc,
+                        earliest_claimed + self.lease_timeout + 1, timezone.utc
                     )
                 )
             return min(candidates) if candidates else None

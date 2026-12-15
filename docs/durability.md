@@ -310,9 +310,8 @@ If renewal proves the worker no longer owns the item, the runner records a
 `QueueLeaseLostError`, logs the item and worker identifiers, and skips the
 final `complete()` or `fail()` call; `run_queue_loop()` then claims no
 further work, while `run_queue_worker` continues with the next claim. A step
-already
-executing when the lease is lost cannot be safely terminated by RPA Core and may
-finish external side effects before the next checkpoint or final transition
+already executing when the lease is lost cannot be safely terminated by RPA Core
+and may finish external side effects before the next checkpoint or final transition
 observes the loss. Queue delivery is therefore at least once; steps should be
 idempotent when they perform external side effects.
 
@@ -416,7 +415,9 @@ While idle, the worker claims according to the probe contract in
 [Extension Points](extension-points.md#optional-next_due_at): it prefers
 `next_due_at` when offered, then `has_due_item`, and claims on every poll
 only when the provider offers neither. On `SqliteQueue` both probes are
-read-only, so an idle worker takes no write lock until work is due.
+read-only, so an idle worker takes no write lock until work is due. When a
+claim delivers nothing, the worker reads `next_due_at` again before it waits,
+so an expired lease it has just reclaimed is retried when its delay ends.
 
 `after_item` is a per-item observer for ordinary item outcomes. It receives
 `(QueueItem, Transaction | None, Exception | None)` after execution,
@@ -479,7 +480,7 @@ Runner failure dispositions:
 | queue claim (`run_queue_loop`) | built-in SQLite lock/busy retries up to three total calls; exhaustion, other errors and custom-provider errors propagate without item failure counts | propagates |
 | queue claim (`run_queue_worker`) | built-in SQLite lock/busy retries up to three total calls; on exhaustion the worker logs `queue_claim_contended`, treats the poll as empty and keeps running; other errors propagate | propagates |
 | resource scope entry (`run_queue_worker` `resource_scope_factory`) | entered after the claim (heartbeat running) and before transaction build, only when no scope is open; on entry failure the item does not run — it is failed with retry (no transition when its lease is lost), the scope's `__exit__` runs exactly once when `__enter__` returned, the worker stops, and the exception propagates after `on_finish` | propagates |
-| idle wait and due probes (`run_queue_worker`) | per the probe contract in extension-points.md: `next_due_at` when callable, else `has_due_item` when callable (first poll claims without probing), else a claim on every poll; a `has_due_item`-only worker also claims once per `lease_timeout` (30 seconds when the provider exposes none) to reclaim expired leases; a lock-contended built-in probe counts as due | propagates |
+| idle wait and due probes (`run_queue_worker`) | per the probe contract in extension-points.md: `next_due_at` when callable, else `has_due_item` when callable (first poll claims without probing), else a claim on every poll; a `has_due_item`-only worker also claims once per `lease_timeout` (30 seconds when the provider exposes none) to reclaim expired leases; a built-in probe that meets a lock, or a rollback journal left by a process that died while writing, counts as due, and the claim that follows recovers the journal; other probe errors propagate | propagates |
 | transaction build | item fails with queue retry unless validation is terminal | propagates |
 | payload/state validation | terminal queue failure without retry | propagates |
 | engine system failure | queue failure with retry | propagates |
@@ -491,8 +492,8 @@ Runner failure dispositions:
 | final `complete()`/`fail()` transition | transient SQLite lock/busy is retried; non-transient errors propagate | propagates |
 | lease loss (`run_queue_loop`) | increments `failed` and `lease_lost`, logs `queue_item_lease_lost`, skips final transition, stops claiming work | propagates if heartbeat failure is fatal |
 | lease loss (`run_queue_worker`) | increments `failed` and `lease_lost`, logs `queue_item_lease_lost` with a message that the worker continues, makes no `complete()` or `fail()` call for the lost item, and continues claiming | propagates if heartbeat failure is fatal |
-| resource scope exit and release (`run_queue_worker`) | a failing `__exit__` is not called again; the worker claims no further item and the exception propagates after `on_finish`, leaving settled queue outcomes unchanged | propagates |
-| scope health check (`run_queue_worker` `scope_check`) | returning `False` or raising logs `resource_scope_unhealthy` and exits the scope without changing the item's outcome | propagates |
+| resource scope exit and release (`run_queue_worker`) | a failing `__exit__` is not called again; the worker claims no further item and the exception propagates after `on_finish`, leaving settled queue outcomes unchanged; when the scope is exited because of an error, that error propagates and the `__exit__` failure is added to it as a note | propagates, replacing an ordinary error |
+| scope health check (`run_queue_worker` `scope_check`) | a false result or an exception logs `resource_scope_unhealthy` and exits the scope without changing the item's outcome | propagates |
 | idle scope release (`run_queue_worker` `release_scope_after_idle`) | `0.0` releases the open scope on the first empty poll; a positive value releases it that many seconds after the first empty poll following the last item; `None` keeps one scope for the whole run | propagates |
 | resource cleanup (`run_queue_loop`) | propagates after already-decided queue outcomes | propagates |
 | `on_finish` | logged and swallowed | propagates |

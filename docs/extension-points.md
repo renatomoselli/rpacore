@@ -77,11 +77,11 @@ item whose payload `next_item` would quarantine still counts as due, because
 Both probes are optional. `SqliteQueue` implements both `next_due_at` and
 `has_due_item` read-only, so an idle worker on it takes no write lock until
 work is due. `run_queue_worker` calls `next_due_at` when the provider offers
-it, else `has_due_item` when offered (claiming on its first poll, whenever
-the probe reports due work, and once every `lease_timeout` seconds — 30
-seconds when the provider exposes none — so expired leases are reclaimed),
-else `next_item` on every poll. `run_queue_loop` calls
-neither probe. The conformance kit checks `has_due_item` only when present.
+it (before each claim, and again after a claim that delivered nothing), else
+`has_due_item` when offered (claiming on its first poll, whenever the probe
+reports due work, and once every `lease_timeout` seconds — 30 seconds when
+the provider exposes none — so expired leases are reclaimed), else
+`next_item` on every poll. `run_queue_loop` calls neither probe. The conformance kit checks `has_due_item` only when present.
 
 ### Signal recipe for `run_queue_worker`
 
@@ -305,10 +305,11 @@ and swallowed by the runner, as documented in the
 `run_queue_loop` enters `resource_scope` before claiming any item and exits
 it after processing. Resources it yields are copied into each item's context.
 Use it to open shared resources once per invocation and close them paired
-with that opening. `run_queue_worker's` `resource_scope_factory` inverts the
-timing instead: a fresh scope is opened after a claim (the lease heartbeat
-already running) and before `build_transaction`, re-entered after recycles
-and idle releases; see [API](api.md).
+with that opening. `run_queue_worker` takes a `resource_scope_factory`
+instead and opens a scope after a claim, with the lease heartbeat already
+running, and before `build_transaction`; after a recycle or an idle release
+the next claim opens a new one. See
+[Long-running queue worker](api.md#long-running-queue-worker).
 
 Your scope owns its setup and cleanup errors. For `run_queue_loop`, setup
 failures stop the run before any claim, and cleanup failures propagate after

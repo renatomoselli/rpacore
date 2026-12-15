@@ -781,7 +781,6 @@ assert "durable outcome is unconfirmed" in result.stderr, result.stderr
 assert "Project execution failed: controlled-final-checkpoint-failure" in result.stderr
 print("Installed receipt smoke passed: successful run and final-checkpoint abort")
 print("Limitation: custom checkpoint injection bypasses transient SQLite retries")
-
 '''.replace("__RECOVERY_RECIPE_FILES__", repr(recipe_files))
 
 

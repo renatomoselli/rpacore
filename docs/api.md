@@ -527,9 +527,9 @@ Worker arguments (all keyword-only after `credentials`):
   seconds or more when an item settles.
 - `recycle_after_failures=None`: exit the scope after this many items in a row
   settled without completing.
-- `scope_check=None`: callable receiving a copy of the scope resources;
-  returning `False` or raising exits the scope as unhealthy without changing
-  the item's outcome.
+- `scope_check=None`: callable receiving a copy of the scope resources after
+  each item; a false result or an exception exits the scope as unhealthy
+  without changing the item's outcome.
 - `worker_id=""`: claim identity; when empty, the machine hostname is used.
 - `stop_event=None`: a `threading.Event` the worker checks between polls;
   setting it stops with `"stop_event"` after the item in flight.
@@ -554,7 +554,10 @@ Differences from `run_queue_loop`:
   so objects from a released or recycled scope never reach a later item.
 - The worker never suppresses an error through the scope's `__exit__`: when
   item processing raises, the scope is exited once with that exception and
-  the exception propagates even if `__exit__` returns a true value.
+  the exception propagates even if `__exit__` returns a true value. A failure
+  inside that `__exit__` is added to the exception as a note, except that
+  `MemoryError`, `KeyboardInterrupt`, or `SystemExit` replaces an ordinary
+  exception.
 - One item's lease loss does not stop the worker: the item is counted as
   failed and lease-lost, no `complete()` or `fail()` call is made for it, and
   the worker claims the next item. Exhausted claim retries under SQLite lock

@@ -366,6 +366,11 @@ def _prepare_queue_run(
     worker_id: str,
     stop_event: threading.Event | None,
 ) -> tuple[str, ...] | None:
+    """Validate the run arguments and prepare transaction storage.
+
+    Returns the materialized transition state fields, or ``None`` when a stop
+    was requested during preparation.
+    """
     fields_tuple = _validate_transition_args(transition_sink, transition_state_fields)
     if transaction_db_path is not None:
         _require_checkpoint_provider(queue)
@@ -396,6 +401,7 @@ def _finish_queue_run(
     worker_id: str,
     extra: dict[str, object] | None = None,
 ) -> None:
+    """Call ``on_finish`` once, then log the run as completed or aborted."""
     try:
         if on_finish is not None:
             try:
@@ -436,16 +442,10 @@ def _finish_queue_run(
 
 
 def _uses_builtin_claim(queue: QueueProvider) -> bool:
+    """Whether claims run ``SqliteQueue.next_item``, whose lock failures leave no claim."""
     return (
         isinstance(queue, SqliteQueue)
         and getattr(queue.next_item, "__func__", None) is SqliteQueue.next_item
-    )
-
-
-def _is_builtin_probe(queue: QueueProvider, probe: object, method_name: str) -> bool:
-    """True when ``probe`` is SqliteQueue's own method on a built-in-claim queue."""
-    return _uses_builtin_claim(queue) and (
-        getattr(probe, "__func__", None) is getattr(SqliteQueue, method_name, None)
     )
 
 
@@ -499,7 +499,7 @@ def _run_items(
             after_item=after_item,
             retry_business_failures=retry_business_failures,
             transaction_db_path=transaction_db_path,
-            shared_resources=shared_resources,
+            item_resources=lambda: shared_resources,
             summary=summary,
             transition_sink=transition_sink,
             transition_state_fields=transition_state_fields,
@@ -541,7 +541,7 @@ def _settle_scope_entry_failure(
     except _FATAL_SIGNALS:
         raise
     except Exception:
-        pass
+        pass  # The lease is not known to be lost; the fail transition decides.
     try:
         _fail_claimed_item(
             queue,
@@ -581,14 +581,18 @@ def _run_one_claimed_item(
     after_item: Callable[[QueueItem, Transaction | None, Exception | None], None] | None,
     retry_business_failures: bool,
     transaction_db_path: str | None,
-    shared_resources: dict[str, object] | None = None,
+    item_resources: Callable[[], dict[str, object]],
     summary: QueueRunSummary,
     transition_sink: Callable[[ExecutionTransition], None] | None,
     transition_state_fields: tuple[str, ...],
     lease_loss_stops: bool = True,
-    scope_opener: Callable[[], dict[str, object]] | None = None,
 ) -> bool:
-    """Run one claimed item under its lease heartbeat; return whether to continue."""
+    """Run one claimed item under its lease heartbeat; return whether to continue.
+
+    ``item_resources`` is called once the heartbeat runs, so a worker can enter
+    a slow resource scope there without losing the lease. When it raises, the
+    item is failed for retry and the exception propagates.
+    """
     summary.processed += 1
     log.info(
         "Processing queue item",
@@ -596,26 +600,23 @@ def _run_one_claimed_item(
     )
     heartbeat = _start_lease_heartbeat(queue, item, worker_id=worker_id, log=log)
     try:
-        if scope_opener is not None:
-            try:
-                shared_resources = scope_opener()
-            except _FATAL_SIGNALS:
-                raise
-            except Exception as error:
-                _settle_scope_entry_failure(
-                    queue,
-                    item,
-                    worker_id=worker_id,
-                    log=log,
-                    summary=summary,
-                    heartbeat=heartbeat,
-                    error=error,
-                    retry_business_failures=retry_business_failures,
-                    lease_loss_stops=lease_loss_stops,
-                )
-                raise error
-        elif shared_resources is None:
-            shared_resources = {}
+        try:
+            shared_resources = item_resources()
+        except _FATAL_SIGNALS:
+            raise
+        except Exception as error:
+            _settle_scope_entry_failure(
+                queue,
+                item,
+                worker_id=worker_id,
+                log=log,
+                summary=summary,
+                heartbeat=heartbeat,
+                error=error,
+                retry_business_failures=retry_business_failures,
+                lease_loss_stops=lease_loss_stops,
+            )
+            raise
         return _run_claimed_item(
             queue=queue,
             engine=engine,
@@ -1085,14 +1086,12 @@ def _start_lease_heartbeat(
         thread=threading.Thread(target=lambda: None),
     )
 
+    started_at = _monotonic()
+
     def run() -> None:
-        interval = _lease_renewal_interval(queue)
-        lease_seconds = _lease_timeout_seconds(queue)
-        threshold = 2 * interval
-        if lease_seconds is not None:
-            threshold = min(threshold, lease_seconds / 2)
-        last = _monotonic()
+        last_renewal = started_at
         while not stop_event.is_set():
+            interval = _lease_renewal_interval(queue)
             if stop_event.wait(interval):
                 return
             try:
@@ -1111,20 +1110,16 @@ def _start_lease_heartbeat(
             if error is not None:
                 heartbeat.error = _renewal_failure(item.id, error)
                 return
-            now = _monotonic()
-            gap = now - last
-            last = now
-            if gap > threshold:
-                log.warning(
-                    "Lease renewal was late; the heartbeat thread may be starved",
-                    extra={
-                        "event": "queue_lease_renewal_late",
-                        "queue_item_id": item.id,
-                        "worker_id": worker_id,
-                        "gap_seconds": gap,
-                        "lease_timeout": lease_seconds,
-                    },
-                )
+            renewed_at = _monotonic()
+            _warn_if_renewal_late(
+                queue,
+                item,
+                worker_id=worker_id,
+                log=log,
+                interval=interval,
+                gap=renewed_at - last_renewal,
+            )
+            last_renewal = renewed_at
 
     heartbeat.thread = threading.Thread(
         name=f"rpacore-lease-{item.id}",
@@ -1138,6 +1133,33 @@ def _start_lease_heartbeat(
 def _stop_lease_heartbeat(heartbeat: _LeaseHeartbeat) -> None:
     heartbeat.stop_event.set()
     heartbeat.thread.join()
+
+
+def _warn_if_renewal_late(
+    queue: QueueProvider,
+    item: QueueItem,
+    *,
+    worker_id: str,
+    log: logging.Logger,
+    interval: float,
+    gap: float,
+) -> None:
+    """Warn when ``gap`` exceeds two renewal intervals or half the lease."""
+    lease_timeout = _lease_timeout_seconds(queue)
+    threshold = 2 * interval
+    if lease_timeout is not None:
+        threshold = min(threshold, lease_timeout / 2)
+    if gap > threshold:
+        log.warning(
+            "Lease renewal was late; the heartbeat thread may be starved",
+            extra={
+                "event": "queue_lease_renewal_late",
+                "queue_item_id": item.id,
+                "worker_id": worker_id,
+                "gap_seconds": gap,
+                "lease_timeout": lease_timeout,
+            },
+        )
 
 
 def _stop_lease_heartbeat_preserving_error(heartbeat: _LeaseHeartbeat) -> None:
@@ -1165,17 +1187,11 @@ def _lease_timeout_seconds(queue: QueueProvider) -> float | None:
     return None
 
 
-def _lease_renewal_interval_from_seconds(lease_timeout: float | None) -> float:
-    if lease_timeout is not None:
-        return min(
-            max(lease_timeout / 3.0, 0.1),
-            _DEFAULT_LEASE_RENEWAL_INTERVAL_SECONDS,
-        )
-    return _DEFAULT_LEASE_RENEWAL_INTERVAL_SECONDS
-
-
 def _lease_renewal_interval(queue: QueueProvider) -> float:
-    return _lease_renewal_interval_from_seconds(_lease_timeout_seconds(queue))
+    lease_timeout = _lease_timeout_seconds(queue)
+    if lease_timeout is None:
+        return _DEFAULT_LEASE_RENEWAL_INTERVAL_SECONDS
+    return min(max(lease_timeout / 3.0, 0.1), _DEFAULT_LEASE_RENEWAL_INTERVAL_SECONDS)
 
 
 def _renew_lease_with_retries(
