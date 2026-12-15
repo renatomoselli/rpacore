@@ -33,6 +33,14 @@ def _write_minimal_repo(root: Path, *, release_metadata: bool = False) -> None:
     (root / "MAINTAINERS.md").write_text("# Maintainers\n", encoding="utf-8")
     (root / "docs" / "README.md").write_text("# Docs\n\n[API](api.md)\n", encoding="utf-8")
     (root / "docs" / "api.md").write_text("# API Reference\n\n`Engine`\n", encoding="utf-8")
+    (root / "docs" / "config.md").write_text(
+        "# Config\n\ncanonical transaction JSON v4 payload. report format v4;\n",
+        encoding="utf-8",
+    )
+    (root / "docs" / "durability.md").write_text(
+        '# Durability\n\n```text\ncomponent = "transactions"\nversion   = 11\n```\n',
+        encoding="utf-8",
+    )
     (root / "rpacore" / "__init__.py").write_text('__all__ = ["Engine"]\n', encoding="utf-8")
     if release_metadata:
         (root / "README.md").write_text(
@@ -506,7 +514,7 @@ def test_verify_docs_limits_durability_exception_to_migration_section(
 ) -> None:
     _write_minimal_repo(tmp_path)
     (tmp_path / "docs" / "durability.md").write_text(
-        "# Durability\n\n## Runtime\n\nUse `skills` during execution.\n",
+        '# Durability\n\n```text\ncomponent = "transactions"\nversion   = 11\n```\n\n## Runtime\n\nUse `skills` during execution.\n',
         encoding="utf-8",
     )
 
@@ -522,7 +530,7 @@ def test_verify_docs_allows_retired_vocabulary_in_durability_migration_section(
 ) -> None:
     _write_minimal_repo(tmp_path)
     (tmp_path / "docs" / "durability.md").write_text(
-        "# Durability\n\n## Migrations\n\nVersion 1 stores `skills`.\n",
+        '# Durability\n\n```text\ncomponent = "transactions"\nversion   = 11\n```\n\n## Migrations\n\nVersion 1 stores `skills`.\n',
         encoding="utf-8",
     )
 
@@ -628,6 +636,28 @@ def test_anchors_skips_empty_slugs(tmp_path: Path) -> None:
     doc.write_text("# !!!\n\n## Intro\n", encoding="utf-8")
 
     assert _anchors(doc) == {"intro"}
+
+
+def test_verify_docs_reports_stale_current_format_versions(tmp_path: Path) -> None:
+    _write_minimal_repo(tmp_path)
+    (tmp_path / "docs" / "config.md").write_text(
+        "# Config\n\ncanonical transaction JSON v3 payload. report format v3;\n",
+        encoding="utf-8",
+    )
+    (tmp_path / "docs" / "durability.md").write_text(
+        '# Durability\n\n```text\ncomponent = "transactions"\nversion   = 10\n```\n',
+        encoding="utf-8",
+    )
+
+    findings = verify_docs(tmp_path)
+
+    messages = [finding.message for finding in findings]
+    assert "current-version documentation must contain: transaction JSON v4" in messages
+    assert "stale current-version documentation must not contain: transaction JSON v3" in messages
+    assert (
+        "current-version documentation must record the transactions component at version 11"
+        in messages
+    )
 
 
 def test_is_dev_url_detects_loopback_hosts() -> None:

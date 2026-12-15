@@ -115,6 +115,37 @@ versions they do not support.
 Unhandled exceptions from step code are recorded as system failures.
 `MemoryError` is not masked by checkpoint errors.
 
+Both `BusinessException` and `SystemException` carry two plain attributes —
+not constructor parameters — that the Engine records from the exception the
+step actually raised: `original_exception_class` (a `str`, default `""`) and
+`cause_exception_classes` (a `tuple[str, ...]`, default `()`). The original
+class is the raised class's qualified `<__module__>.<__qualname__>` name, with
+`<unknown>` in place of a part whose read is not a string or itself raises.
+The cause list follows CPython's own chain rule, nearest cause first and
+excluding the original exception itself: follow `__cause__`; when it is
+`None` and `__suppress_context__` is unset, follow `__context__` instead (so
+`raise X from None` records no causes, while an explicit `__cause__` is
+followed regardless of suppression). The walk stops before an exception
+already visited, so cyclic chains terminate with each distinct exception at
+most once, and it keeps at most 16 cause classes with no truncation marker.
+A `__cause__`/`__context__` read that raises ends the walk with the classes
+recorded so far.
+An `ExceptionGroup` is recorded as its own class with its own
+`__cause__`/`__context__` chain; its members are not walked as causes. A
+legacy exception loaded from a database that predates schema v11 carries
+`""` and `()` — not recorded — and saving it again never invents a class.
+
+For an exception that is neither a `BusinessException` nor a
+`SystemException`, the Engine records a `SystemException` wrapper whose
+message names the original type in CPython's traceback naming — the
+`__qualname__` alone for classes in `builtins` or `__main__`, otherwise the
+qualified name — followed by `: ` and `str(exc)`, as in
+`KeyError: 'missing_key'`. When `str(exc)` is empty the message is the type
+name alone; when `str(exc)` raises an `Exception` the message is the type
+name followed by `: <exception str() failed>`. An exception the step raises
+as a `BusinessException` or `SystemException` (subclasses included) keeps its
+own message and class, and its chain is recorded the same way.
+
 `BusinessException` and `SystemException` accept an optional `code=`. Codes are
 empty or lowercase dot-separated ASCII namespaces, such as
 `acme.invoice.missing_number`; `rpacore.*` is reserved for framework-owned
@@ -146,8 +177,8 @@ explicit same-ID resume, applies this rule.
 | `list_transactions(db_path, readonly=None)` | List persisted transactions, newest first by UTC instant. `readonly=True` requires an existing current-schema database and never migrates it. Explicit `readonly=None` is the default mode. Its `since` filter selects by UTC instant: a naive `datetime` or `date` warns with `FutureWarning` and is read as UTC (an error in 0.5), and unlike `query_transactions` it compares legacy rows without a timezone as UTC instead of excluding them. | Reads SQLite; default mode can migrate older schemas. A default-mode call which creates or migrates the database warns with `FutureWarning` in 0.4.x; the default becomes `readonly=True` in 0.5, and explicit `readonly=False` keeps the writing behavior without the warning. A selected transaction removed by concurrent cleanup before deferred load is omitted; other load failures propagate. |
 | `TransactionSummary`, `TransactionPage`, `query_transactions(...)` | Versioned, lightweight transaction query page. | Read-only by default and requires a current schema. Supports exact status-set, UTC window, reference, and top-level metadata filters. Results are ordered by normalized UTC creation time descending then id ascending; opaque cursors are bound to those filters. |
 | `resume_transaction(transaction_id, steps, db_path=..., definition_identity=...)` | Load, validate, and prepare a persisted transaction for retry. | Requires an exact identity match for non-successful records before any in-memory mutation, reattaches executable steps, preserves history-proven skips caused by a halting business failure, and appends resume history when needed, including one `step_interrupted` entry for each step persisted `IN_PROGRESS`, which then runs again. Successful records return unchanged as an idempotent no-op. |
-| `serialize_transaction(transaction)` | Convert a transaction to a JSON-safe format-v3 record. | Includes `definition_identity`, validates durable JSON fields without requiring executable wiring, and performs no I/O. |
-| `TRANSACTION_FORMAT_VERSION` | Current serialized transaction format version (`3`). | No side effects. |
+| `serialize_transaction(transaction)` | Convert a transaction to a JSON-safe format-v4 record. | Includes `definition_identity`, validates durable JSON fields without requiring executable wiring, and performs no I/O. |
+| `TRANSACTION_FORMAT_VERSION` | Current format version (`4`). | No side effects. |
 
 ## Configuration and Paths
 
@@ -212,7 +243,7 @@ and the [existing-project edit](config.md#credential-selection-in-existing-proje
 | --- | --- | --- |
 | `CredentialProvider`, `EnvCredentialProvider`, `KeyringCredentialProvider`, `CredentialNotFoundError`, `build_credential_provider` | Resolve credentials from documented providers. | Environment/keyring reads depending on provider. Credentials are not persisted by RPA Core. |
 | `configure_logger`, `get_logger`, `bind_log_context` | Configure stdlib logging and scoped correlation. | Successful configuration atomically replaces RPA Core-owned handlers while preserving application handlers. Invalid configuration leaves the logger unchanged. Context is restored when a binding scope exits. |
-| `ArtifactReport`, `OutcomeReport`, `ReportRecord`, `StepReport`, `TransactionReport`, `generate_report`, `render_json`, `render_html`, `render_text` | Build and render transaction reports. | `TransactionReport.outcome` directly projects captured terminal category, retry disposition, and optional failure code; it does not infer them from status, history, or queue attempts. `TransactionReport.record` is an immutable, JSON-safe report format v3 record; `render_json()` returns its canonical JSON. Report generation snapshots JSON-safe nested data and exceptions; rendering has no file I/O. |
+| `ArtifactReport`, `OutcomeReport`, `ReportRecord`, `StepReport`, `TransactionReport`, `generate_report`, `render_json`, `render_html`, `render_text` | Build and render transaction reports. | `TransactionReport.outcome` directly projects captured terminal category, retry disposition, and optional failure code; it does not infer them from status, history, or queue attempts. `TransactionReport.record` is an immutable, JSON-safe report format v4 record; `render_json()` returns its canonical JSON. Report generation snapshots JSON-safe nested data and exceptions; rendering has no file I/O. |
 | `Notifier`, `EmailNotifier`, `WebhookNotifier`, `build_notifiers`, `dispatch` | Send notifications. | Dispatch gives each notifier an isolated report snapshot. SMTP or HTTP requests occur when configured. Payloads can contain sensitive transaction data. |
 
 `dispatch(notifiers, report, *, logger=None, on_failure=None)` makes at most
@@ -247,16 +278,28 @@ Delivery is best-effort; an ambiguous acknowledgement may cause duplicates,
 while exhaustion or process exit may lose a notification. No durable outbox,
 delivery history or replay is provided. Use receiver-side deduplication with
 transaction identity, or own delivery directly through `send` when single-call
-control is needed. No schema migration or examples-project update is required.
+control is needed. This retry behavior requires no schema migration or
+examples-project update.
 
-`ReportRecord` is report format v3: a frozen JSON-safe record formed once by
+`ReportRecord` is report format v4: a frozen JSON-safe record formed once by
 `generate_report()`. `render_json()`, `render_text()`, and `render_html()` all
 derive their output from that record, so later mutation of the legacy
 `TransactionReport` convenience fields cannot change rendered operator truth.
-The record carries `report_format_version: 3`; consumers reading its fields
+The record carries `report_format_version: 4`; consumers reading its fields
 should gate on that version. Its embedded `transaction_record` snapshot is a
-canonical transaction-v3 record that includes `definition_identity` and uses
-the current step vocabulary.
+canonical transaction-v4 record that includes `definition_identity` and uses
+the current step vocabulary. Each `steps[].exceptions[]` entry also carries
+the recorded `original_exception_class` and `cause_exception_classes`. The
+text renderer prints `class: <original_exception_class>` under each
+exception — `class: (not recorded)` when the recorded class is empty, as for
+exceptions loaded from databases predating schema v11 — and, only when the
+cause list is non-empty, `causes: <classes joined by ", ">`. The HTML
+renderer shows the same class and causes values inline, HTML-escaped. An
+entry whose class fields are missing or wrongly typed (for example a
+non-string original, a non-tuple cause list, or a tuple containing a
+non-string) makes the record incomplete instead of raising: `complete:
+false` with the `rpacore.report.record_serialization_failed` error and empty
+`steps`.
 The decoded record has `complete` and `errors` fields. If canonical transaction
 serialization or record encoding cannot complete, it remains renderable with
 `complete: false`, a stable `rpacore.report.*` error code, and only the
@@ -291,7 +334,7 @@ values remain intact in report JSON, text, and persisted exceptions.
 
 `WebhookNotifier` preserves its existing payload by default. Set
 `notification.webhook.include_report = true` to add a `report` member
-containing report format v3. This is opt-in because reports include existing
+containing report format v4. This is opt-in because reports include existing
 diagnostic metadata, artifact paths, and exception details.
 
 ### Logging format contract
@@ -307,8 +350,10 @@ namespaced `event`, `message`, and nested `attributes`. Exception details use
 `exception.type`, `exception.message`, and `exception.stacktrace`; explicit
 stack information is `stacktrace`. The `exception` member is present when the
 record carries an exception. On `step_failed` for an unexpected exception,
-`exception.type` names the original class while `attributes.exception_type`
-stays the recorded `SystemException`. V3 intentionally keeps attributes
+the log message is `Step failed: ` followed by the recorded wrapper message
+(`KeyError: 'missing_key'` for a missing key), `exception.type` names the
+original class while `attributes.exception_type` stays the recorded
+`SystemException`. V3 intentionally keeps attributes
 separate from the envelope and omits automatic config, credential, resource,
 state, metadata, path, and URL fields. Framework event names are prefixed
 with `rpacore.` and use dot separators; for example, `queue_run_completed`

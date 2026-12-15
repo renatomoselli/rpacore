@@ -184,7 +184,7 @@ verification.
 Webhook URLs must use `http` or `https`. Local and private hosts are allowed
 because webhook endpoints are trusted operator configuration. Treat webhook
 targets as sensitive. `include_transaction` adds the existing canonical
-transaction JSON v3 payload. `include_report` separately adds report format v3;
+transaction JSON v4 payload. `include_report` separately adds report format v4;
 it is disabled by default because it includes diagnostic metadata, artifact
 paths, and exception details. Enabling either option does not alter the default
 webhook fields.

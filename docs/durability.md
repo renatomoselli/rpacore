@@ -644,14 +644,14 @@ exceptions, history, and the canonical transaction record. Its `outcome` view
 directly projects the transaction's captured terminal category, retry
 disposition, and optional failure code; it reports `unknown` rather than
 reconstructing missing truth from lifecycle status, history, or queue attempts.
-Canonical transaction format v3 includes the caller-owned definition identity
-and current step vocabulary. Report format v3 embeds that canonical record.
+Canonical transaction format v4 includes the caller-owned definition identity
+and current step vocabulary. Report format v4 embeds that canonical record.
 `dispatch()` gives each notifier
 a fresh snapshot, so one notifier cannot mutate the transaction, the source
 report, or a later notifier's view. Unsupported arbitrary runtime objects are
 not recursively cloned; they do not belong in durable report data.
 
-Canonical transaction format v3 is closed. A framework-owned field may
+Canonical transaction format v4 is closed. A framework-owned field may
 not be added, removed, renamed, retyped, or given a new meaning without a new
 transaction format version. Query-page fields follow the same rule. Query
 cursors are opaque, remain bound to their filters, and must be accepted only by
@@ -951,7 +951,7 @@ The current transaction persistence component is recorded as:
 
 ```text
 component = "transactions"
-version   = 10
+version   = 11
 ```
 
 The SQLite queue records its own component version:
@@ -973,7 +973,7 @@ transaction schema and never migrates.
 ## Migrations
 
 Transaction schema migrations are explicit and sequential. The current latest
-transaction schema is version 10.
+transaction schema is version 11.
 
 Version 1 stores:
 
@@ -1042,8 +1042,20 @@ event values become `step_*`. The migration rebuilds constrained tables in one
 transaction, preserves all row values other than those explicit names, and
 rolls back the schema and version marker together on failure.
 
+Version 11 adds `exceptions.original_exception_class`
+(`TEXT NOT NULL DEFAULT ''`) and `exceptions.cause_exception_classes`
+(`TEXT NOT NULL DEFAULT '[]'`). The migration adds only those two columns;
+every pre-existing row keeps its values. A legacy exception row therefore
+loads with an empty class and no causes — the class was not recorded, and no
+class is invented for it. A v10 database is migrated to schema 11 by a
+write-capable call such as `query_transactions(db_path, readonly=False)` or
+`save_transaction` before read-only inspection works: read-only paths refuse
+an un-migrated v10 file without writing it. After migration, a schema version
+11 database cannot be opened by an older rpacore; there is no downgrade path,
+so stop workers and back up before upgrading.
+
 Private-development databases created before component schema versions are still
-readable. When opened, they are migrated to transaction schema version 10 by
+readable. When opened, they are migrated to transaction schema version 11 by
 adding missing columns and recording the component version.
 
 Migration defaults must not invent execution history. Current legacy defaults
@@ -1062,6 +1074,8 @@ are deliberately limited:
 - missing outcome category and retry disposition default to `unknown`
 - missing transaction and exception failure codes default to empty strings
 - missing definition identity defaults to an empty, unidentified value
+- missing `original_exception_class` defaults to `''` (not recorded) and
+  missing `cause_exception_classes` defaults to `'[]'` (no recorded causes)
 
 Future persisted models must add fixture-based migration tests from the previous
 latest schema to the new latest schema.
@@ -1156,7 +1170,7 @@ this does not create a daemon or register a schedule. Existing queue application
 and examples must arrange later invocations or select zero delay; no examples
 files are modified automatically. Queue JSON consumers must adopt schema v3 and
 library pages format 2; cursor v1, transaction records and Engine policy remain
-unchanged. See [queue compatibility](cli.md#queue-machine-readable-compatibility).
+unchanged by those queue format changes. See [queue compatibility](cli.md#queue-machine-readable-compatibility).
 
 ## Crash Behavior
 

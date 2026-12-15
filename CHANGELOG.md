@@ -6,6 +6,12 @@ All notable user-facing changes are recorded here.
 
 ### Added
 
+- Every recorded step exception now durably carries its original exception
+  class (`original_exception_class`) and the classes of its cause chain
+  (`cause_exception_classes`, nearest first, at most 16), visible in
+  `rpacore transaction show`, reports, notifications and exports. Legacy
+  exceptions carry an empty class (not recorded); transaction schema v11 adds
+  the two columns with empty defaults.
 - Added `run_queue_worker`, a long-running queue worker that waits for new and
   delayed work and stops on a stop event, an item count, or a duration,
   returning `QueueWorkerSummary` with a `QueueWorkerStopReason`.
@@ -55,6 +61,15 @@ All notable user-facing changes are recorded here.
 
 ### Changed
 
+- Breaking format and message changes for v0.5: transaction schema v11 (a
+  v10 database is migrated by a write-capable call before read-only
+  inspection works, and a migrated database cannot be opened by older
+  rpacore), transaction format 4, report format 4, export format 3, and CLI
+  transaction JSON `schema_version` 4. An unexpected step exception's
+  persisted message now names its type — `KeyError: 'missing_key'` instead
+  of only `'missing_key'`. An examples-repository update is required: the
+  example tests that pin report format 3 or export format 2 must adopt the
+  new versions when the examples adopt v0.5.
 - `force_fail(retry=True)` past the retry budget now raises `ValueError`
   naming `requeue` and changes nothing, instead of incrementing `retry_count`
   past `max_retries`; use `requeue` to give an exhausted item a fresh attempt.

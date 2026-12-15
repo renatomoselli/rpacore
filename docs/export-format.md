@@ -17,8 +17,8 @@ rpacore transaction export --db path/to/rpacore.db --transaction-id ID --format 
 rpacore transaction export --db path/to/rpacore.db --transaction-id ID --format ndjson
 ```
 
-JSON contains one canonical transaction-v3 entry; NDJSON contains one line.
-Export remains v2 with no new envelope field. Blank/whitespace-only IDs are
+JSON contains one canonical transaction-v4 entry; NDJSON contains one line.
+Export is v3 with the v2 envelope fields unchanged. Blank/whitespace-only IDs are
 usage errors (`2`) before storage access; other IDs are passed unchanged.
 A missing/deleted selected record or unavailable/incompatible database fails
 (`1`) with diagnostics on stderr and empty stdout, never an all-record fallback
@@ -27,7 +27,7 @@ traversal below is unchanged. Both paths buffer serialization before publishing
 stdout, so record/serialization failures publish no partial export.
 
 Canonical exports do not include captured outcome projections; use report
-format v3 or [CLI list/show v3](cli.md#machine-readable-compatibility) for that
+format v4 or [CLI list/show v4](cli.md#machine-readable-compatibility) for that
 truth.
 
 ## JSON
@@ -36,7 +36,7 @@ JSON export writes one envelope:
 
 ```json
 {
-  "export_format_version": 2,
+  "export_format_version": 3,
   "framework_version": "0.4.1",
   "exported_at": "2026-01-01T00:00:00+00:00",
   "transactions": []
@@ -45,11 +45,14 @@ JSON export writes one envelope:
 
 Each entry in `transactions` is the canonical serialized transaction record and
 contains `transaction_format_version`. The current transaction format is version
-3 and includes the caller-owned `definition_identity` used for recovery
+4 and includes the caller-owned `definition_identity` used for recovery
 compatibility. An empty identity marks a legacy or inspection-only record.
+Each recorded exception entry also carries `original_exception_class` and
+`cause_exception_classes`; a legacy exception that predates schema v11 carries
+an empty class and an empty cause list (not recorded).
 
-Report and notifier payloads use the separate report format version 3, which
-embeds the canonical transaction-v3 record.
+Report and notifier payloads use the separate report format version 4, which
+embeds the canonical transaction-v4 record.
 
 ## Compatibility
 
@@ -80,7 +83,8 @@ record. Consumers should parse each line independently.
 ## Sensitive Data
 
 Machine-readable transaction records can include user-supplied state, metadata,
-step arguments, exception messages, and artifact metadata. They do not include
-runtime resources, config, credentials, or artifact file contents.
+step arguments, exception messages and exception class names, and artifact
+metadata. They do not include runtime resources, config, credentials, or
+artifact file contents.
 
 Export files should be handled as sensitive business data.

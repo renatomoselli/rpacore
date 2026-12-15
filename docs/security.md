@@ -25,7 +25,8 @@ content:
 - `config.toml` and `rpacore.toml`
 - transaction state and metadata
 - step arguments
-- exception messages
+- exception messages and original exception class names
+  (`original_exception_class`, `cause_exception_classes`)
 - text and JSON logs
 - text and HTML reports
 - JSON and NDJSON exports
@@ -70,12 +71,19 @@ name.
 Exception messages, formatted tracebacks, explicit stack information, and
 ordinary string values are emitted verbatim; RPA Core cannot reliably infer
 which free-form content is secret. Do not place credentials or sensitive
-payload values in exception messages, local variables rendered by custom
-tracebacks, event names, or log strings. Apply access controls and retention
-policy to both text and JSON logs. Tracebacks of unexpected step exceptions,
-including rendered source lines, are emitted verbatim into text and JSON
-logs, so credentials and sensitive values belong neither in exception
-messages nor in literal source lines of steps.
+payload values in exception messages or exception class names, local
+variables rendered by custom tracebacks, event names, or log strings. Apply
+access controls and retention policy to both text and JSON logs. Tracebacks
+of unexpected step exceptions, including rendered source lines, are emitted
+verbatim into text and JSON logs, so credentials and sensitive values belong
+neither in exception messages nor in literal source lines of steps.
+
+Persisted exception class names (`original_exception_class` and
+`cause_exception_classes`) and exception messages reach the transaction
+database, reports, notification payloads, and exports, so treat those
+surfaces like the databases and files that already carry exception text.
+Tracebacks stay in logs only: no traceback text or frame values are written
+to the transaction database, a report, a notification, or an export.
 
 An execution-transition sink receives lifecycle identifiers, status and outcome
 facts, plus only the transaction-state keys named by
@@ -175,9 +183,11 @@ Email notifications can attach screenshots referenced by reports when
 Reports and notification payloads include artifact records and paths, not
 artifact file contents.
 
-The optional `notification.webhook.include_report` payload is report format v3
+The optional `notification.webhook.include_report` payload is report format v4
 and includes the existing report diagnostic surfaces: metadata, artifact paths,
-and exception messages/actions/screenshot paths. It is disabled by default;
+exception messages/actions/screenshot paths, and exception class names
+(`original_exception_class` and `cause_exception_classes`). It is disabled by
+default;
 enable it only for a trusted endpoint with an appropriate retention policy.
 
 `rpacore doctor` is local and read-only. Its results intentionally omit
@@ -227,4 +237,5 @@ process arguments. Continuation instructions omit those values, but a cursor
 is an opaque continuation token rather than a credential or encrypted support
 bundle; avoid sharing it unnecessarily. CLI list/show JSON and single-record
 exports still include sensitive canonical records. Selecting one ID reduces
-scope but does not redact its state, metadata, arguments, or exception messages.
+scope but does not redact its state, metadata, arguments, exception messages,
+or exception class names.

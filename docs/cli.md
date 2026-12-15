@@ -450,7 +450,13 @@ rpacore transaction export --transaction-id ID --format json
 
 Human list/show display the captured outcome category, retry disposition, and
 failure code (including `unknown` and an empty code). These values are read
-from the transaction, never inferred from its last step or exception text. A
+from the transaction, never inferred from its last step or exception text.
+Human `transaction show` also prints, under each step exception, a
+`class: <original_exception_class>` line — `class: (not recorded)` when the
+recorded class is empty (the common case is an exception predating schema
+v11) — and, only when the recorded cause list is non-empty, a
+`causes: <classes joined by ", ">` line listing the cause classes nearest
+first. A
 failed transaction can contain a later successful step. `--run-id` is only an
 exact match against application metadata; applications choose their own values.
 Human continuation instructions apply whether the database was selected with
@@ -458,13 +464,13 @@ Human continuation instructions apply whether the database was selected with
 
 ### Machine-readable compatibility
 
-List and show now emit `schema_version: 3` to expose stored outcome truth
-without changing the closed canonical transaction-v3 record. These framework
+List and show now emit `schema_version: 4` to expose stored outcome truth
+alongside the closed canonical transaction-v4 record. These framework
 fields are closed and independently versioned from the nested transaction:
 
 ```json
 {
-  "schema_version": 3,
+  "schema_version": 4,
   "command": "transaction:list",
   "limit": 100,
   "transactions": [],
@@ -473,15 +479,17 @@ fields are closed and independently versioned from the nested transaction:
 }
 ```
 
-Each list entry has exactly `transaction` (canonical transaction-v3) and
+Each list entry has exactly `transaction` (canonical transaction-v4) and
 `outcome` (`category`, `retry_disposition`, `failure_code`, all strings).
 Show has exactly `schema_version`, `command` (`transaction:show`), `transaction`,
-and `outcome` with the same meanings. Consumers migrating from CLI v2 must check
+and `outcome` with the same meanings. Consumers migrating from CLI v3 must check
 `schema_version`, unwrap list entries as `entry.transaction` instead of treating
 entries as transaction records, keep show access at `payload.transaction`, and
 read the new outcome beside the record. There is no compatibility-mode flag.
-SQLite schema 10, query/cursor-v1, transaction-v3, and export-v2 remain
-unchanged; this CLI consumer migration requires no database migration.
+Transaction format v4, SQLite schema 11, and export format v3 also changed
+with this release (query/cursor-v1 is unchanged);
+a database still at schema 10 must be migrated by a write-capable call before
+read-only inspection works — see [Migrations](durability.md#migrations).
 
 Continue using the same filters and the returned `next_cursor` while
 `has_more` is true. Human list output supplies the token and continuation
@@ -502,5 +510,5 @@ its record load is omitted. All-record export has no list cap.
 Blank/whitespace-only IDs return `2` before storage access; other IDs are passed
 unchanged. A missing/deleted ID or unavailable/incompatible database returns `1`
 with empty stdout; it never falls back to all records or a successful empty
-export. Both JSON and NDJSON retain export format v2. See the
+export. Both JSON and NDJSON are export format v3. See the
 [Export Format Reference](export-format.md) for buffering and sensitive data.

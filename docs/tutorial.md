@@ -232,8 +232,8 @@ Use the transaction id printed by `python .\main.py` or listed by
 by the checkpoint callback.
 
 JSON and NDJSON output are intended for tools. Treat exports as sensitive
-business data because they can include state, metadata, step arguments, and
-exception messages.
+business data because they can include state, metadata, step arguments,
+exception messages, and exception class names.
 
 ## Step 10: Add A CLI Manifest
 

@@ -473,6 +473,52 @@ def _check_release_version_docs(
     return findings
 
 
+def _check_current_format_versions(root: Path) -> list[Finding]:
+    findings: list[Finding] = []
+    required = {
+        Path("docs/config.md"): ("transaction JSON v4", "report format v4"),
+    }
+    forbidden = {
+        Path("docs/config.md"): ("transaction JSON v3", "report format v3"),
+    }
+    for relative, expected_values in required.items():
+        try:
+            text = (root / relative).read_text(encoding="utf-8")
+        except (OSError, UnicodeError) as exc:
+            findings.append(
+                Finding(relative, 1, f"cannot read release version documentation: {exc}")
+            )
+            continue
+        for expected in expected_values:
+            if expected not in text:
+                findings.append(
+                    Finding(relative, 1, f"current-version documentation must contain: {expected}")
+                )
+        for stale in forbidden.get(relative, ()):
+            if stale in text:
+                findings.append(
+                    Finding(relative, 1, f"stale current-version documentation must not contain: {stale}")
+                )
+    durability = Path("docs/durability.md")
+    try:
+        durability_text = (root / durability).read_text(encoding="utf-8")
+    except (OSError, UnicodeError) as exc:
+        findings.append(
+            Finding(durability, 1, f"cannot read release version documentation: {exc}")
+        )
+    else:
+        match = re.search(r'component = "transactions"\s+version\s+= 11', durability_text)
+        if match is None:
+            findings.append(
+                Finding(
+                    durability,
+                    1,
+                    'current-version documentation must record the transactions component at version 11',
+                )
+            )
+    return findings
+
+
 def _run_check(name: str, check) -> list[Finding]:
     try:
         return check()
@@ -498,6 +544,12 @@ def verify_docs(root: Path, *, expected_release_version: str | None = None) -> l
         )
     )
     findings.extend(_run_check("api-reference", lambda: _check_api_reference(root, docs)))
+    findings.extend(
+        _run_check(
+            "current-format-versions",
+            lambda: _check_current_format_versions(root),
+        )
+    )
     findings.extend(
         _run_check(
             "release-version",
