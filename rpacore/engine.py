@@ -290,6 +290,7 @@ class Engine:
                 step.execute(ctx)
             except BusinessException as exc:
                 exc.retry_number = transaction.retry_count
+                _record_exception_classes(exc, exc)
                 step.status = Status.FAILED
                 step.exceptions.append(exc)
                 transitions.append(transaction, HistoryEvent.STEP_FAILED, step=step)
@@ -308,6 +309,7 @@ class Engine:
                     break
             except SystemException as exc:
                 exc.retry_number = transaction.retry_count
+                _record_exception_classes(exc, exc)
                 step.status = Status.FAILED
                 step.exceptions.append(exc)
                 transitions.append(transaction, HistoryEvent.STEP_FAILED, step=step)
