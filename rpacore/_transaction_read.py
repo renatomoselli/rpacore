@@ -41,7 +41,8 @@ def _read_transaction_rows(conn: sqlite3.Connection, transaction_id: str) -> _Tr
     for step in step_rows:
         exceptions = conn.execute(
             "SELECT exception_type, message, action, retry_number, occurred_at, "
-            "screenshot_path, halts_remaining_steps, code FROM exceptions WHERE step_id = ? ORDER BY id",
+            "screenshot_path, halts_remaining_steps, code, original_exception_class, "
+            "cause_exception_classes FROM exceptions WHERE step_id = ? ORDER BY id",
             (step["id"],),
         ).fetchall()
         steps.append((step, exceptions))
@@ -101,6 +102,8 @@ def _transaction_from_rows(rows: _TransactionRows) -> Transaction:
                     screenshot_path=screenshot,
                     code=er["code"],
                 )
+            exc.original_exception_class = er["original_exception_class"]
+            exc.cause_exception_classes = tuple(json.loads(er["cause_exception_classes"]))
             step.exceptions.append(exc)
         steps.append(step)
 

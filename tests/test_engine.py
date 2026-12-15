@@ -642,8 +642,8 @@ class TestEngineFailureDiagnostics:
     @pytest.mark.parametrize(
         ("step_class", "message", "last_line"),
         [
-            pytest.param(_MissingKeyStep, "'missing_key'", "KeyError: 'missing_key'", id="key-error"),
-            pytest.param(_EmptyMessageStep, "", "RuntimeError", id="empty-message"),
+            pytest.param(_MissingKeyStep, "KeyError: 'missing_key'", "KeyError: 'missing_key'", id="key-error"),
+            pytest.param(_EmptyMessageStep, "RuntimeError", "RuntimeError", id="empty-message"),
         ],
     )
     def test_unexpected_failure_text_log_carries_type_and_traceback(
@@ -689,15 +689,15 @@ class TestEngineFailureDiagnostics:
 
         with closing(sqlite3.connect(db_path)) as conn:
             rows = conn.execute("SELECT exception_type, message FROM exceptions").fetchall()
-        assert rows == [("system", "'missing_key'")]
+        assert rows == [("system", "KeyError: 'missing_key'")]
         wrapper = tx.steps[0].exceptions[-1]
         assert type(wrapper) is SystemException
-        assert str(wrapper) == "'missing_key'"
+        assert str(wrapper) == "KeyError: 'missing_key'"
         assert wrapper.code == "rpacore.system.unexpected"
         assert wrapper.action == "a"
         assert wrapper.retry_number == 0
         failed = _step_failed_record(stream.getvalue())
-        assert failed["message"] == "Step failed: 'missing_key'"
+        assert failed["message"] == "Step failed: KeyError: 'missing_key'"
         assert failed["attributes"]["exception_type"] == "SystemException"
 
     def test_unexpected_failure_plain_stdlib_log_carries_traceback(self) -> None:
@@ -710,7 +710,7 @@ class TestEngineFailureDiagnostics:
         Engine(logger=logger).run(_ctx(tx))
 
         lines = stream.getvalue().splitlines()
-        assert lines[:2] == ["Step failed: 'missing_key'", "Traceback (most recent call last):"]
+        assert lines[:2] == ["Step failed: KeyError: 'missing_key'", "Traceback (most recent call last):"]
         assert lines[-1] == "KeyError: 'missing_key'"
 
     @pytest.mark.parametrize(
@@ -1161,7 +1161,7 @@ class TestEngineDirectStepExecution:
 
         assert tx.status is Status.FAILED
         assert isinstance(step.exceptions[0], SystemException)
-        assert str(step.exceptions[0]) == "service timeout"
+        assert str(step.exceptions[0]) == "TimeoutError: service timeout"
         assert step.exceptions[0].action == "service"
 
     def test_memory_error_propagates(self) -> None:

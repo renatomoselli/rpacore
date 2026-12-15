@@ -11,7 +11,13 @@ from typing import Callable, Iterable, Literal
 from rpacore._json_state import validate_json_object
 from rpacore._kernel import _TransitionEmitter
 from rpacore.context import ProcessContext
-from rpacore.exceptions import BusinessException, ExecutionValidationError, SystemException
+from rpacore.exceptions import (
+    BusinessException,
+    ExecutionValidationError,
+    SystemException,
+    _record_exception_classes,
+    _unexpected_failure_message,
+)
 from rpacore.logger import bind_log_context, get_logger
 from rpacore.outcome import OutcomeCategory, RetryDisposition
 from rpacore.screenshot import capture_screenshot
@@ -322,12 +328,13 @@ class Engine:
                 raise
             except Exception as exc:
                 wrapped = SystemException(
-                    str(exc),
+                    _unexpected_failure_message(exc),
                     action=step.name,
                     retry_number=transaction.retry_count,
                     code="rpacore.system.unexpected",
                 )
                 wrapped.__cause__ = exc
+                _record_exception_classes(wrapped, exc)
                 step.status = Status.FAILED
                 step.exceptions.append(wrapped)
                 transitions.append(transaction, HistoryEvent.STEP_FAILED, step=step)

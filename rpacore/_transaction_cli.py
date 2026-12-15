@@ -204,6 +204,9 @@ def _write_transaction_detail(transaction: Transaction) -> None:
         print(f"  {step.execution_order}. {step.name}: {step.status}")
         for exc in step.exceptions:
             print(f"     - {_exception_kind(exc)}: {exc}")
+            print(f"       class: {exc.original_exception_class or '(not recorded)'}")
+            if exc.cause_exception_classes:
+                print(f"       causes: {', '.join(exc.cause_exception_classes)}")
     print(f"History:     {len(transaction.history)}")
     for entry in transaction.history:
         step_label = "" if not entry.step_name else f" step={entry.step_name}"

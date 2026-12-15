@@ -378,8 +378,9 @@ def _write_transaction_rows(
             conn.execute(
                 "INSERT INTO exceptions "
                 "(step_id, exception_type, message, action, retry_number, "
-                "occurred_at, screenshot_path, halts_remaining_steps, code) "
-                "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)",
+                "occurred_at, screenshot_path, halts_remaining_steps, code, "
+                "original_exception_class, cause_exception_classes) "
+                "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
                 (
                     sid,
                     "business" if isinstance(exc, BusinessException) else "system",
@@ -390,6 +391,8 @@ def _write_transaction_rows(
                     exc.screenshot_path,
                     1 if exc.halts_remaining_steps else 0,
                     exc.code,
+                    exc.original_exception_class,
+                    _canonical_json(list(exc.cause_exception_classes)),
                 ),
             )
     for entry in transaction.history:
