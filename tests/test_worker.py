@@ -2311,6 +2311,25 @@ class _CountingProbeQueue(SqliteQueue):
             {"release_scope_after_idle": 2.5},
             id="release-scope-positive-without-factory",
         ),
+        pytest.param("recycle_after_items", {"recycle_after_items": True}, id="recycle-items-bool"),
+        pytest.param("recycle_after_items", {"recycle_after_items": 1.5}, id="recycle-items-float"),
+        pytest.param("recycle_after_items", {"recycle_after_items": "2"}, id="recycle-items-str"),
+        pytest.param("recycle_after_items", {"recycle_after_items": 0}, id="recycle-items-zero"),
+        pytest.param("recycle_after_items", {"recycle_after_items": -1}, id="recycle-items-negative"),
+        pytest.param("recycle_after_failures", {"recycle_after_failures": True}, id="recycle-failures-bool"),
+        pytest.param("recycle_after_failures", {"recycle_after_failures": 0}, id="recycle-failures-zero"),
+        pytest.param("recycle_after_failures", {"recycle_after_failures": -1}, id="recycle-failures-negative"),
+        pytest.param("recycle_after_failures", {"recycle_after_failures": 2.0}, id="recycle-failures-float"),
+        pytest.param("recycle_after_seconds", {"recycle_after_seconds": True}, id="recycle-seconds-bool"),
+        pytest.param("recycle_after_seconds", {"recycle_after_seconds": "5"}, id="recycle-seconds-str"),
+        pytest.param("recycle_after_seconds", {"recycle_after_seconds": 0}, id="recycle-seconds-zero"),
+        pytest.param("recycle_after_seconds", {"recycle_after_seconds": -1.0}, id="recycle-seconds-negative"),
+        pytest.param("recycle_after_seconds", {"recycle_after_seconds": float("inf")}, id="recycle-seconds-inf"),
+        pytest.param("recycle_after_seconds", {"recycle_after_seconds": float("nan")}, id="recycle-seconds-nan"),
+        pytest.param("recycle_after_items", {"recycle_after_items": 2}, id="recycle-items-without-factory"),
+        pytest.param("recycle_after_seconds", {"recycle_after_seconds": 5.0}, id="recycle-seconds-without-factory"),
+        pytest.param("recycle_after_failures", {"recycle_after_failures": 2}, id="recycle-failures-without-factory"),
+        pytest.param("scope_check", {"scope_check": lambda resources: True}, id="scope-check-without-factory"),
     ],
 )
 def test_WRK_19_invalid_options_raise_before_any_probe_or_claim(
@@ -3746,3 +3765,848 @@ def test_WRK_22_scope_entered_before_build_transaction(tmp_path) -> None:
 
     assert entered_at_build == [True]
     assert summary.completed == 1
+
+
+# ---------------------------------------------------------------------------
+# S9: recycling by items / age / failures in a row / health, no scope leak
+# ---------------------------------------------------------------------------
+
+
+def _released_reasons(caplog) -> list[str]:
+    return [
+        str(getattr(record, "reason", ""))
+        for record in _scope_records(caplog, "resource_scope_released")
+    ]
+
+
+def _unhealthy_records(caplog) -> list[logging.LogRecord]:
+    return _scope_records(caplog, "resource_scope_unhealthy")
+
+
+class _NestedScopeManager:
+    def __init__(self) -> None:
+        self.exits: list[tuple[Any, Any, Any]] = []
+
+    def __enter__(self) -> dict[str, object]:
+        return {"session": {"mutated": False}}
+
+    def __exit__(self, exc_type, exc, tb) -> bool:
+        self.exits.append((exc_type, exc, tb))
+        return False
+
+
+class _NestedScopeFactory:
+    def __init__(self) -> None:
+        self.calls = 0
+        self.managers: list[_NestedScopeManager] = []
+
+    def __call__(self) -> _NestedScopeManager:
+        self.calls += 1
+        manager = _NestedScopeManager()
+        self.managers.append(manager)
+        return manager
+
+
+def test_WRK_24_recycle_after_items_recycles_every_n_items(monkeypatch, caplog) -> None:
+    clock = _FakeClock()
+    inner = FakeRemoteQueue()
+    queue = NoProbeQueue(inner, clock=clock)
+    monkeypatch.setattr(worker_module, "_monotonic", clock.monotonic)
+    factory = _RecordingScopeFactory(monotonic=clock.monotonic)
+    for index in range(5):
+        queue.add(QueueItem(reference=f"item-{index}", payload={}))
+    indices: list[object] = []
+
+    class RecordingStep(Step):
+        def execute(self, ctx: ProcessContext) -> None:
+            indices.append(ctx.resources["scope_index"])
+
+    logger = logging.getLogger("test.worker.wrk24")
+    with caplog.at_level(logging.INFO, logger=logger.name):
+        summary = run_queue_worker(
+            queue=queue,
+            engine=Engine(),
+            build_transaction=lambda queued: Transaction(
+                reference=queued.reference, steps=[RecordingStep("step", 1)]
+            ),
+            config={},
+            credentials=_CREDS,
+            worker_id="wrk24",
+            logger=logger,
+            resource_scope_factory=factory,
+            release_scope_after_idle=None,
+            recycle_after_items=2,
+            poll_interval=0.5,
+            max_poll_interval=0.5,
+            max_items=5,
+        )
+
+    assert factory.calls == 3
+    assert indices == [1, 1, 2, 2, 3]
+    assert _released_reasons(caplog) == ["items", "items", "stop"]
+    assert summary.scopes_entered == 3
+    assert summary.processed == summary.completed == 5
+
+
+def test_WRK_25_recycle_after_seconds_recycles_on_age_at_settle(monkeypatch, caplog) -> None:
+    clock = _FakeClock()
+    inner = FakeRemoteQueue()
+    queue = NoProbeQueue(inner, clock=clock)
+    monkeypatch.setattr(worker_module, "_monotonic", clock.monotonic)
+    factory = _RecordingScopeFactory(monotonic=clock.monotonic)
+    for index in range(3):
+        queue.add(QueueItem(reference=f"item-{index}", payload={}))
+    indices: list[object] = []
+
+    class AdvanceStep(Step):
+        def execute(self, ctx: ProcessContext) -> None:
+            indices.append(ctx.resources["scope_index"])
+            clock.now += timedelta(seconds=6)
+
+    logger = logging.getLogger("test.worker.wrk25")
+    with caplog.at_level(logging.INFO, logger=logger.name):
+        summary = run_queue_worker(
+            queue=queue,
+            engine=Engine(),
+            build_transaction=lambda queued: Transaction(
+                reference=queued.reference, steps=[AdvanceStep("step", 1)]
+            ),
+            config={},
+            credentials=_CREDS,
+            worker_id="wrk25",
+            logger=logger,
+            resource_scope_factory=factory,
+            release_scope_after_idle=None,
+            recycle_after_seconds=10.0,
+            poll_interval=0.5,
+            max_poll_interval=0.5,
+            max_items=3,
+        )
+
+    # Item 1 settles at +6s (kept), item 2 at +12s (recycled for age),
+    # item 3 opens the second scope.
+    assert indices == [1, 1, 2]
+    assert factory.calls == 2
+    assert _released_reasons(caplog) == ["age", "stop"]
+    assert summary.scopes_entered == 2
+    assert summary.processed == summary.completed == 3
+
+
+def test_WRK_26_recycle_after_failures_in_a_row_mixing_fail_and_lease_loss(
+    monkeypatch, caplog
+) -> None:
+    clock = _FakeClock()
+    inner = FakeRemoteQueue()
+    queue = NoProbeQueue(inner, clock=clock)
+    monkeypatch.setattr(worker_module, "_monotonic", clock.monotonic)
+    factory = _RecordingScopeFactory(monotonic=clock.monotonic)
+    items = [
+        QueueItem(reference="fail-1", payload={}),
+        QueueItem(reference="success-1", payload={}),
+        QueueItem(reference="fail-2", payload={}),
+        QueueItem(reference="lease-lost", payload={}),
+        QueueItem(reference="success-2", payload={}),
+    ]
+    for item in items:
+        queue.add(item)
+    fail_ids = {items[0].id, items[2].id}
+    indices: list[object] = []
+
+    class RecordingStep(Step):
+        def execute(self, ctx: ProcessContext) -> None:
+            indices.append(ctx.resources["scope_index"])
+
+    class RecordingFailStep(Step):
+        def execute(self, ctx: ProcessContext) -> None:
+            indices.append(ctx.resources["scope_index"])
+            raise BusinessException("bad data", action=self.name)
+
+    class RecordingLeaseLostStep(Step):
+        def execute(self, ctx: ProcessContext) -> None:
+            indices.append(ctx.resources["scope_index"])
+            # Arm the one-shot lease loss for this item's own completion,
+            # which the worker attempts right after this step succeeds.
+            inner.fail_next(
+                "complete", QueueLeaseLostError("lost during complete")
+            )
+
+    def build_transaction(queued: QueueItem) -> Transaction:
+        if queued.id in fail_ids:
+            step: Step = RecordingFailStep("step", 1)
+        elif queued.id == items[3].id:
+            step = RecordingLeaseLostStep("step", 1)
+        else:
+            step = RecordingStep("step", 1)
+        return Transaction(reference=queued.reference, steps=[step])
+
+    logger = logging.getLogger("test.worker.wrk26")
+    with caplog.at_level(logging.INFO, logger=logger.name):
+        summary = run_queue_worker(
+            queue=queue,
+            engine=Engine(),
+            build_transaction=build_transaction,
+            config={},
+            credentials=_CREDS,
+            worker_id="wrk26",
+            logger=logger,
+            resource_scope_factory=factory,
+            release_scope_after_idle=None,
+            recycle_after_failures=2,
+            poll_interval=0.5,
+            max_poll_interval=0.5,
+            max_items=5,
+        )
+
+    # Fail(1), success(reset), fail(1), lease-lost(2 -> recycle), success.
+    assert indices == [1, 1, 1, 1, 2]
+    assert factory.calls == 2
+    assert _released_reasons(caplog) == ["failures", "stop"]
+    assert summary.processed == 5
+    assert summary.completed == 2
+    assert summary.failed == 3
+    assert summary.lease_lost == 1
+
+
+def test_WRK_27_scope_check_false_recycles_unhealthy_and_gets_copy(
+    monkeypatch, caplog
+) -> None:
+    clock = _FakeClock()
+    inner = FakeRemoteQueue()
+    queue = NoProbeQueue(inner, clock=clock)
+    monkeypatch.setattr(worker_module, "_monotonic", clock.monotonic)
+    factory = _RecordingScopeFactory(monotonic=clock.monotonic)
+    for index in range(3):
+        queue.add(QueueItem(reference=f"item-{index}", payload={}))
+    seen: list[dict[str, object]] = []
+    checks: list[int] = []
+
+    class RecordingStep(Step):
+        def execute(self, ctx: ProcessContext) -> None:
+            seen.append(ctx.resources)
+
+    def scope_check(resources: dict[str, object]) -> bool:
+        checks.append(1)
+        resources["check_key"] = "mutated-by-check"
+        return len(checks) != 2
+
+    logger = logging.getLogger("test.worker.wrk27-false")
+    with caplog.at_level(logging.INFO, logger=logger.name):
+        summary = run_queue_worker(
+            queue=queue,
+            engine=Engine(),
+            build_transaction=lambda queued: Transaction(
+                reference=queued.reference, steps=[RecordingStep("step", 1)]
+            ),
+            config={},
+            credentials=_CREDS,
+            worker_id="wrk27-false",
+            logger=logger,
+            resource_scope_factory=factory,
+            release_scope_after_idle=None,
+            scope_check=scope_check,
+            poll_interval=0.5,
+            max_poll_interval=0.5,
+            max_items=3,
+        )
+
+    assert [resources["scope_index"] for resources in seen] == [1, 1, 2]
+    assert factory.calls == 2
+    assert summary.processed == summary.completed == 3
+    assert len(checks) == 3
+    # The check received a copy: its mutation never reached the stored
+    # resources, so the second item in the same scope lacks the key.
+    assert "check_key" not in seen[0]
+    assert "check_key" not in seen[1]
+    unhealthy = _unhealthy_records(caplog)
+    assert len(unhealthy) == 1
+    assert unhealthy[0].levelno == logging.WARNING
+    assert getattr(unhealthy[0], "worker_id", None) == "wrk27-false"
+    assert "unhealthy" in unhealthy[0].getMessage().lower()
+    assert _released_reasons(caplog) == ["unhealthy", "stop"]
+
+
+def test_WRK_27_scope_check_raising_recycles_unhealthy_outcome_unchanged(
+    monkeypatch, caplog
+) -> None:
+    clock = _FakeClock()
+    inner = FakeRemoteQueue()
+    queue = NoProbeQueue(inner, clock=clock)
+    monkeypatch.setattr(worker_module, "_monotonic", clock.monotonic)
+    factory = _RecordingScopeFactory(monotonic=clock.monotonic)
+    for index in range(2):
+        queue.add(QueueItem(reference=f"item-{index}", payload={}))
+    indices: list[object] = []
+    checks: list[int] = []
+
+    class RecordingStep(Step):
+        def execute(self, ctx: ProcessContext) -> None:
+            indices.append(ctx.resources["scope_index"])
+
+    def scope_check(resources: dict[str, object]) -> bool:
+        checks.append(1)
+        if len(checks) == 1:
+            raise RuntimeError("scope is broken")
+        return True
+
+    logger = logging.getLogger("test.worker.wrk27-raises")
+    with caplog.at_level(logging.INFO, logger=logger.name):
+        summary = run_queue_worker(
+            queue=queue,
+            engine=Engine(),
+            build_transaction=lambda queued: Transaction(
+                reference=queued.reference, steps=[RecordingStep("step", 1)]
+            ),
+            config={},
+            credentials=_CREDS,
+            worker_id="wrk27-raises",
+            logger=logger,
+            resource_scope_factory=factory,
+            release_scope_after_idle=None,
+            scope_check=scope_check,
+            poll_interval=0.5,
+            max_poll_interval=0.5,
+            max_items=2,
+        )
+
+    assert indices == [1, 2]
+    assert factory.calls == 2
+    assert summary.processed == summary.completed == 2
+    assert len(checks) == 2
+    unhealthy = _unhealthy_records(caplog)
+    assert len(unhealthy) == 1
+    assert unhealthy[0].levelno == logging.WARNING
+    assert getattr(unhealthy[0], "worker_id", None) == "wrk27-raises"
+    assert "scope is broken" in unhealthy[0].getMessage()
+    assert getattr(unhealthy[0], "error", None) == "scope is broken"
+    assert unhealthy[0].exc_info is not None
+    assert unhealthy[0].exc_info[0] is RuntimeError
+    assert _released_reasons(caplog) == ["unhealthy", "stop"]
+
+
+def test_WRK_27_scope_check_fatal_signal_propagates_and_exits_scope_once(
+    monkeypatch, caplog
+) -> None:
+    clock = _FakeClock()
+    inner = FakeRemoteQueue()
+    queue = NoProbeQueue(inner, clock=clock)
+    monkeypatch.setattr(worker_module, "_monotonic", clock.monotonic)
+    factory = _RecordingScopeFactory(monotonic=clock.monotonic)
+    queue.add(QueueItem(reference="only", payload={}))
+    sentinel = KeyboardInterrupt()
+
+    def scope_check(resources: dict[str, object]) -> bool:
+        raise sentinel
+
+    finishes: list[QueueWorkerSummary] = []
+    logger = logging.getLogger("test.worker.wrk27-fatal")
+    with caplog.at_level(logging.INFO, logger=logger.name):
+        with pytest.raises(KeyboardInterrupt) as excinfo:
+            run_queue_worker(
+                queue=queue,
+                engine=Engine(),
+                build_transaction=_success_transaction,
+                config={},
+                credentials=_CREDS,
+                worker_id="wrk27-fatal",
+                logger=logger,
+                on_finish=finishes.append,
+                resource_scope_factory=factory,
+                release_scope_after_idle=None,
+                scope_check=scope_check,
+                poll_interval=0.5,
+                max_poll_interval=0.5,
+                max_items=1,
+            )
+
+    assert excinfo.value is sentinel
+    assert factory.calls == 1
+    assert len(factory.enters[0].exits) == 1
+    exc_type, exc, _tb = factory.enters[0].exits[0]
+    assert exc_type is KeyboardInterrupt
+    assert exc is sentinel
+    assert _unhealthy_records(caplog) == []
+    assert len(finishes) == 1
+    assert finishes[0].processed == finishes[0].completed == 1
+
+
+def _nested_mutation_step(
+    sessions: list[Any], mutated_at_entry: list[object], has_new_key: list[bool]
+) -> Step:
+    class MutatingStep(Step):
+        def execute(self, ctx: ProcessContext) -> None:
+            session = ctx.resources["session"]
+            assert isinstance(session, dict)
+            sessions.append(session)
+            mutated_at_entry.append(session["mutated"])
+            has_new_key.append("new_key" in ctx.resources)
+            if len(sessions) == 1:
+                session["mutated"] = True
+                ctx.resources["new_key"] = 1
+
+    return MutatingStep("step", 1)
+
+
+def test_WRK_28_recycled_scope_objects_never_reach_later_item(monkeypatch) -> None:
+    clock = _FakeClock()
+    inner = FakeRemoteQueue()
+    queue = NoProbeQueue(inner, clock=clock)
+    monkeypatch.setattr(worker_module, "_monotonic", clock.monotonic)
+    factory = _NestedScopeFactory()
+    for index in range(2):
+        queue.add(QueueItem(reference=f"item-{index}", payload={}))
+    sessions: list[Any] = []
+    mutated_at_entry: list[object] = []
+    has_new_key: list[bool] = []
+
+    summary = run_queue_worker(
+        queue=queue,
+        engine=Engine(),
+        build_transaction=lambda queued: Transaction(
+            reference=queued.reference,
+            steps=[
+                _nested_mutation_step(sessions, mutated_at_entry, has_new_key)
+            ],
+        ),
+        config={},
+        credentials=_CREDS,
+        worker_id="wrk28-recycle",
+        resource_scope_factory=factory,
+        release_scope_after_idle=None,
+        recycle_after_items=1,
+        poll_interval=0.5,
+        max_poll_interval=0.5,
+        max_items=2,
+    )
+
+    assert summary.processed == summary.completed == 2
+    assert factory.calls == 2
+    assert sessions[0]["mutated"] is True
+    assert sessions[1] is not sessions[0]
+    assert sessions[1]["mutated"] is False
+    assert mutated_at_entry == [False, False]
+    assert has_new_key == [False, False]
+
+
+def test_WRK_28_idle_released_scope_objects_never_reach_later_item(
+    monkeypatch, caplog
+) -> None:
+    clock = _FakeClock()
+    inner = FakeRemoteQueue()
+    queue = NoProbeQueue(inner, clock=clock)
+    monkeypatch.setattr(worker_module, "_monotonic", clock.monotonic)
+    factory = _NestedScopeFactory()
+    first = QueueItem(reference="first", payload={})
+    second = QueueItem(reference="second", payload={})
+    queue.add(first)
+    sessions: list[Any] = []
+    mutated_at_entry: list[object] = []
+    has_new_key: list[bool] = []
+
+    def add_second(fake_clock: _FakeClock) -> None:
+        if len(fake_clock.sleeps) == 1:
+            queue.add(second)
+
+    clock.on_sleep = add_second
+    logger = logging.getLogger("test.worker.wrk28-idle")
+    with caplog.at_level(logging.INFO, logger=logger.name):
+        summary = run_queue_worker(
+            queue=queue,
+            engine=Engine(),
+            build_transaction=lambda queued: Transaction(
+                reference=queued.reference,
+                steps=[
+                    _nested_mutation_step(
+                        sessions, mutated_at_entry, has_new_key
+                    )
+                ],
+            ),
+            config={},
+            credentials=_CREDS,
+            worker_id="wrk28-idle",
+            logger=logger,
+            resource_scope_factory=factory,
+            poll_interval=0.5,
+            max_poll_interval=0.5,
+            max_items=2,
+        )
+
+    assert summary.processed == summary.completed == 2
+    assert factory.calls == 2
+    assert sessions[0]["mutated"] is True
+    assert sessions[1] is not sessions[0]
+    assert sessions[1]["mutated"] is False
+    assert mutated_at_entry == [False, False]
+    assert has_new_key == [False, False]
+    assert _released_reasons(caplog) == ["idle", "stop"]
+
+
+# ---------------------------------------------------------------------------
+# S9 fix-pass pins: precedence collisions, failed-settle health, exact age
+# boundary, streak lifecycle, final-item recycle, non-bool check results
+# ---------------------------------------------------------------------------
+
+def _precedence_queue(clock, items):
+    inner = FakeRemoteQueue()
+    for item in items:
+        inner.add(item)
+    return inner, NoProbeQueue(inner, clock=clock)
+
+
+def test_WRK_27_unhealthy_beats_items_failures_and_age_on_failed_settle(
+    monkeypatch, caplog
+) -> None:
+    clock = _FakeClock()
+    monkeypatch.setattr(worker_module, "_monotonic", clock.monotonic)
+    items = [
+        QueueItem(reference="bad-first", payload={}),
+        QueueItem(reference="next", payload={}),
+    ]
+    inner, queue = _precedence_queue(clock, items)
+    factory = _RecordingScopeFactory(monotonic=clock.monotonic)
+    indices: list[object] = []
+
+    class AdvanceAndFailStep(Step):
+        def execute(self, ctx: ProcessContext) -> None:
+            indices.append(ctx.resources["scope_index"])
+            clock.now += timedelta(seconds=100)
+            raise BusinessException("bad data", action=self.name)
+
+    class RecordingStep(Step):
+        def execute(self, ctx: ProcessContext) -> None:
+            indices.append(ctx.resources["scope_index"])
+
+    def build_transaction(queued: QueueItem) -> Transaction:
+        step: Step = (
+            AdvanceAndFailStep("step", 1) if queued.id == items[0].id else RecordingStep("step", 1)
+        )
+        return Transaction(reference=queued.reference, steps=[step])
+
+    logger = logging.getLogger("test.worker.wrk27-precedence-unhealthy")
+    with caplog.at_level(logging.INFO, logger=logger.name):
+        summary = run_queue_worker(
+            queue=queue,
+            engine=Engine(),
+            build_transaction=build_transaction,
+            config={},
+            credentials=_CREDS,
+            worker_id="wrk27-prec-unhealthy",
+            logger=logger,
+            resource_scope_factory=factory,
+            release_scope_after_idle=None,
+            recycle_after_items=1,
+            recycle_after_seconds=10.0,
+            recycle_after_failures=1,
+            scope_check=lambda resources: False,
+            poll_interval=0.5,
+            max_poll_interval=0.5,
+            max_items=2,
+        )
+
+    # The failed first item qualifies for every recycle reason; unhealthy
+    # wins, its failure outcome is unchanged, and the next item gets a
+    # fresh scope (whose own settle is unhealthy again under the same
+    # always-False check, leaving no scope for a stop release).
+    assert _released_reasons(caplog) == ["unhealthy", "unhealthy"]
+    assert indices == [1, 2]
+    assert summary.processed == 2
+    assert summary.completed == 1
+    assert summary.failed == summary.terminal_failed == 1
+    assert summary.lease_lost == 0
+    unhealthy = [
+        r for r in caplog.records
+        if getattr(r, "event", None) == "resource_scope_unhealthy"
+    ]
+    assert len(unhealthy) == 2
+
+
+def test_WRK_24_items_beats_failures_and_age_on_failed_settle(monkeypatch, caplog) -> None:
+    clock = _FakeClock()
+    monkeypatch.setattr(worker_module, "_monotonic", clock.monotonic)
+    items = [
+        QueueItem(reference="bad-first", payload={}),
+        QueueItem(reference="next", payload={}),
+    ]
+    inner, queue = _precedence_queue(clock, items)
+    factory = _RecordingScopeFactory(monotonic=clock.monotonic)
+
+    class AdvanceAndFailStep(Step):
+        def execute(self, ctx: ProcessContext) -> None:
+            clock.now += timedelta(seconds=100)
+            raise BusinessException("bad data", action=self.name)
+
+    def build_transaction(queued: QueueItem) -> Transaction:
+        step: Step = (
+            AdvanceAndFailStep("step", 1) if queued.id == items[0].id else _NoopStep("step", 1)
+        )
+        return Transaction(reference=queued.reference, steps=[step])
+
+    logger = logging.getLogger("test.worker.wrk24-precedence-items")
+    with caplog.at_level(logging.INFO, logger=logger.name):
+        summary = run_queue_worker(
+            queue=queue,
+            engine=Engine(),
+            build_transaction=build_transaction,
+            config={},
+            credentials=_CREDS,
+            worker_id="wrk24-prec-items",
+            logger=logger,
+            resource_scope_factory=factory,
+            release_scope_after_idle=None,
+            recycle_after_items=1,
+            recycle_after_seconds=10.0,
+            recycle_after_failures=1,
+            poll_interval=0.5,
+            max_poll_interval=0.5,
+            max_items=2,
+        )
+
+    # Healthy failed item qualifying for items+failures+age: items wins,
+    # and the failed claim counted toward the items limit. The second
+    # item's settle recycles by items again, leaving no scope for a stop
+    # release.
+    assert _released_reasons(caplog) == ["items", "items"]
+    assert factory.calls == 2
+    assert summary.failed == summary.terminal_failed == 1
+    assert summary.completed == 1
+
+
+def test_WRK_26_failures_beats_age_on_failed_settle(monkeypatch, caplog) -> None:
+    clock = _FakeClock()
+    monkeypatch.setattr(worker_module, "_monotonic", clock.monotonic)
+    items = [
+        QueueItem(reference="bad-first", payload={}),
+        QueueItem(reference="next", payload={}),
+    ]
+    inner, queue = _precedence_queue(clock, items)
+    factory = _RecordingScopeFactory(monotonic=clock.monotonic)
+
+    class AdvanceAndFailStep(Step):
+        def execute(self, ctx: ProcessContext) -> None:
+            clock.now += timedelta(seconds=100)
+            raise BusinessException("bad data", action=self.name)
+
+    def build_transaction(queued: QueueItem) -> Transaction:
+        step: Step = (
+            AdvanceAndFailStep("step", 1) if queued.id == items[0].id else _NoopStep("step", 1)
+        )
+        return Transaction(reference=queued.reference, steps=[step])
+
+    logger = logging.getLogger("test.worker.wrk26-precedence-failures")
+    with caplog.at_level(logging.INFO, logger=logger.name):
+        summary = run_queue_worker(
+            queue=queue,
+            engine=Engine(),
+            build_transaction=build_transaction,
+            config={},
+            credentials=_CREDS,
+            worker_id="wrk26-prec-failures",
+            logger=logger,
+            resource_scope_factory=factory,
+            release_scope_after_idle=None,
+            recycle_after_items=99,
+            recycle_after_seconds=10.0,
+            recycle_after_failures=1,
+            poll_interval=0.5,
+            max_poll_interval=0.5,
+            max_items=2,
+        )
+
+    assert _released_reasons(caplog) == ["failures", "stop"]
+    assert factory.calls == 2
+    assert summary.failed == 1
+    assert summary.completed == 1
+
+
+def test_WRK_25_age_recycles_at_exact_boundary_but_not_before(monkeypatch, caplog) -> None:
+    clock = _FakeClock()
+    monkeypatch.setattr(worker_module, "_monotonic", clock.monotonic)
+    items = [
+        QueueItem(reference="first", payload={}),
+        QueueItem(reference="second", payload={}),
+        QueueItem(reference="third", payload={}),
+    ]
+    inner, queue = _precedence_queue(clock, items)
+    factory = _RecordingScopeFactory(monotonic=clock.monotonic)
+    advances = {items[0].id: 9, items[1].id: 1, items[2].id: 0}
+    indices: list[object] = []
+
+    def build_transaction(queued: QueueItem) -> Transaction:
+        advance = advances[queued.id]
+
+        class AdvanceStep(Step):
+            def execute(self, ctx: ProcessContext) -> None:
+                indices.append(ctx.resources["scope_index"])
+                clock.now += timedelta(seconds=advance)
+
+        return Transaction(reference=queued.reference, steps=[AdvanceStep("step", 1)])
+
+    logger = logging.getLogger("test.worker.wrk25-boundary")
+    with caplog.at_level(logging.INFO, logger=logger.name):
+        summary = run_queue_worker(
+            queue=queue,
+            engine=Engine(),
+            build_transaction=build_transaction,
+            config={},
+            credentials=_CREDS,
+            worker_id="wrk25-boundary",
+            logger=logger,
+            resource_scope_factory=factory,
+            release_scope_after_idle=None,
+            recycle_after_seconds=10,
+            poll_interval=0.5,
+            max_poll_interval=0.5,
+            max_items=3,
+        )
+
+    # Settles at +9 (kept), +10 exactly (recycled), then a fresh scope.
+    assert indices == [1, 1, 2]
+    assert _released_reasons(caplog) == ["age", "stop"]
+    assert summary.completed == 3
+
+
+def test_WRK_26_failure_streak_forgotten_after_recycle(monkeypatch, caplog) -> None:
+    clock = _FakeClock()
+    monkeypatch.setattr(worker_module, "_monotonic", clock.monotonic)
+    items = [QueueItem(reference=f"item-{index}", payload={}) for index in range(4)]
+    inner, queue = _precedence_queue(clock, items)
+    factory = _RecordingScopeFactory(monotonic=clock.monotonic)
+    fail_ids = {items[0].id, items[1].id, items[2].id}
+    indices: list[object] = []
+
+    class RecordingStep(Step):
+        def execute(self, ctx: ProcessContext) -> None:
+            indices.append(ctx.resources["scope_index"])
+
+    class RecordingFailStep(Step):
+        def execute(self, ctx: ProcessContext) -> None:
+            indices.append(ctx.resources["scope_index"])
+            raise BusinessException("bad data", action=self.name)
+
+    def build_transaction(queued: QueueItem) -> Transaction:
+        step: Step = (
+            RecordingFailStep("step", 1) if queued.id in fail_ids else RecordingStep("step", 1)
+        )
+        return Transaction(reference=queued.reference, steps=[step])
+
+    logger = logging.getLogger("test.worker.wrk26-streak-reset")
+    with caplog.at_level(logging.INFO, logger=logger.name):
+        summary = run_queue_worker(
+            queue=queue,
+            engine=Engine(),
+            build_transaction=build_transaction,
+            config={},
+            credentials=_CREDS,
+            worker_id="wrk26-streak-reset",
+            logger=logger,
+            resource_scope_factory=factory,
+            release_scope_after_idle=None,
+            recycle_after_failures=2,
+            poll_interval=0.5,
+            max_poll_interval=0.5,
+            max_items=4,
+        )
+
+    # fail, fail (recycle), fail (streak one in the new scope — no recycle),
+    # success still in the second scope.
+    assert indices == [1, 1, 2, 2]
+    assert factory.calls == 2
+    assert _released_reasons(caplog) == ["failures", "stop"]
+    assert summary.failed == 3
+    assert summary.completed == 1
+
+
+def test_WRK_24_recycle_on_final_item_has_no_trailing_stop_release(
+    monkeypatch, caplog
+) -> None:
+    clock = _FakeClock()
+    monkeypatch.setattr(worker_module, "_monotonic", clock.monotonic)
+    items = [QueueItem(reference=f"item-{index}", payload={}) for index in range(4)]
+    inner, queue = _precedence_queue(clock, items)
+    factory = _RecordingScopeFactory(monotonic=clock.monotonic)
+    logger = logging.getLogger("test.worker.wrk24-final-item")
+
+    with caplog.at_level(logging.INFO, logger=logger.name):
+        summary = run_queue_worker(
+            queue=queue,
+            engine=Engine(),
+            build_transaction=_success_transaction,
+            config={},
+            credentials=_CREDS,
+            worker_id="wrk24-final",
+            logger=logger,
+            resource_scope_factory=factory,
+            release_scope_after_idle=None,
+            recycle_after_items=2,
+            poll_interval=0.5,
+            max_poll_interval=0.5,
+            max_items=4,
+        )
+
+    # The recycle on the last item is the final release: no trailing
+    # "stop" release for a scope that was never re-entered.
+    assert _released_reasons(caplog) == ["items", "items"]
+    assert factory.calls == 2
+    assert all(len(manager.exits) == 1 for manager in factory.enters)
+    assert summary.completed == 4
+    assert summary.stop_reason is QueueWorkerStopReason.MAX_ITEMS
+
+
+def test_WRK_27_scope_check_truthiness_contract(monkeypatch, caplog) -> None:
+    clock = _FakeClock()
+    monkeypatch.setattr(worker_module, "_monotonic", clock.monotonic)
+    items = [QueueItem(reference=f"item-{index}", payload={}) for index in range(3)]
+    inner, queue = _precedence_queue(clock, items)
+    factory = _RecordingScopeFactory(monotonic=clock.monotonic)
+    results = iter([1, 0, 1])
+    indices: list[object] = []
+
+    class RecordingStep(Step):
+        def execute(self, ctx: ProcessContext) -> None:
+            indices.append(ctx.resources["scope_index"])
+
+    logger = logging.getLogger("test.worker.wrk27-truthiness")
+    with caplog.at_level(logging.INFO, logger=logger.name):
+        summary = run_queue_worker(
+            queue=queue,
+            engine=Engine(),
+            build_transaction=lambda queued: Transaction(
+                reference=queued.reference, steps=[RecordingStep("step", 1)]
+            ),
+            config={},
+            credentials=_CREDS,
+            worker_id="wrk27-truthiness",
+            logger=logger,
+            resource_scope_factory=factory,
+            release_scope_after_idle=None,
+            scope_check=lambda resources: next(results),
+            poll_interval=0.5,
+            max_poll_interval=0.5,
+            max_items=3,
+        )
+
+    # Truthy non-bool (1) is healthy; falsy non-bool (0) is unhealthy.
+    assert indices == [1, 1, 2]
+    assert _released_reasons(caplog) == ["unhealthy", "stop"]
+    assert summary.completed == 3
+
+
+def test_WRK_19_noncallable_scope_check_rejected_with_factory(tmp_path) -> None:
+    queue = _sqlite_queue(tmp_path)
+    finishes: list[QueueWorkerSummary] = []
+
+    with pytest.raises(TypeError, match="scope_check"):
+        run_queue_worker(
+            queue=queue,
+            engine=Engine(),
+            build_transaction=_success_transaction,
+            config={},
+            credentials=_CREDS,
+            worker_id="wrk19-check-callable",
+            on_finish=finishes.append,
+            resource_scope_factory=_RecordingScopeFactory(),
+            scope_check=42,
+            poll_interval=0.05,
+        )
+
+    assert len(finishes) == 1
+    assert finishes[0] == QueueWorkerSummary()

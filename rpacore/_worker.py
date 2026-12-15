@@ -63,6 +63,15 @@ def _positive_finite_real(key: str, value: object, *, allow_zero: bool = False) 
     return number
 
 
+def _positive_int(key: str, value: object) -> int:
+    """Return ``value`` when it is an int (not bool) of at least 1."""
+    if isinstance(value, bool) or not isinstance(value, int):
+        raise type_error(key, "an int or None", value)
+    if value < 1:
+        raise value_error(key, "an int of at least 1 or None", value)
+    return value
+
+
 class _IdleBackoff:
     """Doubling idle waits from ``poll_interval`` up to ``max_poll_interval``.
 
@@ -230,16 +239,26 @@ class _ScopeHolder:
         log: logging.Logger,
         worker_id: str,
         release_scope_after_idle: float | None,
+        recycle_after_items: int | None = None,
+        recycle_after_seconds: float | None = None,
+        recycle_after_failures: int | None = None,
+        scope_check: Callable[[dict[str, object]], bool] | None = None,
     ) -> None:
         self._factory = factory
         self._summary = summary
         self._log = log
         self._worker_id = worker_id
         self._release_scope_after_idle = release_scope_after_idle
+        self._recycle_after_items = recycle_after_items
+        self._recycle_after_seconds = recycle_after_seconds
+        self._recycle_after_failures = recycle_after_failures
+        self._scope_check = scope_check
         self._manager: AbstractContextManager[dict[str, object] | None] | None = None
         self._resources: dict[str, object] | None = None
         self._entered_at: float | None = None
         self._idle_since: float | None = None
+        self._items = 0
+        self._failures_in_row = 0
 
     def _detach(self):
         """Clear all open-scope state before ``__exit__``; return what was open."""
@@ -249,6 +268,8 @@ class _ScopeHolder:
         self._resources = None
         self._entered_at = None
         self._idle_since = None
+        self._items = 0
+        self._failures_in_row = 0
         return manager, resources
 
     def ensure_open(self) -> dict[str, object]:
@@ -298,6 +319,54 @@ class _ScopeHolder:
 
     def note_activity(self) -> None:
         self._idle_since = None
+
+    def item_settled(self, completed: bool) -> str | None:
+        if self._manager is None:
+            return None
+        self._idle_since = None
+        self._items += 1
+        if completed:
+            self._failures_in_row = 0
+        else:
+            self._failures_in_row += 1
+        if self._scope_check is not None:
+            assert self._resources is not None
+            try:
+                healthy = self._scope_check(dict(self._resources))
+            except Exception as exc:
+                self._log.warning(
+                    "Resource scope unhealthy: scope_check raised %s: %s",
+                    type(exc).__name__,
+                    exc,
+                    extra={
+                        "event": "resource_scope_unhealthy",
+                        "worker_id": self._worker_id,
+                        "error": str(exc),
+                    },
+                    exc_info=(type(exc), exc, exc.__traceback__),
+                )
+                return "unhealthy"
+            if not healthy:
+                self._log.warning(
+                    "Resource scope unhealthy: scope_check returned False",
+                    extra={
+                        "event": "resource_scope_unhealthy",
+                        "worker_id": self._worker_id,
+                    },
+                )
+                return "unhealthy"
+        if self._recycle_after_items is not None and self._items >= self._recycle_after_items:
+            return "items"
+        if (
+            self._recycle_after_failures is not None
+            and self._failures_in_row >= self._recycle_after_failures
+        ):
+            return "failures"
+        if self._recycle_after_seconds is not None:
+            assert self._entered_at is not None
+            if _monotonic() - self._entered_at >= self._recycle_after_seconds:
+                return "age"
+        return None
 
     def release(self, reason: str) -> None:
         manager, resources = self._detach()
@@ -363,6 +432,10 @@ def run_queue_worker(
     max_duration: float | None = None,
     resource_scope_factory: Callable[[], AbstractContextManager[dict[str, object] | None]] | None = None,
     release_scope_after_idle: float | None = 0.0,
+    recycle_after_items: int | None = None,
+    recycle_after_seconds: float | None = None,
+    recycle_after_failures: int | None = None,
+    scope_check: Callable[[dict[str, object]], bool] | None = None,
 ) -> QueueWorkerSummary:
     log = logger if logger is not None else get_logger()
     if not worker_id:
@@ -404,17 +477,37 @@ def run_queue_worker(
                 "0.0 unless resource_scope_factory is given",
                 release_scope_after_idle,
             )
+        if recycle_after_items is not None:
+            recycle_after_items = _positive_int(
+                "run_queue_worker.recycle_after_items", recycle_after_items
+            )
+        if recycle_after_seconds is not None:
+            recycle_after_seconds = _positive_finite_real(
+                "run_queue_worker.recycle_after_seconds", recycle_after_seconds
+            )
+        if recycle_after_failures is not None:
+            recycle_after_failures = _positive_int(
+                "run_queue_worker.recycle_after_failures", recycle_after_failures
+            )
+        if scope_check is not None and not callable(scope_check):
+            raise type_error(
+                "run_queue_worker.scope_check", "a callable or None", scope_check
+            )
+        if resource_scope_factory is None:
+            for option_name, option_value in (
+                ("recycle_after_items", recycle_after_items),
+                ("recycle_after_seconds", recycle_after_seconds),
+                ("recycle_after_failures", recycle_after_failures),
+                ("scope_check", scope_check),
+            ):
+                if option_value is not None:
+                    raise value_error(
+                        f"run_queue_worker.{option_name}",
+                        "None unless resource_scope_factory is given",
+                        option_value,
+                    )
         if max_items is not None:
-            if isinstance(max_items, bool) or not isinstance(max_items, int):
-                raise type_error(
-                    "run_queue_worker.max_items", "an int or None", max_items
-                )
-            if max_items < 1:
-                raise value_error(
-                    "run_queue_worker.max_items",
-                    "an int of at least 1 or None",
-                    max_items,
-                )
+            max_items = _positive_int("run_queue_worker.max_items", max_items)
         # Preparation counts toward max_duration; read the seam only
         # when a duration limit exists.
         deadline = (
@@ -426,6 +519,10 @@ def run_queue_worker(
             log=log,
             worker_id=worker_id,
             release_scope_after_idle=release_scope_after_idle,
+            recycle_after_items=recycle_after_items,
+            recycle_after_seconds=recycle_after_seconds,
+            recycle_after_failures=recycle_after_failures,
+            scope_check=scope_check,
         )
         try:
             fields_tuple = _prepare_queue_run(
@@ -504,6 +601,7 @@ def run_queue_worker(
                     continue
                 backoff.reset()
                 holder.note_activity()
+                completed_before = summary.completed
                 _run_one_claimed_item(
                     queue,
                     engine,
@@ -527,6 +625,9 @@ def run_queue_worker(
                         else None
                     ),
                 )
+                reason = holder.item_settled(summary.completed > completed_before)
+                if reason is not None:
+                    holder.release(reason)
             holder.release("stop")
             return summary
         except BaseException as error:
