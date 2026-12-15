@@ -1,4 +1,4 @@
-"""Tests for rpacore.run_queue_worker (WRK-01 to WRK-08, WRK-14, WRK-15, WRK-18, WRK-20, WRK-21, WRK-34)."""
+"""Tests for rpacore.run_queue_worker (WRK-01 to WRK-21, WRK-34)."""
 
 from __future__ import annotations
 
@@ -16,6 +16,8 @@ import textwrap
 import threading
 import time
 from datetime import datetime, timedelta, timezone, tzinfo
+from decimal import Decimal
+from fractions import Fraction
 from pathlib import Path
 from typing import Any, Callable
 
@@ -2016,3 +2018,777 @@ def test_WRK_15_stop_just_after_first_slice_ends_long_wait(tmp_path) -> None:
     assert 1.2 <= elapsed < 2.0
     assert summary.stop_reason is QueueWorkerStopReason.STOP_EVENT
     assert queue.next_item_calls == []
+
+
+# ---------------------------------------------------------------------------
+# S7: max_items / max_duration limits, option validation, full lease loss
+# ---------------------------------------------------------------------------
+
+
+def test_WRK_16_max_items_stops_after_limit_without_another_claim(tmp_path) -> None:
+    queue = _sqlite_queue(tmp_path)
+    items = [
+        QueueItem(reference=f"item-{index}", payload={}, created_at=_T0 + timedelta(seconds=index))
+        for index in range(3)
+    ]
+    for item in items:
+        queue.add(item)
+    finishes: list[QueueWorkerSummary] = []
+
+    summary = run_queue_worker(
+        queue=queue,
+        engine=Engine(),
+        build_transaction=_success_transaction,
+        config={},
+        credentials=_CREDS,
+        worker_id="wrk16",
+        on_finish=finishes.append,
+        poll_interval=0.05,
+        max_items=2,
+    )
+
+    assert summary.stop_reason is QueueWorkerStopReason.MAX_ITEMS
+    assert summary.stop_reason == "max_items"
+    assert summary.processed == summary.completed == 2
+    assert summary.failed == 0
+    assert len(finishes) == 1
+    assert finishes[0] is summary
+    statuses = []
+    for item in items:
+        stored = queue.get_item(item.id)
+        assert stored is not None
+        statuses.append(stored.status)
+    assert statuses == [QueueStatus.SUCCESSFUL, QueueStatus.SUCCESSFUL, QueueStatus.PENDING]
+
+
+def test_WRK_17_max_duration_stops_idle_worker_at_the_deadline(
+    tmp_path, monkeypatch, caplog
+) -> None:
+    clock = _FakeClock()
+    queue = _fake_sqlite_queue(tmp_path, clock)
+    monkeypatch.setattr(worker_module, "_monotonic", clock.monotonic)
+    finishes: list[QueueWorkerSummary] = []
+    logger = logging.getLogger("test.worker.wrk17-idle-finish")
+
+    with caplog.at_level(logging.INFO, logger=logger.name):
+        summary = run_queue_worker(
+            queue=queue,
+            engine=Engine(),
+            build_transaction=_success_transaction,
+            config={},
+            credentials=_CREDS,
+            worker_id="wrk17-idle",
+            logger=logger,
+            on_finish=finishes.append,
+            poll_interval=1.0,
+            max_poll_interval=30.0,
+            max_duration=5.0,
+        )
+
+    assert summary.stop_reason is QueueWorkerStopReason.MAX_DURATION
+    assert summary.stop_reason == "max_duration"
+    assert summary.processed == summary.completed == summary.failed == 0
+    assert len(finishes) == 1
+    assert finishes[0] is summary
+    completed_records = [
+        record for record in caplog.records
+        if getattr(record, "event", None) == "queue_run_completed"
+    ]
+    assert len(completed_records) == 1
+    assert getattr(completed_records[0], "stop_reason", None) == "max_duration"
+    # Empty queue: next_due_at is None, so no claim is ever attempted and the
+    # duration cap makes the final idle wait land exactly on the deadline.
+    assert queue.next_item_calls == []
+    assert clock.monotonic() == pytest.approx(5.0, abs=1e-6)
+    assert sum(clock.sleeps) == pytest.approx(5.0, abs=1e-6)
+
+
+def _wrk17_two_item_queue(tmp_path, clock: _FakeClock):
+    queue = _fake_sqlite_queue(tmp_path, clock)
+    first = QueueItem(reference="first", payload={}, created_at=_T0)
+    second = QueueItem(reference="second", payload={}, created_at=_T0 + timedelta(seconds=1))
+    queue.add(first)
+    queue.add(second)
+
+    class AdvanceClockStep(Step):
+        def execute(self, ctx: ProcessContext) -> None:
+            clock.now += timedelta(seconds=10)
+
+    return queue, first, second, AdvanceClockStep
+
+
+def test_WRK_17_max_duration_finishes_in_flight_item_and_claims_no_more(
+    tmp_path, monkeypatch
+) -> None:
+    clock = _FakeClock()
+    queue, first, second, step_type = _wrk17_two_item_queue(tmp_path, clock)
+    monkeypatch.setattr(worker_module, "_monotonic", clock.monotonic)
+
+    summary = run_queue_worker(
+        queue=queue,
+        engine=Engine(),
+        build_transaction=lambda queued: Transaction(
+            reference=queued.reference, steps=[step_type("step", 1)]
+        ),
+        config={},
+        credentials=_CREDS,
+        worker_id="wrk17-inflight",
+        poll_interval=1.0,
+        max_duration=5.0,
+    )
+
+    assert summary.stop_reason is QueueWorkerStopReason.MAX_DURATION
+    assert summary.processed == summary.completed == 1
+    assert summary.failed == 0
+    stored_first = queue.get_item(first.id)
+    stored_second = queue.get_item(second.id)
+    assert stored_first is not None and stored_first.status is QueueStatus.SUCCESSFUL
+    assert stored_second is not None and stored_second.status is QueueStatus.PENDING
+
+
+def test_WRK_17_stop_event_beats_max_items_and_max_duration_at_loop_top(
+    tmp_path, monkeypatch
+) -> None:
+    clock = _FakeClock()
+    queue, _first, second, step_type = _wrk17_two_item_queue(tmp_path, clock)
+    monkeypatch.setattr(worker_module, "_monotonic", clock.monotonic)
+    stop_event = threading.Event()
+
+    def after_item(queued, transaction, error) -> None:
+        stop_event.set()
+
+    summary = run_queue_worker(
+        queue=queue,
+        engine=Engine(),
+        build_transaction=lambda queued: Transaction(
+            reference=queued.reference, steps=[step_type("step", 1)]
+        ),
+        config={},
+        credentials=_CREDS,
+        worker_id="wrk17-stop-first",
+        stop_event=stop_event,
+        after_item=after_item,
+        poll_interval=1.0,
+        max_items=1,
+        max_duration=5.0,
+    )
+
+    # At the loop top all three stop conditions hold (the step pushed the
+    # clock past the duration and after_item set the event on the
+    # max_items-th item); stop_event wins by precedence.
+    assert summary.stop_reason is QueueWorkerStopReason.STOP_EVENT
+    assert summary.processed == summary.completed == 1
+    stored_second = queue.get_item(second.id)
+    assert stored_second is not None and stored_second.status is QueueStatus.PENDING
+
+
+def test_WRK_17_max_items_beats_max_duration_at_loop_top(tmp_path, monkeypatch) -> None:
+    clock = _FakeClock()
+    queue, _first, second, step_type = _wrk17_two_item_queue(tmp_path, clock)
+    monkeypatch.setattr(worker_module, "_monotonic", clock.monotonic)
+
+    summary = run_queue_worker(
+        queue=queue,
+        engine=Engine(),
+        build_transaction=lambda queued: Transaction(
+            reference=queued.reference, steps=[step_type("step", 1)]
+        ),
+        config={},
+        credentials=_CREDS,
+        worker_id="wrk17-items-before-duration",
+        poll_interval=1.0,
+        max_items=1,
+        max_duration=5.0,
+    )
+
+    # The step pushed the clock past the duration during the max_items-th
+    # item; max_items is recorded before max_duration is consulted.
+    assert summary.stop_reason is QueueWorkerStopReason.MAX_ITEMS
+    assert summary.processed == summary.completed == 1
+    stored_second = queue.get_item(second.id)
+    assert stored_second is not None and stored_second.status is QueueStatus.PENDING
+
+
+class _CountingProbeQueue(SqliteQueue):
+    """SqliteQueue counting probe and claim calls."""
+
+    def __init__(self, config) -> None:
+        super().__init__(config)
+        self.probe_calls = 0
+        self.next_item_calls = 0
+
+    def next_due_at(self):
+        self.probe_calls += 1
+        return super().next_due_at()
+
+    def has_due_item(self):
+        self.probe_calls += 1
+        return super().has_due_item()
+
+    def next_item(self, worker_id: str = ""):
+        self.next_item_calls += 1
+        return super().next_item(worker_id)
+
+
+@pytest.mark.parametrize(
+    "expected_arg,overrides",
+    [
+        pytest.param("poll_interval", {"poll_interval": True}, id="poll_interval-bool"),
+        pytest.param("poll_interval", {"poll_interval": "1"}, id="poll_interval-str"),
+        pytest.param("poll_interval", {"poll_interval": 0}, id="poll_interval-zero"),
+        pytest.param("poll_interval", {"poll_interval": -1.0}, id="poll_interval-negative"),
+        pytest.param("poll_interval", {"poll_interval": float("inf")}, id="poll_interval-inf"),
+        pytest.param("poll_interval", {"poll_interval": float("nan")}, id="poll_interval-nan"),
+        pytest.param("poll_interval", {"poll_interval": 10**400}, id="poll_interval-huge-int"),
+        pytest.param("poll_interval", {"poll_interval": Fraction(1, 2)}, id="poll_interval-fraction"),
+        pytest.param("poll_interval", {"poll_interval": Decimal("1.0")}, id="poll_interval-decimal"),
+        pytest.param("max_poll_interval", {"max_poll_interval": True}, id="max_poll_interval-bool"),
+        pytest.param("max_poll_interval", {"max_poll_interval": 0}, id="max_poll_interval-zero"),
+        pytest.param("max_poll_interval", {"max_poll_interval": -1}, id="max_poll_interval-negative"),
+        pytest.param("max_poll_interval", {"max_poll_interval": float("inf")}, id="max_poll_interval-inf"),
+        pytest.param("max_poll_interval", {"max_poll_interval": "30"}, id="max_poll_interval-str"),
+        pytest.param("max_poll_interval", {"max_poll_interval": float("nan")}, id="max_poll_interval-nan"),
+        pytest.param(
+            "max_poll_interval",
+            {"poll_interval": 2.0, "max_poll_interval": 1.0},
+            id="max_poll_interval-below-poll_interval",
+        ),
+        pytest.param("max_duration", {"max_duration": True}, id="max_duration-bool"),
+        pytest.param("max_duration", {"max_duration": "5"}, id="max_duration-str"),
+        pytest.param("max_duration", {"max_duration": 0}, id="max_duration-zero"),
+        pytest.param("max_duration", {"max_duration": -1.0}, id="max_duration-negative"),
+        pytest.param("max_duration", {"max_duration": float("inf")}, id="max_duration-inf"),
+        pytest.param("max_duration", {"max_duration": float("nan")}, id="max_duration-nan"),
+        pytest.param("max_items", {"max_items": True}, id="max_items-bool"),
+        pytest.param("max_items", {"max_items": 1.5}, id="max_items-float"),
+        pytest.param("max_items", {"max_items": "2"}, id="max_items-str"),
+        pytest.param("max_items", {"max_items": 0}, id="max_items-zero"),
+        pytest.param("max_items", {"max_items": -3}, id="max_items-negative"),
+    ],
+)
+def test_WRK_19_invalid_options_raise_before_any_probe_or_claim(
+    tmp_path, caplog, expected_arg, overrides
+) -> None:
+    queue = _CountingProbeQueue(
+        {"db_path": str(tmp_path / "queue.db"), "retry_delay": 0}
+    )
+    finishes: list[QueueWorkerSummary] = []
+    logger = logging.getLogger("test.worker.wrk19-invalid")
+
+    with caplog.at_level(logging.INFO, logger=logger.name):
+        with pytest.raises((TypeError, ValueError)) as excinfo:
+            run_queue_worker(
+                queue=queue,
+                engine=Engine(),
+                build_transaction=_success_transaction,
+                config={},
+                credentials=_CREDS,
+                worker_id="wrk19-invalid",
+                logger=logger,
+                on_finish=finishes.append,
+                **overrides,
+            )
+
+    assert f"run_queue_worker.{expected_arg}" in str(excinfo.value)
+    if expected_arg == "max_poll_interval" and "poll_interval" in overrides:
+        # The cross-check message names both arguments.
+        assert "at least poll_interval" in str(excinfo.value)
+    assert queue.probe_calls == 0
+    assert queue.next_item_calls == 0
+    assert len(finishes) == 1
+    assert finishes[0] == QueueWorkerSummary()
+    assert finishes[0].stop_reason is None
+    aborted_records = [
+        record for record in caplog.records
+        if record.__dict__.get("event") == "queue_run_aborted"
+    ]
+    assert len(aborted_records) == 1
+
+
+def test_WRK_19_valid_edge_options_are_accepted(tmp_path) -> None:
+    queue = _sqlite_queue(tmp_path)
+    item = QueueItem(reference="only", payload={})
+    queue.add(item)
+
+    summary = run_queue_worker(
+        queue=queue,
+        engine=Engine(),
+        build_transaction=_success_transaction,
+        config={},
+        credentials=_CREDS,
+        worker_id="wrk19-valid",
+        poll_interval=2,  # an int is a real number
+        max_poll_interval=2,  # equality with poll_interval is accepted
+        max_items=1,
+        max_duration=30,
+    )
+
+    assert summary.stop_reason is QueueWorkerStopReason.MAX_ITEMS
+    assert summary.processed == summary.completed == 1
+    stored = queue.get_item(item.id)
+    assert stored is not None and stored.status is QueueStatus.SUCCESSFUL
+
+
+def test_WRK_20_worker_continues_after_step_force_completes_in_flight_item(
+    tmp_path, caplog
+) -> None:
+    class RecordingQueue(SqliteQueue):
+        """SqliteQueue recording every complete/fail attempt by item id."""
+
+        def __init__(self, config) -> None:
+            super().__init__(config)
+            self.transitions: list[tuple[str, str]] = []
+
+        def complete(self, item_id: str, *, claimed_by: str, claim_token: str) -> None:
+            self.transitions.append((item_id, "complete"))
+            return super().complete(
+                item_id, claimed_by=claimed_by, claim_token=claim_token
+            )
+
+        def fail(
+            self,
+            item_id: str,
+            *,
+            retry: bool = True,
+            claimed_by: str,
+            claim_token: str,
+        ) -> QueueAttemptOutcome:
+            self.transitions.append((item_id, "fail"))
+            return super().fail(
+                item_id, retry=retry, claimed_by=claimed_by, claim_token=claim_token
+            )
+
+    queue = RecordingQueue({"db_path": str(tmp_path / "queue.db"), "retry_delay": 0})
+    first = QueueItem(reference="first", payload={}, created_at=_T0)
+    second = QueueItem(reference="second", payload={}, created_at=_T0 + timedelta(seconds=1))
+    queue.add(first)
+    queue.add(second)
+    stop_event = threading.Event()
+    after_calls: list[str] = []
+
+    def build_transaction(queued: QueueItem) -> Transaction:
+        if queued.id == first.id:
+            captured = queued
+
+            class ForceCompleteStep(Step):
+                def execute(self, ctx: ProcessContext) -> None:
+                    queue.complete(
+                        captured.id,
+                        claimed_by=captured.claimed_by,
+                        claim_token=captured.claim_token,
+                    )
+
+            steps: list[Step] = [ForceCompleteStep("step", 1)]
+        else:
+            steps = [_NoopStep("step", 1)]
+        return Transaction(reference=queued.reference, steps=steps)
+
+    def after_item(queued, transaction, error) -> None:
+        after_calls.append(queued.id)
+        if queued.id == second.id:
+            stop_event.set()
+
+    logger = logging.getLogger("test.worker.wrk20-full")
+    with caplog.at_level(logging.INFO, logger=logger.name):
+        summary = run_queue_worker(
+            queue=queue,
+            engine=Engine(),
+            build_transaction=build_transaction,
+            config={},
+            credentials=_CREDS,
+            worker_id="wrk20-full",
+            logger=logger,
+            stop_event=stop_event,
+            after_item=after_item,
+            transaction_db_path=str(tmp_path / "transactions.db"),
+            poll_interval=0.05,
+        )
+
+    assert summary.processed == 2
+    assert summary.completed == 1
+    assert summary.failed == 1
+    assert summary.lease_lost == 1
+    assert summary.stop_reason is QueueWorkerStopReason.STOP_EVENT
+    # The only complete attempt for the lost item is the step's own forced
+    # completion; the worker made no complete/fail call for it (the fenced
+    # checkpoint after the step recorded the lease loss instead).
+    assert [t for t in queue.transitions if t[0] == first.id] == [(first.id, "complete")]
+    assert [t for t in queue.transitions if t[0] == second.id] == [(second.id, "complete")]
+    # Lease loss skips after_item for the lost item.
+    assert after_calls == [second.id]
+    stored_second = queue.get_item(second.id)
+    assert stored_second is not None and stored_second.status is QueueStatus.SUCCESSFUL
+    stored_first = queue.get_item(first.id)
+    assert stored_first is not None and stored_first.status is QueueStatus.SUCCESSFUL
+    lost_records = [
+        record for record in caplog.records
+        if record.__dict__.get("event") == "queue_item_lease_lost"
+    ]
+    assert len(lost_records) == 1
+    assert "continuing with the next claim" in lost_records[0].getMessage()
+    assert "stopping worker" not in lost_records[0].getMessage()
+
+
+def test_WRK_17_duration_cap_before_far_due_time_never_claims(tmp_path, monkeypatch) -> None:
+    clock = _FakeClock()
+    queue = _fake_sqlite_queue(tmp_path, clock)
+    monkeypatch.setattr(worker_module, "_monotonic", clock.monotonic)
+    item = QueueItem(
+        reference="far",
+        payload={},
+        created_at=_T0,
+        available_at=_T0 + timedelta(hours=1),
+    )
+    queue.add(item)
+
+    summary = run_queue_worker(
+        queue=queue,
+        engine=Engine(),
+        build_transaction=_success_transaction,
+        config={},
+        credentials=_CREDS,
+        worker_id="wrk17-wake-cap",
+        poll_interval=1.0,
+        max_poll_interval=30.0,
+        max_duration=5.0,
+    )
+
+    assert summary.stop_reason is QueueWorkerStopReason.MAX_DURATION
+    assert queue.next_item_calls == []
+    assert clock.monotonic() == pytest.approx(5.0, abs=1e-6)
+    stored = queue.get_item(item.id)
+    assert stored is not None and stored.status is QueueStatus.PENDING
+
+
+def test_WRK_17_duration_cap_passes_shorter_wake_wait_through(tmp_path, monkeypatch) -> None:
+    clock = _FakeClock()
+    queue = _fake_sqlite_queue(tmp_path, clock)
+    monkeypatch.setattr(worker_module, "_monotonic", clock.monotonic)
+    due = _T0 + timedelta(seconds=2)
+    item = QueueItem(reference="near", payload={}, created_at=_T0, available_at=due)
+    queue.add(item)
+    stop_event = threading.Event()
+
+    def after_item(queued, transaction, error) -> None:
+        stop_event.set()
+
+    summary = run_queue_worker(
+        queue=queue,
+        engine=Engine(),
+        build_transaction=_success_transaction,
+        config={},
+        credentials=_CREDS,
+        worker_id="wrk17-wake-under",
+        stop_event=stop_event,
+        after_item=after_item,
+        poll_interval=1.0,
+        max_poll_interval=30.0,
+        max_duration=30.0,
+    )
+
+    assert summary.completed == 1
+    assert queue.next_item_calls
+    assert all(at >= due for at in queue.next_item_calls)
+    assert (queue.next_item_calls[0] - due).total_seconds() <= 0.25 + 1e-6
+
+
+def test_WRK_17_duration_caps_empty_claim_backoff_waits(monkeypatch) -> None:
+    clock = _FakeClock()
+    monkeypatch.setattr(worker_module, "_monotonic", clock.monotonic)
+    queue = NoProbeQueue(FakeRemoteQueue(), clock=clock)
+
+    summary = run_queue_worker(
+        queue=queue,
+        engine=Engine(),
+        build_transaction=_success_transaction,
+        config={},
+        credentials=_CREDS,
+        worker_id="wrk17-empty-cap",
+        poll_interval=1.0,
+        max_poll_interval=30.0,
+        max_duration=5.0,
+    )
+
+    assert summary.stop_reason is QueueWorkerStopReason.MAX_DURATION
+    assert summary.processed == 0
+    assert clock.monotonic() == pytest.approx(5.0, abs=1e-6)
+    assert sum(clock.sleeps) == pytest.approx(5.0, abs=1e-6)
+    assert queue.call_count("next_item") >= 3
+
+
+def test_WRK_17_duration_caps_contended_claim_wait(tmp_path, monkeypatch, caplog) -> None:
+    clock = _FakeClock()
+    queue = SqliteQueue({"db_path": str(tmp_path / "queue.db"), "retry_delay": 0})
+    queue._clock = clock
+    item = QueueItem(reference="contended-cap", payload={}, created_at=_T0)
+    queue.add(item)
+
+    def always_locked(self, worker_id: str = ""):
+        raise sqlite3.OperationalError("database is locked")
+
+    monkeypatch.setattr(SqliteQueue, "next_item", always_locked)
+    monkeypatch.setattr(worker_module, "_monotonic", clock.monotonic)
+    logger = logging.getLogger("test.worker.wrk17-contended-cap")
+
+    with caplog.at_level(logging.WARNING, logger=logger.name):
+        summary = run_queue_worker(
+            queue=queue,
+            engine=Engine(),
+            build_transaction=_success_transaction,
+            config={},
+            credentials=_CREDS,
+            worker_id="wrk17-contended-cap",
+            logger=logger,
+            poll_interval=1.0,
+            max_poll_interval=30.0,
+            max_duration=5.0,
+        )
+
+    assert summary.stop_reason is QueueWorkerStopReason.MAX_DURATION
+    assert _contended_records(caplog)
+    assert clock.monotonic() == pytest.approx(5.0, abs=1e-3)
+    stored = queue.get_item(item.id)
+    assert stored is not None and stored.status is QueueStatus.PENDING
+
+
+def test_WRK_17_already_expired_at_idle_tail_sleeps_nothing(monkeypatch) -> None:
+    clock = _FakeClock()
+    monkeypatch.setattr(worker_module, "_monotonic", clock.monotonic)
+
+    class AdvancingEmptyQueue(NoProbeQueue):
+        def next_item(self, worker_id: str = ""):
+            clock.now += timedelta(seconds=100)
+            return super().next_item(worker_id)
+
+    queue = AdvancingEmptyQueue(FakeRemoteQueue(), clock=clock)
+
+    summary = run_queue_worker(
+        queue=queue,
+        engine=Engine(),
+        build_transaction=_success_transaction,
+        config={},
+        credentials=_CREDS,
+        worker_id="wrk17-expired-tail",
+        poll_interval=1.0,
+        max_poll_interval=30.0,
+        max_duration=5.0,
+    )
+
+    # The claim itself pushed monotonic time past the deadline; the idle
+    # tail must not sleep (not even negatively) before the loop-top stop.
+    assert summary.stop_reason is QueueWorkerStopReason.MAX_DURATION
+    assert clock.sleeps == []
+    assert queue.call_count("next_item") == 1
+
+
+def test_WRK_20_worker_continues_after_force_complete_without_transaction_db(
+    tmp_path, caplog
+) -> None:
+    class RecordingQueue(SqliteQueue):
+        def __init__(self, config) -> None:
+            super().__init__(config)
+            self.transitions: list[tuple[str, str]] = []
+
+        def complete(self, item_id: str, *, claimed_by: str, claim_token: str) -> None:
+            self.transitions.append((item_id, "complete"))
+            return super().complete(
+                item_id, claimed_by=claimed_by, claim_token=claim_token
+            )
+
+        def fail(
+            self,
+            item_id: str,
+            *,
+            retry: bool = True,
+            claimed_by: str,
+            claim_token: str,
+        ) -> QueueAttemptOutcome:
+            self.transitions.append((item_id, "fail"))
+            return super().fail(
+                item_id, retry=retry, claimed_by=claimed_by, claim_token=claim_token
+            )
+
+    queue = RecordingQueue({"db_path": str(tmp_path / "queue.db"), "retry_delay": 0})
+    first = QueueItem(reference="first", payload={}, created_at=_T0)
+    second = QueueItem(reference="second", payload={}, created_at=_T0 + timedelta(seconds=1))
+    queue.add(first)
+    queue.add(second)
+    stop_event = threading.Event()
+
+    def build_transaction(queued: QueueItem) -> Transaction:
+        if queued.id == first.id:
+            captured = queued
+
+            class ForceCompleteStep(Step):
+                def execute(self, ctx: ProcessContext) -> None:
+                    queue.complete(
+                        captured.id,
+                        claimed_by=captured.claimed_by,
+                        claim_token=captured.claim_token,
+                    )
+
+            steps: list[Step] = [ForceCompleteStep("step", 1)]
+        else:
+            steps = [_NoopStep("step", 1)]
+        return Transaction(reference=queued.reference, steps=steps)
+
+    def after_item(queued, transaction, error) -> None:
+        if queued.id == second.id:
+            stop_event.set()
+
+    logger = logging.getLogger("test.worker.wrk20-no-txdb")
+    with caplog.at_level(logging.INFO, logger=logger.name):
+        summary = run_queue_worker(
+            queue=queue,
+            engine=Engine(),
+            build_transaction=build_transaction,
+            config={},
+            credentials=_CREDS,
+            worker_id="wrk20-no-txdb",
+            logger=logger,
+            stop_event=stop_event,
+            after_item=after_item,
+            poll_interval=0.05,
+        )
+
+    # Without a transaction database the loss is confirmed at the worker's
+    # final fencing complete, which the already-completed row refuses: two
+    # recorded complete attempts for the lost item (the step's forced one
+    # and the refused fencing attempt), no fail, and the worker continues.
+    assert summary.processed == 2
+    assert summary.completed == 1
+    assert summary.failed == 1
+    assert summary.lease_lost == 1
+    assert summary.stop_reason is QueueWorkerStopReason.STOP_EVENT
+    assert [t for t in queue.transitions if t[0] == first.id] == [
+        (first.id, "complete"),
+        (first.id, "complete"),
+    ]
+    assert [t for t in queue.transitions if t[0] == second.id] == [(second.id, "complete")]
+    stored_first = queue.get_item(first.id)
+    assert stored_first is not None and stored_first.status is QueueStatus.SUCCESSFUL
+    stored_second = queue.get_item(second.id)
+    assert stored_second is not None and stored_second.status is QueueStatus.SUCCESSFUL
+    lost_records = [
+        record for record in caplog.records
+        if getattr(record, "event", None) == "queue_item_lease_lost"
+    ]
+    assert len(lost_records) == 1
+    assert "continuing with the next claim" in lost_records[0].getMessage()
+
+
+def test_WRK_17_max_duration_exact_deadline_after_item_stops_claiming(
+    tmp_path, monkeypatch
+) -> None:
+    clock = _FakeClock()
+    queue, first, second, _step_type = _wrk17_two_item_queue(tmp_path, clock)
+    monkeypatch.setattr(worker_module, "_monotonic", clock.monotonic)
+
+    class AdvanceExactlyStep(Step):
+        def execute(self, ctx: ProcessContext) -> None:
+            clock.now += timedelta(seconds=5)
+
+    summary = run_queue_worker(
+        queue=queue,
+        engine=Engine(),
+        build_transaction=lambda queued: Transaction(
+            reference=queued.reference, steps=[AdvanceExactlyStep("step", 1)]
+        ),
+        config={},
+        credentials=_CREDS,
+        worker_id="wrk17-exact",
+        poll_interval=1.0,
+        max_duration=5.0,
+    )
+
+    # Elapsed == max_duration exactly: the >= loop-top check still stops.
+    assert summary.stop_reason is QueueWorkerStopReason.MAX_DURATION
+    assert summary.processed == summary.completed == 1
+    stored_second = queue.get_item(second.id)
+    assert stored_second is not None and stored_second.status is QueueStatus.PENDING
+
+
+def test_WRK_16_max_items_counts_failed_claims(tmp_path) -> None:
+    queue = _sqlite_queue(tmp_path)
+    items = [
+        QueueItem(reference=f"item-{index}", payload={}, created_at=_T0 + timedelta(seconds=index))
+        for index in range(3)
+    ]
+    for item in items:
+        queue.add(item)
+
+    def build_transaction(queued: QueueItem) -> Transaction:
+        steps: list[Step] = [
+            _BusinessFailStep("step", 1) if queued.id == items[1].id else _NoopStep("step", 1)
+        ]
+        return Transaction(reference=queued.reference, steps=steps)
+
+    summary = run_queue_worker(
+        queue=queue,
+        engine=Engine(),
+        build_transaction=build_transaction,
+        config={},
+        credentials=_CREDS,
+        worker_id="wrk16-failed-claims",
+        poll_interval=0.05,
+        max_items=2,
+    )
+
+    # max_items counts claims handed to the runner, not completions: the
+    # failed second claim still spends the budget.
+    assert summary.stop_reason is QueueWorkerStopReason.MAX_ITEMS
+    assert summary.processed == 2
+    assert summary.completed == 1
+    assert summary.failed == summary.terminal_failed == 1
+    stored_third = queue.get_item(items[2].id)
+    assert stored_third is not None and stored_third.status is QueueStatus.PENDING
+
+
+def test_WRK_19_option_validation_precedes_transition_arg_validation(tmp_path) -> None:
+    queue = _CountingProbeQueue(
+        {"db_path": str(tmp_path / "queue.db"), "retry_delay": 0}
+    )
+    finishes: list[QueueWorkerSummary] = []
+
+    with pytest.raises((TypeError, ValueError)) as excinfo:
+        run_queue_worker(
+            queue=queue,
+            engine=Engine(),
+            build_transaction=_success_transaction,
+            config={},
+            credentials=_CREDS,
+            worker_id="wrk19-order",
+            on_finish=finishes.append,
+            poll_interval="bad",
+            transition_state_fields=("state",),
+        )
+
+    assert "run_queue_worker.poll_interval" in str(excinfo.value)
+    assert queue.probe_calls == 0
+    assert queue.next_item_calls == 0
+    assert len(finishes) == 1
+
+
+def test_WRK_19_no_monotonic_read_when_validation_fails(tmp_path, monkeypatch) -> None:
+    reads: list[int] = []
+
+    def counting_monotonic() -> float:
+        reads.append(1)
+        return 0.0
+
+    monkeypatch.setattr(worker_module, "_monotonic", counting_monotonic)
+    queue = _sqlite_queue(tmp_path)
+
+    with pytest.raises(ValueError, match="max_items"):
+        run_queue_worker(
+            queue=queue,
+            engine=Engine(),
+            build_transaction=_success_transaction,
+            config={},
+            credentials=_CREDS,
+            worker_id="wrk19-noread",
+            max_duration=5.0,
+            max_items=0,
+        )
+
+    assert reads == []

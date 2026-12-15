@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import logging
+import math
 import random
 import socket
 import sqlite3
@@ -17,6 +18,7 @@ from typing import Callable
 from rpacore._clock import _Clock, _SYSTEM_CLOCK
 from rpacore._kernel import _TransitionSinkError
 from rpacore._sqlite_retry import is_transient_sqlite_lock
+from rpacore._validation import type_error, value_error
 from rpacore.credentials import CredentialProvider
 from rpacore.engine import Engine
 from rpacore.logger import get_logger
@@ -38,6 +40,19 @@ from rpacore.transition import ExecutionTransition
 
 
 _monotonic = time.monotonic
+
+
+def _positive_finite_real(key: str, value: object) -> float:
+    """Return ``value`` as a float when it is a finite real number above 0."""
+    if isinstance(value, bool) or not isinstance(value, (int, float)):
+        raise type_error(key, "a real number", value)
+    try:
+        number = float(value)
+    except OverflowError:
+        raise value_error(key, "a finite real number above 0", value) from None
+    if not math.isfinite(number) or number <= 0:
+        raise value_error(key, "a finite real number above 0", value)
+    return number
 
 
 class _IdleBackoff:
@@ -215,6 +230,8 @@ def run_queue_worker(
     transition_state_fields: Iterable[str] = (),
     poll_interval: float = 1.0,
     max_poll_interval: float = 30.0,
+    max_items: int | None = None,
+    max_duration: float | None = None,
 ) -> QueueWorkerSummary:
     log = logger if logger is not None else get_logger()
     if not worker_id:
@@ -226,6 +243,38 @@ def run_queue_worker(
 
     try:
         try:
+            poll_interval = _positive_finite_real(
+                "run_queue_worker.poll_interval", poll_interval
+            )
+            max_poll_interval = _positive_finite_real(
+                "run_queue_worker.max_poll_interval", max_poll_interval
+            )
+            if max_poll_interval < poll_interval:
+                raise value_error(
+                    "run_queue_worker.max_poll_interval",
+                    f"at least poll_interval ({poll_interval})",
+                    max_poll_interval,
+                )
+            if max_duration is not None:
+                max_duration = _positive_finite_real(
+                    "run_queue_worker.max_duration", max_duration
+                )
+            if max_items is not None:
+                if isinstance(max_items, bool) or not isinstance(max_items, int):
+                    raise type_error(
+                        "run_queue_worker.max_items", "an int or None", max_items
+                    )
+                if max_items < 1:
+                    raise value_error(
+                        "run_queue_worker.max_items",
+                        "an int of at least 1 or None",
+                        max_items,
+                    )
+            # Preparation counts toward max_duration; read the seam only
+            # when a duration limit exists.
+            deadline = (
+                _monotonic() + max_duration if max_duration is not None else None
+            )
             fields_tuple = _prepare_queue_run(
                 queue,
                 transaction_db_path=transaction_db_path,
@@ -248,13 +297,28 @@ def run_queue_worker(
                 backoff=backoff,
                 poll_interval=poll_interval,
             )
+
+            def _idle(seconds: float) -> None:
+                if deadline is not None:
+                    duration_left = deadline - _monotonic()
+                    if duration_left <= 0:
+                        return
+                    seconds = min(seconds, duration_left)
+                _idle_wait(clock, wait_event, seconds)
+
             while True:
                 if stop_event is not None and stop_event.is_set():
                     summary.stop_reason = QueueWorkerStopReason.STOP_EVENT
                     break
+                if max_items is not None and summary.processed >= max_items:
+                    summary.stop_reason = QueueWorkerStopReason.MAX_ITEMS
+                    break
+                if deadline is not None and _monotonic() >= deadline:
+                    summary.stop_reason = QueueWorkerStopReason.MAX_DURATION
+                    break
                 wait_seconds = poller.wait_seconds()
                 if wait_seconds is not None:
-                    _idle_wait(clock, wait_event, wait_seconds)
+                    _idle(wait_seconds)
                     continue
                 poller.note_claim()
                 try:
@@ -276,10 +340,10 @@ def run_queue_worker(
                         },
                         exc_info=(type(exc), exc, exc.__traceback__),
                     )
-                    _idle_wait(clock, wait_event, backoff.next_wait())
+                    _idle(backoff.next_wait())
                     continue
                 if item is None:
-                    _idle_wait(clock, wait_event, backoff.next_wait())
+                    _idle(backoff.next_wait())
                     continue
                 backoff.reset()
                 _run_one_claimed_item(
