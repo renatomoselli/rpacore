@@ -977,4 +977,4 @@ def test_concurrent_startup_prepares_new_transaction_database_once(tmp_path):
             "SELECT version FROM rpacore_schema_versions "
             "WHERE component = 'transactions'"
         ).fetchall()
-    assert rows == [(10,)]
+    assert rows == [(11,)]

@@ -51,9 +51,9 @@ def _alter_statements(statements: list[str]) -> list[str]:
     ("writers", "expected_rows"),
     [
         ([_create_with_queue], {("queue", 7)}),
-        ([_create_with_transactions], {("transactions", 10)}),
+        ([_create_with_transactions], {("transactions", 11)}),
         # The second component meets an existing table and must not recreate or alter it.
-        ([_create_with_queue, _create_with_transactions], {("queue", 7), ("transactions", 10)}),
+        ([_create_with_queue, _create_with_transactions], {("queue", 7), ("transactions", 11)}),
     ],
     ids=["queue_only", "transactions_only", "queue_then_transactions"],
 )

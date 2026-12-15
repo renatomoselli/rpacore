@@ -20,6 +20,7 @@ from rpacore._queue_checkpoint import _save_queue_transaction_fenced
 from rpacore.persistence import _prepare_transaction_database
 
 import rpacore.persistence as persistence_module
+import rpacore._transaction_schema as transaction_schema_module
 import rpacore.runner as runner_module
 from rpacore.context import ProcessContext
 from rpacore.engine import Engine
@@ -425,11 +426,12 @@ def create_versioned_db(db_path: str, version: int) -> str:
     try:
         with conn:
             migrations = (
-                persistence_module._migrate_transactions_to_v5,
-                persistence_module._migrate_transactions_to_v6,
-                persistence_module._migrate_transactions_to_v7,
-                persistence_module._migrate_transactions_to_v8,
-                persistence_module._migrate_transactions_to_v9,
+                transaction_schema_module._migrate_transactions_to_v5,
+                transaction_schema_module._migrate_transactions_to_v6,
+                transaction_schema_module._migrate_transactions_to_v7,
+                transaction_schema_module._migrate_transactions_to_v8,
+                transaction_schema_module._migrate_transactions_to_v9,
+                transaction_schema_module._migrate_transactions_to_v10,
             )
             for migration_version, migration in enumerate(migrations, start=5):
                 if migration_version > version:
@@ -438,6 +440,17 @@ def create_versioned_db(db_path: str, version: int) -> str:
     finally:
         conn.close()
     return transaction_id
+
+
+def _schema_version(db_path: str) -> int:
+    conn = sqlite3.connect(db_path)
+    try:
+        row = conn.execute(
+            "SELECT version FROM rpacore_schema_versions WHERE component = 'transactions'"
+        ).fetchone()
+        return int(row[0])
+    finally:
+        conn.close()
 
 
 class TestSaveAndLoad:
@@ -2284,14 +2297,14 @@ class TestTransactionQuery:
         finally:
             conn.close()
 
-        migrate_to_v7 = persistence_module._migrate_transactions_to_v7
+        migrate_to_v7 = transaction_schema_module._migrate_transactions_to_v7
 
         def fail_after_v7_migration(conn: sqlite3.Connection) -> None:
             migrate_to_v7(conn)
             raise RuntimeError("forced migration failure")
 
         monkeypatch.setattr(
-            persistence_module,
+            transaction_schema_module,
             "_migrate_transactions_to_v7",
             fail_after_v7_migration,
         )
@@ -2321,8 +2334,8 @@ class TestTransactionQuery:
 
 
 class TestSchemaMigration:
-    @pytest.mark.parametrize("source_version", range(1, 10))
-    def test_every_supported_transaction_schema_migrates_to_v10(
+    @pytest.mark.parametrize("source_version", range(1, 11))
+    def test_every_supported_transaction_schema_migrates_to_current_version(
         self, db_path, source_version: int
     ) -> None:
         transaction_id = create_versioned_db(db_path, source_version)
@@ -2343,7 +2356,7 @@ class TestSchemaMigration:
         finally:
             conn.close()
         assert loaded.id == transaction_id
-        assert version == 10
+        assert version == 11
         assert "steps" in tables
         assert "skills" not in tables
 
@@ -2487,7 +2500,7 @@ class TestSchemaMigration:
 
         assert "steps" in tables
         assert "skills" not in tables
-        assert version == 10
+        assert version == 11
         assert violations == []
         assert loaded.definition_identity == "tests.persistence/v9"
         assert loaded.steps[0].arguments == {"invoice": 42}
@@ -2512,7 +2525,7 @@ class TestSchemaMigration:
         finally:
             conn.close()
 
-        record_version = persistence_module._record_component_schema_version
+        record_version = transaction_schema_module._record_component_schema_version
 
         def fail_before_v10_marker(
             conn: sqlite3.Connection, component: str, version: int
@@ -2522,7 +2535,7 @@ class TestSchemaMigration:
             record_version(conn, component, version)
 
         monkeypatch.setattr(
-            persistence_module,
+            transaction_schema_module,
             "_record_component_schema_version",
             fail_before_v10_marker,
         )
@@ -2557,6 +2570,73 @@ class TestSchemaMigration:
             for warning in caught
             if warning.category is FutureWarning and "readonly" in str(warning.message)
         ] == []
+
+    def test_v10_migration_refuses_database_with_both_steps_and_skills(self, db_path) -> None:
+        transaction_id = create_versioned_db(db_path, 9)
+        conn = sqlite3.connect(db_path)
+        try:
+            conn.execute("CREATE TABLE steps (id TEXT PRIMARY KEY)")
+            conn.commit()
+        finally:
+            conn.close()
+
+        with pytest.raises(RuntimeError, match="both steps and skills exist"):
+            load_transaction(transaction_id, db_path)
+
+        assert _schema_version(db_path) == 9
+
+    def test_v10_migration_refuses_steps_with_legacy_child_columns(self, db_path) -> None:
+        transaction_id = create_versioned_db(db_path, 10)
+        conn = sqlite3.connect(db_path)
+        try:
+            conn.execute(
+                "UPDATE rpacore_schema_versions SET version = 9 "
+                "WHERE component = 'transactions'"
+            )
+            conn.execute("ALTER TABLE exceptions RENAME COLUMN step_id TO skill_id")
+            conn.commit()
+        finally:
+            conn.close()
+
+        with pytest.raises(RuntimeError, match="steps table has legacy child columns"):
+            load_transaction(transaction_id, db_path)
+
+        assert _schema_version(db_path) == 9
+
+    def test_v10_migration_refuses_database_missing_skills_table(self, db_path) -> None:
+        transaction_id = create_versioned_db(db_path, 9)
+        conn = sqlite3.connect(db_path)
+        try:
+            conn.execute("DROP TABLE exceptions")
+            conn.execute("DROP TABLE transaction_history")
+            conn.execute("DROP TABLE skills")
+            conn.commit()
+        finally:
+            conn.close()
+
+        with pytest.raises(RuntimeError, match="skills table is missing"):
+            load_transaction(transaction_id, db_path)
+
+        assert _schema_version(db_path) == 9
+
+    def test_v7_migration_rejects_corrupt_created_at_and_rolls_back(self, db_path) -> None:
+        transaction_id = create_versioned_db(db_path, 6)
+        conn = sqlite3.connect(db_path)
+        try:
+            conn.execute(
+                "UPDATE transactions SET created_at = 'not-a-timestamp' WHERE id = ?",
+                (transaction_id,),
+            )
+            conn.commit()
+        finally:
+            conn.close()
+
+        with pytest.raises(SystemException) as exc_info:
+            load_transaction(transaction_id, db_path)
+
+        assert exc_info.value.action == "repair transaction timestamps in the persistence database"
+        assert "transactions.created_at" in str(exc_info.value)
+        assert _schema_version(db_path) == 6
 
     def test_migrated_interrupted_transaction_resumes_with_equivalent_steps(
         self, db_path
@@ -2832,7 +2912,7 @@ class TestSchemaMigration:
         finally:
             conn.close()
         assert "definition_identity" in columns
-        assert version == 10
+        assert version == 11
 
     def test_component_schema_version_is_recorded_after_migration(self, db_path) -> None:
         create_legacy_db(db_path)
@@ -2846,7 +2926,7 @@ class TestSchemaMigration:
             ).fetchone()[0]
         finally:
             conn.close()
-        assert version == 10
+        assert version == 11
 
     def test_transaction_and_queue_schema_versions_can_share_database(self, db_path) -> None:
         from rpacore.queue import QueueItem, SqliteQueue
@@ -2863,7 +2943,7 @@ class TestSchemaMigration:
         finally:
             conn.close()
 
-        assert rows == [("queue", 7), ("transactions", 10)]
+        assert rows == [("queue", 7), ("transactions", 11)]
 
     def test_unsupported_transaction_schema_version_raises(self, db_path) -> None:
         conn = sqlite3.connect(db_path)
@@ -2874,13 +2954,13 @@ class TestSchemaMigration:
             )
             conn.execute(
                 "INSERT INTO rpacore_schema_versions (component, version) VALUES (?, ?)",
-                ("transactions", 11),
+                ("transactions", 12),
             )
             conn.commit()
         finally:
             conn.close()
 
-        with pytest.raises(RuntimeError, match="Unsupported transaction schema version 11"):
+        with pytest.raises(RuntimeError, match="Unsupported transaction schema version 12"):
             list_transactions(db_path)
 
     @pytest.mark.parametrize("readonly", [False, True])
@@ -3532,25 +3612,25 @@ def test_startup_migration_waits_for_write_lock(tmp_path):
         peer.rollback()
         peer.close()
     with closing(sqlite3.connect(path)) as conn:
-        assert persistence_module._component_schema_version(conn, "transactions") == 0
+        assert transaction_schema_module._component_schema_version(conn, "transactions") == 0
 
 
 def test_startup_migration_rechecks_version_under_lock(tmp_path, monkeypatch):
     def boom(conn):
         raise AssertionError("migration must not run once version re-reads current")
 
-    for version in range(1, 11):
+    for version in range(1, 12):
         monkeypatch.setattr(
-            persistence_module, f"_migrate_transactions_to_v{version}", boom
+            transaction_schema_module, f"_migrate_transactions_to_v{version}", boom
         )
     reads = []
 
     def current_version(conn, component):
         reads.append(component)
-        return 10
+        return 11
 
     monkeypatch.setattr(
-        persistence_module, "_component_schema_version", current_version
+        transaction_schema_module, "_component_schema_version", current_version
     )
     with closing(sqlite3.connect(str(tmp_path / "new.db"))) as conn:
         persistence_module._ensure_schema(conn)
@@ -3609,14 +3689,7 @@ class TestInspectionDefaultDeprecation:
 
     @staticmethod
     def _schema_version(db_path: str) -> int:
-        conn = sqlite3.connect(db_path)
-        try:
-            row = conn.execute(
-                "SELECT version FROM rpacore_schema_versions WHERE component = 'transactions'"
-            ).fetchone()
-            return int(row[0])
-        finally:
-            conn.close()
+        return _schema_version(db_path)
 
     @staticmethod
     def _make_v9_db(tmp_path, name: str, transactions) -> str:
@@ -3629,7 +3702,7 @@ class TestInspectionDefaultDeprecation:
     @staticmethod
     def _install_peer_migration(monkeypatch, db_path: str) -> list[int]:
         """Wrap the schema read once so a peer migrates before the caller's lock."""
-        real_ensure_supported_schema = persistence_module.ensure_supported_schema
+        real_ensure_supported_schema = transaction_schema_module.ensure_supported_schema
         state = {"in_peer": False, "done": False}
         first_reads: list[int] = []
 
@@ -3655,7 +3728,7 @@ class TestInspectionDefaultDeprecation:
                 state["done"] = True
             return version
 
-        monkeypatch.setattr(persistence_module, "ensure_supported_schema", wrapper)
+        monkeypatch.setattr(transaction_schema_module, "ensure_supported_schema", wrapper)
         return first_reads
 
     @staticmethod
@@ -3694,7 +3767,7 @@ class TestInspectionDefaultDeprecation:
 
         self._assert_one_load_warning(caught)
         assert path.exists()
-        assert self._schema_version(db_path) == 10
+        assert self._schema_version(db_path) == 11
 
     @pytest.mark.parametrize(
         "schema",
@@ -3723,7 +3796,7 @@ class TestInspectionDefaultDeprecation:
 
         assert loaded.id == transaction_id
         self._assert_one_load_warning(caught)
-        assert self._schema_version(db_path) == 10
+        assert self._schema_version(db_path) == 11
 
     @pytest.mark.parametrize(
         "scenario",
@@ -3743,12 +3816,12 @@ class TestInspectionDefaultDeprecation:
                 transaction = make_transaction()
                 db_path = str(tmp_path / "tx.db")
                 save_transaction(transaction, db_path)
-                assert self._schema_version(db_path) == 10
+                assert self._schema_version(db_path) == 11
             elif scenario == "query-writable-missing":
                 db_path = str(tmp_path / "tx.db")
                 page = query_transactions(db_path, readonly=False)
                 assert page.transactions == ()
-                assert self._schema_version(db_path) == 10
+                assert self._schema_version(db_path) == 11
             elif scenario == "resume-v9":
                 completed = Step("completed", 1)
                 completed.status = Status.SUCCESSFUL
@@ -3767,7 +3840,7 @@ class TestInspectionDefaultDeprecation:
                     db_path=db_path,
                 )
                 assert resumed.id == transaction.id
-                assert self._schema_version(db_path) == 10
+                assert self._schema_version(db_path) == 11
             elif scenario == "bound-load-v9":
                 transaction = make_transaction()
                 db_path = self._make_v9_db(tmp_path, "tx.db", [transaction])
@@ -3781,7 +3854,7 @@ class TestInspectionDefaultDeprecation:
                 )
                 assert loaded.id == transaction.id
                 assert isinstance(revision, int)
-                assert self._schema_version(db_path) == 10
+                assert self._schema_version(db_path) == 11
             elif scenario == "guard-missing":
                 transaction = make_transaction()
                 result = runner_module._checkpoint_failure_allows_queue_retry(
@@ -3795,7 +3868,7 @@ class TestInspectionDefaultDeprecation:
                     transaction, db_path=db_path
                 )
                 assert isinstance(result, bool)
-                assert self._schema_version(db_path) == 10
+                assert self._schema_version(db_path) == 11
             else:  # pragma: no cover - parametrize guards this
                 raise AssertionError(scenario)
 
@@ -3816,7 +3889,7 @@ class TestInspectionDefaultDeprecation:
         assert first_reads == [expected_version]
         assert loaded.id == transaction.id
         self._assert_no_readonly_warning(caught)
-        assert self._schema_version(db_path) == 10
+        assert self._schema_version(db_path) == 11
 
     @pytest.mark.parametrize(
         "scenario",
@@ -3954,7 +4027,7 @@ class TestInspectionDefaultDeprecation:
                 result_ids = [t.id for t in iter_transactions(db_path, readonly=False)]
 
         self._assert_no_readonly_warning(caught)
-        assert self._schema_version(db_path) == 10
+        assert self._schema_version(db_path) == 11
         assert result_ids == expected_ids
 
     @pytest.mark.parametrize(
@@ -3990,7 +4063,7 @@ class TestInspectionDefaultDeprecation:
                 assert call(str(missing_path)) == []
         self._assert_one_warning(caught, expected)
         assert missing_path.exists()
-        assert self._schema_version(str(missing_path)) == 10
+        assert self._schema_version(str(missing_path)) == 11
 
         transaction = make_transaction()
         db_path = self._make_v9_db(tmp_path, "tx.db", [transaction])
@@ -4002,7 +4075,7 @@ class TestInspectionDefaultDeprecation:
         else:
             assert [t.id for t in result] == [transaction.id]
         self._assert_one_warning(caught, expected)
-        assert self._schema_version(db_path) == 10
+        assert self._schema_version(db_path) == 11
 
     @pytest.mark.parametrize(
         "case",
@@ -4123,7 +4196,7 @@ class TestInspectionDefaultDeprecation:
             assert result == []
         else:
             assert {t.id for t in result} == {t.id for t in transactions}
-        assert self._schema_version(db_path) == 10
+        assert self._schema_version(db_path) == 11
 
     @pytest.mark.parametrize(
         "scenario",
@@ -4161,7 +4234,7 @@ class TestInspectionDefaultDeprecation:
                 assert {t.id for t in [first, *rest]} == {t.id for t in transactions}
             self._assert_one_warning(caught, self._ITER_WARNING)
 
-        assert self._schema_version(db_path) == 10
+        assert self._schema_version(db_path) == 11
 
     @pytest.mark.parametrize(
         "reader",
@@ -4246,7 +4319,7 @@ class TestInspectionDefaultDeprecation:
 
         assert warned_before_failure == [True]
         self._assert_one_warning(caught, expected)
-        assert self._schema_version(db_path) == 10
+        assert self._schema_version(db_path) == 11
 
     @pytest.mark.parametrize(
         "reader",
@@ -4272,7 +4345,7 @@ class TestInspectionDefaultDeprecation:
         assert first_reads == [9]
         assert {t.id for t in result} == {t.id for t in transactions}
         self._assert_no_readonly_warning(caught)
-        assert self._schema_version(db_path) == 10
+        assert self._schema_version(db_path) == 11
 
     @pytest.mark.parametrize(
         "reader",
@@ -4286,7 +4359,7 @@ class TestInspectionDefaultDeprecation:
     ) -> None:
         transaction = make_transaction(steps=[Step("validate", 1)])
         db_path = self._make_v9_db(tmp_path, "tx.db", [transaction])
-        record_version = persistence_module._record_component_schema_version
+        record_version = transaction_schema_module._record_component_schema_version
 
         def fail_before_v10_marker(conn, component, version):
             if component == "transactions" and version == 10:
@@ -4294,7 +4367,7 @@ class TestInspectionDefaultDeprecation:
             record_version(conn, component, version)
 
         monkeypatch.setattr(
-            persistence_module, "_record_component_schema_version", fail_before_v10_marker
+            transaction_schema_module, "_record_component_schema_version", fail_before_v10_marker
         )
 
         with warnings.catch_warnings(record=True) as caught:
