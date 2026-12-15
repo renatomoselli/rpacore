@@ -55,6 +55,31 @@ def test_frozen_wheel_export_inventories_match_the_checkout_contract() -> None:
     assert not hasattr(rpacore, "SkillReport")
 
 
+def test_marked_python_blocks_extracts_and_rejects_wrong_file_set(tmp_path: Path) -> None:
+    module = _load_script()
+    page = tmp_path / "page.md"
+    page.write_text(
+        "<!-- recipe-file: worker_signals.py -->\n```python\nX = 1\n```\n",
+        encoding="utf-8",
+    )
+
+    blocks = module._marked_python_blocks(
+        page, marker="recipe-file", expected={"worker_signals.py"}, error_message="missing"
+    )
+    assert blocks == {"worker_signals.py": "X = 1"}
+
+    with pytest.raises(module.ValidationError, match="missing"):
+        module._marked_python_blocks(
+            page, marker="recipe-file", expected={"other.py"}, error_message="missing"
+        )
+
+    page.write_text("no marker here\n", encoding="utf-8")
+    with pytest.raises(module.ValidationError, match="missing"):
+        module._marked_python_blocks(
+            page, marker="recipe-file", expected={"worker_signals.py"}, error_message="missing"
+        )
+
+
 def test_typing_consumer_uses_scalar_accessor_types() -> None:
     module = _load_script()
 
@@ -216,7 +241,7 @@ class TestInstalledWheelValidationScript:
                         examples_pytest=[],
                     )
 
-        assert len(calls) == 15
+        assert len(calls) == 16
         assert calls[0][0][1:3] == ["-m", "build"]
         assert calls[1][0][1:3] == ["-m", "venv"]
         assert calls[2][0][1:4] == ["-m", "pip", "install"]
@@ -228,21 +253,27 @@ class TestInstalledWheelValidationScript:
         assert calls[7][0][1:] == ["-c", module._scaffold_smoke_code()]
         assert calls[7][0][2].isascii()  # Printable on legacy Windows consoles.
         compile(calls[7][0][2], "<installed-scaffold-smoke>", "exec")
-        assert calls[8][0][-2:] == ["init", "installed_project"]
-        assert calls[9][0][1] == "-c"
-        assert "steps/greeting.py" in calls[9][0][2]
-        assert calls[10][0][-1] == "run"
-        assert calls[10][1] == work_dir / "outside" / "installed_project"
-        assert calls[11][0][-2:] == ["transaction", "list"]
-        assert calls[12][0][-3:] == ["transaction", "list", "--json"]
-        assert calls[13][0][-2:] == ["doctor", "--json"]
-        assert calls[14][0][1:] == [
+        assert calls[8][0][1:] == ["-c", module._signal_recipe_smoke_code()]
+        assert calls[8][0][2].isascii()
+        compile(calls[8][0][2], "<installed-signal-smoke>", "exec")
+        signal_code = calls[8][0][2]
+        assert "signal_process.send_signal(signal.SIGTERM)" in signal_code
+        assert signal_code.index('os.name == "nt"') < signal_code.index("CREATE_NEW_PROCESS_GROUP")
+        assert calls[9][0][-2:] == ["init", "installed_project"]
+        assert calls[10][0][1] == "-c"
+        assert "steps/greeting.py" in calls[10][0][2]
+        assert calls[11][0][-1] == "run"
+        assert calls[11][1] == work_dir / "outside" / "installed_project"
+        assert calls[12][0][-2:] == ["transaction", "list"]
+        assert calls[13][0][-3:] == ["transaction", "list", "--json"]
+        assert calls[14][0][-2:] == ["doctor", "--json"]
+        assert calls[15][0][1:] == [
             str(repo_root / "scripts" / "validate_sqlite_runtime.py"),
             "--repo-root", str(repo_root), "--wheel",
             str(work_dir / "wheelhouse" / "rpacore-0.1.0-py3-none-any.whl"),
             "--output-dir", str(work_dir / "sqlite-runtime"),
         ]
-        assert calls[14][1] == work_dir / "outside"
+        assert calls[15][1] == work_dir / "outside"
 
     def test_validate_installed_wheel_uses_prebuilt_wheel_dir(self, tmp_path: Path) -> None:
         module = _load_script()
@@ -269,7 +300,7 @@ class TestInstalledWheelValidationScript:
                         examples_pytest=[],
                     )
 
-        assert len(calls) == 14
+        assert len(calls) == 15
         assert all(command[1:3] != ["-m", "build"] for command, _cwd in calls)
         assert calls[0][0][1:3] == ["-m", "venv"]
         assert calls[1][0][1:4] == ["-m", "pip", "install"]
@@ -310,7 +341,7 @@ class TestInstalledWheelValidationScript:
                         examples_pytest=["examples/rest_api_batch/tests"],
                     )
 
-        assert len(calls) == 17
+        assert len(calls) == 18
         assert calls[-2][0][-2:] == ["install", "pytest"]
         assert calls[-2][1] == work_dir / "outside"
         assert calls[-1][0][-3:] == ["pytest", "tests", "-q"]

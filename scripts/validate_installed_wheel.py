@@ -381,11 +381,25 @@ def queue_types(path: str) -> None:
 """
 
 
+def _marked_python_blocks(
+    path: Path, *, marker: str, expected: set[str], error_message: str
+) -> dict[str, str]:
+    text = path.read_text(encoding="utf-8")
+    blocks = dict(
+        re.findall(rf"<!-- {marker}: ([\w.]+) -->\n```python\n(.*?)\n```", text, re.DOTALL)
+    )
+    if set(blocks) != expected:
+        raise ValidationError(error_message)
+    return blocks
+
+
 def _scaffold_smoke_code() -> str:
-    tutorial = (Path(__file__).resolve().parents[1] / "docs" / "tutorial.md").read_text(encoding="utf-8")
-    recipe_files = dict(re.findall(r"<!-- recovery-file: ([\w.]+) -->\n```python\n(.*?)\n```", tutorial, re.DOTALL))
-    if set(recipe_files) != {"recovery.py", "inject_demo_failure.py", "restore_demo_step.py"}:
-        raise ValidationError("Tutorial recovery recipe files are missing")
+    recipe_files = _marked_python_blocks(
+        Path(__file__).resolve().parents[1] / "docs" / "tutorial.md",
+        marker="recovery-file",
+        expected={"recovery.py", "inject_demo_failure.py", "restore_demo_step.py"},
+        error_message="Tutorial recovery recipe files are missing",
+    )
     return r'''
 from pathlib import Path
 import json
@@ -767,7 +781,130 @@ assert "durable outcome is unconfirmed" in result.stderr, result.stderr
 assert "Project execution failed: controlled-final-checkpoint-failure" in result.stderr
 print("Installed receipt smoke passed: successful run and final-checkpoint abort")
 print("Limitation: custom checkpoint injection bypasses transient SQLite retries")
+
 '''.replace("__RECOVERY_RECIPE_FILES__", repr(recipe_files))
+
+
+def _signal_recipe_smoke_code() -> str:
+    signal_recipe_files = _marked_python_blocks(
+        Path(__file__).resolve().parents[1] / "docs" / "extension-points.md",
+        marker="recipe-file",
+        expected={"worker_signals.py"},
+        error_message="Extension-points signal recipe file is missing",
+    )
+    return r'''
+from pathlib import Path
+import json
+import os
+import signal
+import subprocess
+import sys
+import threading
+import time
+
+root = Path.cwd()
+
+# The extension-points signal recipe, run as written on the installed wheel.
+signal_dir = root / "signal-proof"
+signal_dir.mkdir(exist_ok=True)
+for name, source in __SIGNAL_RECIPE_FILES__.items():
+    (signal_dir / name).write_text(source, encoding="utf-8")
+(signal_dir / "signal_worker.py").write_text("""
+import json
+import signal
+import threading
+import time
+from pathlib import Path
+
+from rpacore import Engine, EnvCredentialProvider, SqliteQueue, Transaction
+from worker_signals import run_until_signalled
+
+root = Path(__file__).parent
+before = {}
+for name in ("SIGINT", "SIGTERM", "SIGBREAK"):
+    signum = getattr(signal, name, None)
+    if signum is not None:
+        before[name] = (signum, signal.getsignal(signum))
+
+
+def _announce_ready_when_installed():
+    while not all(
+        signal.getsignal(signum) != handler for signum, handler in before.values()
+    ):
+        time.sleep(0.01)
+    print("READY", flush=True)
+
+
+threading.Thread(target=_announce_ready_when_installed, daemon=True).start()
+queue = SqliteQueue({"db_path": str(root / "signal-queue.db"), "retry_delay": 0})
+summary = run_until_signalled(
+    queue,
+    Engine(),
+    lambda item: Transaction(item.reference, definition_identity="installed-signal/v1"),
+    {},
+    EnvCredentialProvider(),
+)
+after = {
+    name: signal.getsignal(signum) for name, (signum, handler) in before.items()
+}
+print(json.dumps({
+    "stop_reason": summary.stop_reason.value if summary.stop_reason is not None else None,
+    "handlers_restored": all(
+        after[name] == handler for name, (signum, handler) in before.items()
+    ),
+}), flush=True)
+""", encoding="utf-8")
+signal_kwargs = {}
+if os.name == "nt":
+    signal_kwargs["creationflags"] = subprocess.CREATE_NEW_PROCESS_GROUP
+signal_process = subprocess.Popen(
+    [sys.executable, str(signal_dir / "signal_worker.py")],
+    cwd=signal_dir, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, **signal_kwargs,
+)
+signal_stdout = ""
+signal_stderr = ""
+try:
+    ready_holder = {}
+
+    def _read_ready_line():
+        ready_holder["line"] = signal_process.stdout.readline()
+
+    ready_reader = threading.Thread(target=_read_ready_line, daemon=True)
+    ready_reader.start()
+    ready_reader.join(timeout=15)
+    if ready_reader.is_alive():
+        signal_process.kill()
+        ready_stdout, ready_stderr = signal_process.communicate()
+        raise AssertionError(
+            f"signal harness did not signal readiness within 15 seconds\nstdout:\n{ready_stdout}\nstderr:\n{ready_stderr}"
+        )
+    ready_line = ready_holder.get("line", "")
+    assert ready_line.strip() == "READY", (ready_line, signal_process.poll())
+    time.sleep(2)
+    if os.name == "nt":
+        os.kill(signal_process.pid, signal.CTRL_BREAK_EVENT)
+    else:
+        signal_process.send_signal(signal.SIGTERM)
+    try:
+        signal_stdout, signal_stderr = signal_process.communicate(timeout=10)
+    except subprocess.TimeoutExpired:
+        signal_process.kill()
+        signal_stdout, signal_stderr = signal_process.communicate()
+        raise AssertionError(
+            f"signal harness did not exit within 10 seconds\nstdout:\n{signal_stdout}\nstderr:\n{signal_stderr}"
+        )
+finally:
+    if signal_process.poll() is None:
+        signal_process.kill()
+        signal_process.wait()
+assert signal_process.returncode == 0, (signal_stdout, signal_stderr)
+signal_lines = [line for line in signal_stdout.splitlines() if line.strip()]
+assert signal_lines, (signal_stdout, signal_stderr)
+signal_payload = json.loads(signal_lines[-1])
+assert signal_payload["stop_reason"] == "stop_event", (signal_stdout, signal_stderr)
+assert signal_payload["handlers_restored"] is True, (signal_stdout, signal_stderr)
+print("Installed signal recipe stopped an idle worker and restored its handlers")
+'''.replace("__SIGNAL_RECIPE_FILES__", repr(signal_recipe_files))
 
 
 def _acquire_dir(path: Path) -> None:
@@ -937,6 +1074,7 @@ def validate_installed_wheel(
         rpacore_cli = _venv_script(venv_dir, "rpacore")
         _run([str(rpacore_cli), "version"], cwd=outside_dir, allowed_roots=allowed_run_roots)
         _run([str(python), "-c", _scaffold_smoke_code()], cwd=outside_dir, allowed_roots=allowed_run_roots)
+        _run([str(python), "-c", _signal_recipe_smoke_code()], cwd=outside_dir, allowed_roots=allowed_run_roots)
         generated_project = outside_dir / "installed_project"
         _run([str(rpacore_cli), "init", "installed_project"], cwd=outside_dir, allowed_roots=allowed_run_roots)
         _run(

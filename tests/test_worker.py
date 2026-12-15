@@ -1,12 +1,21 @@
-"""Tests for rpacore.run_queue_worker (WRK-01, WRK-14, WRK-18, WRK-21)."""
+"""Tests for rpacore.run_queue_worker (WRK-01, WRK-14, WRK-18, WRK-21, WRK-34)."""
 
 from __future__ import annotations
 
+import ast
+import json
 import logging
+import os
+import re
+import signal
 import sqlite3
+import subprocess
+import sys
+import textwrap
 import threading
 import time
 from datetime import datetime, timezone
+from pathlib import Path
 from typing import Any
 
 import pytest
@@ -408,3 +417,147 @@ def test_worker_preparation_stop_returns_stop_event_summary(tmp_path, monkeypatc
     ]
     assert len(completed_records) == 1
     assert completed_records[0].__dict__.get("stop_reason") == "stop_event"
+
+
+def test_WRK_34_import_and_worker_run_leave_signal_handlers_unchanged(tmp_path) -> None:
+    script = textwrap.dedent("""\
+        import json
+        import signal
+        import sys
+        import threading
+
+        names = ("SIGINT", "SIGTERM", "SIGBREAK")
+
+        def current_handlers():
+            handlers = {}
+            for name in names:
+                signum = getattr(signal, name, None)
+                if signum is not None:
+                    handlers[name] = signal.getsignal(signum)
+            return handlers
+
+        before = current_handlers()
+        import rpacore
+        from rpacore import Engine, EnvCredentialProvider, SqliteQueue, Transaction, run_queue_worker
+
+        after_import = current_handlers()
+        queue = SqliteQueue({"db_path": sys.argv[1], "retry_delay": 0})
+        stop_event = threading.Event()
+        threading.Timer(0.3, stop_event.set).start()
+        summary = run_queue_worker(
+            queue,
+            Engine(),
+            lambda item: Transaction(
+                item.reference, definition_identity="tests.worker-signals/v1"
+            ),
+            {},
+            EnvCredentialProvider(),
+            stop_event=stop_event,
+            poll_interval=0.05,
+        )
+        after_run = current_handlers()
+        print(json.dumps({
+            "names": sorted(before),
+            "import_unchanged": before == after_import,
+            "run_unchanged": before == after_run,
+            "stop_reason": summary.stop_reason.value if summary.stop_reason is not None else None,
+        }))
+        """)
+    env = os.environ.copy()
+    repo_root = Path(__file__).resolve().parents[1]
+    existing_python_path = env.get("PYTHONPATH")
+    env["PYTHONPATH"] = (
+        str(repo_root)
+        if existing_python_path is None
+        else str(repo_root) + os.pathsep + existing_python_path
+    )
+    result = subprocess.run(
+        [sys.executable, "-c", script, str(tmp_path / "queue.db")],
+        cwd=tmp_path,
+        env=env,
+        capture_output=True,
+        text=True,
+        timeout=60,
+        check=False,
+    )
+
+    assert result.returncode == 0, (result.stdout, result.stderr)
+    payload = json.loads(result.stdout.strip().splitlines()[-1])
+    expected_names = {
+        name for name in ("SIGINT", "SIGTERM", "SIGBREAK")
+        if getattr(signal, name, None) is not None
+    }
+    assert set(payload["names"]) == expected_names
+    assert payload["import_unchanged"] is True
+    assert payload["run_unchanged"] is True
+    assert payload["stop_reason"] == "stop_event"
+
+
+def _signal_import_offenders(root: Path) -> list[str]:
+    """Files under ``root`` that import the signal module in any form (design N6)."""
+    offenders: list[str] = []
+    for path in sorted(root.rglob("*.py")):
+        tree = ast.parse(path.read_text(encoding="utf-8"), filename=str(path))
+        for node in ast.walk(tree):
+            if isinstance(node, ast.Import) and any(
+                alias.name == "signal" or alias.name.startswith("signal.")
+                for alias in node.names
+            ):
+                offenders.append(f"{path}:{node.lineno}")
+            elif isinstance(node, ast.ImportFrom) and node.module == "signal":
+                offenders.append(f"{path}:{node.lineno}")
+    return offenders
+
+
+def test_WRK_34_rpacore_source_never_calls_signal_signal() -> None:
+    repo_root = Path(__file__).resolve().parents[1]
+    assert _signal_import_offenders(repo_root / "rpacore") == []
+
+
+def test_WRK_34_signal_import_scan_flags_planted_imports(tmp_path) -> None:
+    (tmp_path / "aliased.py").write_text("import signal as sig\nsig.signal(2, sig.SIG_DFL)\n", encoding="utf-8")
+    (tmp_path / "from_import.py").write_text("from signal import signal\nsignal(2, None)\n", encoding="utf-8")
+    (tmp_path / "star.py").write_text("from signal import *\n", encoding="utf-8")
+    (tmp_path / "clean.py").write_text("import os\n", encoding="utf-8")
+
+    offenders = _signal_import_offenders(tmp_path)
+
+    assert len(offenders) == 3
+    assert {Path(offender.rsplit(":", 1)[0]).name for offender in offenders} == {
+        "aliased.py", "from_import.py", "star.py"
+    }
+
+
+def test_signal_recipe_restores_handlers_when_worker_raises() -> None:
+    repo_root = Path(__file__).resolve().parents[1]
+    docs = (repo_root / "docs" / "extension-points.md").read_text(encoding="utf-8")
+    match = re.search(
+        r"<!-- recipe-file: worker_signals\.py -->\n```python\n(.*?)\n```", docs, re.DOTALL
+    )
+    assert match is not None
+    namespace: dict[str, Any] = {}
+    exec(match.group(1), namespace)
+    received: dict[str, Any] = {}
+
+    def raising_worker(*args, **kwargs):
+        received.update(kwargs)
+        raise RuntimeError("worker boom")
+
+    namespace["run_queue_worker"] = raising_worker
+    names = ("SIGINT", "SIGTERM", "SIGBREAK")
+    before = {
+        name: signal.getsignal(getattr(signal, name))
+        for name in names
+        if getattr(signal, name, None) is not None
+    }
+    caller_event = threading.Event()
+    with pytest.raises(RuntimeError, match="worker boom"):
+        namespace["run_until_signalled"](stop_event=caller_event)
+    after = {
+        name: signal.getsignal(getattr(signal, name))
+        for name in names
+        if getattr(signal, name, None) is not None
+    }
+
+    assert received["stop_event"] is caller_event
+    assert after == before

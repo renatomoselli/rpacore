@@ -48,6 +48,48 @@ The probe is optional. Providers without it keep working, and `run_queue_loop`
 does not call it yet; the conformance kit calls it only to check it when
 present.
 
+### Signal recipe for `run_queue_worker`
+
+rpacore installs no signal handler: importing rpacore and running
+`run_queue_worker` leave the handlers for `SIGINT`, `SIGTERM` and (where it
+exists) `SIGBREAK` unchanged. An application that wants Ctrl+C, Ctrl+Break
+or SIGTERM to stop an idle worker can install its own handlers, set a
+`stop_event` from them, and restore the previous handlers when the run
+returns:
+
+<!-- recipe-file: worker_signals.py -->
+```python
+import signal
+import threading
+
+from rpacore import QueueWorkerSummary, run_queue_worker
+
+
+def run_until_signalled(*args, **kwargs) -> QueueWorkerSummary:
+    stop_event = kwargs.pop("stop_event", None)
+    if stop_event is None:
+        stop_event = threading.Event()
+
+    def _signal_handler(signum, frame):
+        stop_event.set()
+
+    previous_handlers = {}
+    try:
+        for name in ("SIGINT", "SIGTERM", "SIGBREAK"):
+            signum = getattr(signal, name, None)
+            if signum is None:
+                continue
+            previous_handlers[signum] = signal.signal(signum, _signal_handler)
+        return run_queue_worker(*args, stop_event=stop_event, **kwargs)
+    finally:
+        for signum, previous_handler in previous_handlers.items():
+            signal.signal(signum, previous_handler)
+```
+
+Call `run_until_signalled` in the main thread: only the main thread can
+install signal handlers. Pass your own `stop_event` if you already have
+one; otherwise the recipe creates one.
+
 ### Optional `consume_fresh_attempt`
 
 A provider that stores the `fresh_attempt` flag on its items may define
