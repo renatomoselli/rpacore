@@ -20,7 +20,7 @@ from rpacore.queue import (
     SqliteQueue,
 )
 from rpacore.testing import check_queue_provider
-from tests.fake_remote_queue import FakeRemoteQueue
+from tests.fake_remote_queue import FakeRemoteQueue, NoProbeQueue
 
 _REPO_ROOT = Path(__file__).resolve().parent.parent
 
@@ -57,39 +57,6 @@ class _RecordingFactory:
         provider = self._make()
         self.instances.append(provider)
         return provider
-
-
-class _NoProbeQueue:
-    """Delegate to an inner ``FakeRemoteQueue`` without exposing ``has_due_item``."""
-
-    def __init__(self, inner=None) -> None:
-        self._inner = inner if inner is not None else FakeRemoteQueue()
-
-    def add(self, item):
-        return self._inner.add(item)
-
-    def next_item(self, worker_id: str = ""):
-        return self._inner.next_item(worker_id)
-
-    def bind_transaction(self, item_id, transaction_id, *, claimed_by, claim_token):
-        return self._inner.bind_transaction(
-            item_id, transaction_id, claimed_by=claimed_by, claim_token=claim_token
-        )
-
-    def renew_lease(self, item_id, *, claimed_by, claim_token):
-        return self._inner.renew_lease(
-            item_id, claimed_by=claimed_by, claim_token=claim_token
-        )
-
-    def complete(self, item_id, *, claimed_by, claim_token):
-        return self._inner.complete(
-            item_id, claimed_by=claimed_by, claim_token=claim_token
-        )
-
-    def fail(self, item_id, *, retry=True, claimed_by, claim_token):
-        return self._inner.fail(
-            item_id, retry=retry, claimed_by=claimed_by, claim_token=claim_token
-        )
 
 
 @_requirement("PCK-01")
@@ -183,7 +150,7 @@ class _TwoObligationDefectsQueue(FakeRemoteQueue):
 
 @_requirement("PCK-02")
 def test_PCK_02_two_defects_reported_in_case_order_with_count(_pck_case) -> None:
-    lines = _kit_failure(lambda: _NoProbeQueue(_TwoObligationDefectsQueue())).splitlines()
+    lines = _kit_failure(lambda: NoProbeQueue(_TwoObligationDefectsQueue())).splitlines()
 
     assert lines[0] == "queue provider broke 2 conformance obligation(s):"
     assert len(lines) == 3
@@ -412,7 +379,7 @@ class _RenewLeaseLostQueue(FakeRemoteQueue):
 
 @_requirement("PCK-10")
 def test_PCK_10_renew_lease_on_current_claim_fails_renew_current(_pck_case) -> None:
-    message = _kit_failure(lambda: _NoProbeQueue(_RenewLeaseLostQueue()))
+    message = _kit_failure(lambda: NoProbeQueue(_RenewLeaseLostQueue()))
     line = _single_obligation_line(message, "renew-current")
     assert "current claim" in line
     assert "QueueLeaseLostError" in line
@@ -431,7 +398,7 @@ class _RenewRaisesRuntimeErrorQueue(FakeRemoteQueue):
 
 @_requirement("PCK-10-runtime-error")
 def test_PCK_10_renew_runtime_error_named_not_unexpected(_pck_case) -> None:
-    message = _kit_failure(lambda: _NoProbeQueue(_RenewRaisesRuntimeErrorQueue()))
+    message = _kit_failure(lambda: NoProbeQueue(_RenewRaisesRuntimeErrorQueue()))
     line = _single_obligation_line(message, "renew-current")
     assert "current claim" in line
     assert "renew_lease raised RuntimeError" in line
@@ -1673,7 +1640,7 @@ def test_PCK_18_available_at_honoring_provider_passes(_pck_case) -> None:
 
 @_requirement("PCK-23")
 def test_PCK_23_provider_without_probe_skips_due_probe(_pck_case) -> None:
-    factory = _RecordingFactory(lambda: _NoProbeQueue())
+    factory = _RecordingFactory(lambda: NoProbeQueue())
 
     assert check_queue_provider(factory) is None
 

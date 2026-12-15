@@ -485,3 +485,114 @@ class FakeRemoteQueue:
         entry.settled_token = claim_token
         entry.settled_outcome = outcome
         return outcome
+
+
+class NoProbeQueue:
+    """Delegate to a ``FakeRemoteQueue`` without exposing either due probe.
+
+    ``has_due_item`` and ``next_due_at`` are absent, so
+    ``callable(getattr(queue, name, None))`` is False for both — the shape a
+    pre-probe custom provider presents to the worker and the conformance kit.
+
+    ``consume_fresh_attempt`` is exposed only when
+    ``expose_consume_fresh_attempt`` is set: by default the wrapper presents
+    exactly the surface the kit's fresh-attempt cases skip, as the original
+    wrapper in ``test_testing_kit.py`` did. Pass ``clock`` (or assign
+    ``_clock`` afterwards) so ``_clock_for_queue`` picks an injected clock.
+    """
+
+    def __init__(
+        self,
+        inner: FakeRemoteQueue | None = None,
+        *,
+        clock=None,
+        expose_consume_fresh_attempt: bool = False,
+    ) -> None:
+        self._inner = inner if inner is not None else FakeRemoteQueue()
+        if clock is not None:
+            self._clock = clock
+        if expose_consume_fresh_attempt:
+            self.consume_fresh_attempt = self._inner.consume_fresh_attempt
+
+    @property
+    def lease_timeout(self):
+        return self._inner.lease_timeout
+
+    @lease_timeout.setter
+    def lease_timeout(self, value) -> None:
+        self._inner.lease_timeout = value
+
+    @property
+    def max_retries(self):
+        return self._inner.max_retries
+
+    @max_retries.setter
+    def max_retries(self, value) -> None:
+        self._inner.max_retries = value
+
+    @property
+    def renew_delay(self):
+        return self._inner.renew_delay
+
+    @renew_delay.setter
+    def renew_delay(self, value) -> None:
+        self._inner.renew_delay = value
+
+    # -- observations / helpers (not provider calls on the wrapper itself) --
+
+    def calls_for(self, method: str):
+        return self._inner.calls_for(method)
+
+    def call_count(self, method: str) -> int:
+        return self._inner.call_count(method)
+
+    def clear_calls(self) -> None:
+        self._inner.clear_calls()
+
+    def get_item(self, item_id: str):
+        return self._inner.get_item(item_id)
+
+    def list_items(self):
+        return self._inner.list_items()
+
+    # -- QueueProvider -----------------------------------------------------
+
+    def add(self, item):
+        return self._inner.add(item)
+
+    def next_item(self, worker_id: str = ""):
+        return self._inner.next_item(worker_id)
+
+    def bind_transaction(self, item_id, transaction_id, *, claimed_by, claim_token):
+        return self._inner.bind_transaction(
+            item_id, transaction_id, claimed_by=claimed_by, claim_token=claim_token
+        )
+
+    def renew_lease(self, item_id, *, claimed_by, claim_token):
+        return self._inner.renew_lease(
+            item_id, claimed_by=claimed_by, claim_token=claim_token
+        )
+
+    def complete(self, item_id, *, claimed_by, claim_token):
+        return self._inner.complete(
+            item_id, claimed_by=claimed_by, claim_token=claim_token
+        )
+
+    def fail(self, item_id, *, retry=True, claimed_by, claim_token):
+        return self._inner.fail(
+            item_id, retry=retry, claimed_by=claimed_by, claim_token=claim_token
+        )
+
+    # -- controls (delegated, not logged as wrapper calls) ------------------
+
+    def fail_next(self, method, error, applied=False):
+        return self._inner.fail_next(method, error, applied=applied)
+
+    def expire_claim(self, item_id):
+        return self._inner.expire_claim(item_id)
+
+    def replace_claim(self, item_id, claimed_by=None):
+        return self._inner.replace_claim(item_id, claimed_by=claimed_by)
+
+    def clear_binding(self, item_id):
+        return self._inner.clear_binding(item_id)
