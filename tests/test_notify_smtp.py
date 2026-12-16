@@ -10,6 +10,7 @@ from __future__ import annotations
 
 import base64
 import json
+import re
 import smtplib
 import ssl
 from email import message_from_bytes
@@ -38,13 +39,13 @@ _V041_SESSION = ["EHLO", "STARTTLS", "EHLO", "AUTH", "MAIL", "RCPT", "DATA", "QU
 _IMPLICIT_TLS_SESSION = ["EHLO", "AUTH", "MAIL", "RCPT", "DATA", "QUIT"]
 
 
-def _arguments(session: SmtpSession, verb: str) -> list[str]:
-    """The text after ``verb`` in each such command; smtplib writes the verb in lower case."""
-    return [
-        line.split(" ", 1)[1]
-        for line in session.commands
-        if line.split(" ", 1)[0].upper() == verb
-    ]
+def _addresses(session: SmtpSession, verb: str) -> list[str]:
+    """The address in each ``verb`` command: ``MAIL FROM:<address>`` gives ``address``.
+
+    Keyword case is ignored, as in SMTP: smtplib writes ``from:`` since Python 3.13.
+    """
+    pattern = re.compile(rf"{verb} (?:FROM|TO):<([^>]*)>.*", re.IGNORECASE)
+    return [match[1] for line in session.commands if (match := pattern.fullmatch(line))]
 
 
 def _only_session(server: SmtpRecorder) -> SmtpSession:
@@ -70,8 +71,8 @@ def test_unchanged_configuration_sends_the_v041_session(
     assert session.verbs == _V041_SESSION
     assert session.tls is True
     assert session.decoded_auth() == [plain_login(FROM_ADDR)]
-    assert _arguments(session, "MAIL") == [f"FROM:<{FROM_ADDR}>"]
-    assert _arguments(session, "RCPT") == [f"TO:<{TO_ADDR}>"]
+    assert _addresses(session, "MAIL") == [FROM_ADDR]
+    assert _addresses(session, "RCPT") == [TO_ADDR]
     assert server.connections == 1
     assert provider.reads == ["smtp_password"]
     assert message_from_bytes(session.message)["From"] == FROM_ADDR
@@ -148,8 +149,8 @@ def test_username_is_the_login_identity_and_from_addr_stays_the_sender(
         assert decoded == [plain_login("apikey")]
     else:
         assert decoded == ["apikey", PASSWORD]
-    assert _arguments(session, "MAIL") == [f"FROM:<{FROM_ADDR}>"]
-    assert _arguments(session, "RCPT") == [f"TO:<{TO_ADDR}>"]
+    assert _addresses(session, "MAIL") == [FROM_ADDR]
+    assert _addresses(session, "RCPT") == [TO_ADDR]
     header = message_from_bytes(session.message)
     assert header["From"] == FROM_ADDR
     assert "apikey" not in session.message.decode("utf-8")
@@ -196,7 +197,7 @@ def test_ssl_mode_speaks_tls_first_and_never_sends_starttls(
     assert session.verbs == _IMPLICIT_TLS_SESSION
     assert "STARTTLS" not in session.verbs
     assert session.decoded_auth() == [plain_login(identity)]
-    assert _arguments(session, "MAIL") == [f"FROM:<{FROM_ADDR}>"]
+    assert _addresses(session, "MAIL") == [FROM_ADDR]
     assert message_from_bytes(session.message)["From"] == FROM_ADDR
     assert server.connections == 1
     assert provider.reads == ["smtp_password"]
@@ -347,8 +348,8 @@ def _assert_delivered_without_login(session: SmtpSession) -> None:
     assert "AUTH" not in session.verbs
     assert session.auth_payloads == []
     assert session.decoded_auth() == []
-    assert _arguments(session, "MAIL") == [f"FROM:<{FROM_ADDR}>"]
-    assert _arguments(session, "RCPT") == [f"TO:<{TO_ADDR}>"]
+    assert _addresses(session, "MAIL") == [FROM_ADDR]
+    assert _addresses(session, "RCPT") == [TO_ADDR]
     assert message_from_bytes(session.message)["From"] == FROM_ADDR
     assert session.message != b""
 
