@@ -5,8 +5,6 @@ from __future__ import annotations
 import base64
 import json
 import logging
-from collections.abc import Iterator
-from contextlib import contextmanager
 import os
 import smtplib
 import socket
@@ -29,7 +27,7 @@ from rpacore._notify_transport import (
     parse_headers,
     parse_secret_reference,
     read_credential,
-    redact_exception,
+    redacting_errors,
     resolve_headers,
     signature_headers,
 )
@@ -45,11 +43,8 @@ from rpacore.report import (
 )
 
 
-_SECURITY_MODES = ("starttls", "ssl", "none")
+# The valid ``notification.email.security`` modes and the port each one defaults to.
 _DEFAULT_SMTP_PORTS = {"starttls": 587, "ssl": 465, "none": 25}
-
-# Tells an absent ``hmac_secret`` from one set to an unusable value such as None.
-_NOT_CONFIGURED: object = object()
 
 
 @runtime_checkable
@@ -114,7 +109,7 @@ class EmailNotifier:
         security = cfg.get("security", "starttls")
         if not isinstance(security, str):
             raise type_error("notification.email.security", "str", security)
-        if security not in _SECURITY_MODES:
+        if security not in _DEFAULT_SMTP_PORTS:
             raise value_error(
                 "notification.email.security", "'starttls', 'ssl' or 'none'", security
             )
@@ -206,19 +201,39 @@ class EmailNotifier:
 
     def send(self, report: TransactionReport) -> None:
         """Build and send an HTML email with optional screenshot attachments."""
-        password = ""
-        if self.auth:
-            # Checked before any connection: smtplib cannot send a non-ASCII
-            # password, and its own error would print the character.
-            password = read_credential(self._credentials, "smtp_password")
-            if not password.isascii():
-                raise ValueError("credential 'smtp_password' must be ASCII")
+        password = self._read_password() if self.auth else None
+        message = self._build_message(report).as_string()
+        login_forms = () if password is None else _login_forms(self.username, password)
+        with redacting_errors(login_forms), self._connect() as smtp:
+            if self.security == "starttls":
+                # Raises SMTPNotSupportedError when the server does not offer it.
+                smtp.starttls(context=ssl.create_default_context())
+            if password is not None:
+                smtp.login(self.username, password)
+            smtp.sendmail(self.from_addr, self.to_addrs, message)
+
+    def _read_password(self) -> str:
+        password = read_credential(self._credentials, "smtp_password")
+        # smtplib cannot send a non-ASCII password, and its own error would print
+        # the character.
+        if not password.isascii():
+            raise ValueError("credential 'smtp_password' must be ASCII")
+        return password
+
+    def _connect(self) -> smtplib.SMTP:
+        if self.security == "ssl":
+            return smtplib.SMTP_SSL(
+                self.host,
+                self.port,
+                timeout=self.timeout,
+                context=ssl.create_default_context(),
+            )
+        return smtplib.SMTP(self.host, self.port, timeout=self.timeout)
+
+    def _build_message(self, report: TransactionReport) -> MIMEMultipart:
         report_payload = json.loads(render_json(report))
         transaction = report_payload["transaction"]
         assert isinstance(transaction, dict)
-
-        html_body = render_html(report)
-        text_body = render_text(report)
 
         msg = MIMEMultipart("mixed")
         msg["Subject"] = (
@@ -228,63 +243,53 @@ class EmailNotifier:
         msg["To"] = ", ".join(self.to_addrs)
 
         alt = MIMEMultipart("alternative")
-        alt.attach(MIMEText(text_body, "plain", "utf-8"))
-        alt.attach(MIMEText(html_body, "html", "utf-8"))
+        alt.attach(MIMEText(render_text(report), "plain", "utf-8"))
+        alt.attach(MIMEText(render_html(report), "html", "utf-8"))
         msg.attach(alt)
 
         if self.attach_screenshots:
-            seen: set[str] = set()
             steps = report_payload["steps"]
             assert isinstance(steps, list)
-            for step in steps:
-                assert isinstance(step, dict)
-                exceptions = step["exceptions"]
-                assert isinstance(exceptions, list)
-                for exc in exceptions:
-                    assert isinstance(exc, dict)
-                    path = exc.get("screenshot_path")
-                    if not isinstance(path, str):
-                        continue
-                    if path and path not in seen:
-                        seen.add(path)
-                        try:
-                            filename = os.path.basename(path)
-                            with open(path, "rb") as fh:
-                                part = MIMEApplication(fh.read())
-                            part["Content-Disposition"] = f'attachment; filename="{filename}"'
-                            msg.attach(part)
-                        except OSError:
-                            pass
+            _attach_screenshots(msg, steps)
+        return msg
 
-        # What login sends: the password (LOGIN) and base64 of it, alone (LOGIN)
-        # or inside \0user\0password (PLAIN). A server reply that repeats one of
-        # them is redacted in the error, never in the delivery.
-        secrets: tuple[str, ...] = ()
-        if self.auth:
-            plain = f"\0{self.username}\0{password}".encode("utf-8")
-            secrets = (
-                password,
-                base64.b64encode(password.encode("ascii")).decode("ascii"),
-                base64.b64encode(plain).decode("ascii"),
-            )
-        with _redacting_on_error(secrets):
-            session: smtplib.SMTP
-            if self.security == "ssl":
-                session = smtplib.SMTP_SSL(
-                    self.host,
-                    self.port,
-                    timeout=self.timeout,
-                    context=ssl.create_default_context(),
-                )
-            else:
-                session = smtplib.SMTP(self.host, self.port, timeout=self.timeout)
-            with session as smtp:
-                if self.security == "starttls":
-                    # Raises SMTPNotSupportedError when the server does not offer it.
-                    smtp.starttls(context=ssl.create_default_context())
-                if self.auth:
-                    smtp.login(self.username, password)
-                smtp.sendmail(self.from_addr, self.to_addrs, msg.as_string())
+
+def _attach_screenshots(msg: MIMEMultipart, steps: list[object]) -> None:
+    """Attach each distinct screenshot once, skipping files that cannot be read."""
+    seen: set[str] = set()
+    for step in steps:
+        assert isinstance(step, dict)
+        exceptions = step["exceptions"]
+        assert isinstance(exceptions, list)
+        for exc in exceptions:
+            assert isinstance(exc, dict)
+            path = exc.get("screenshot_path")
+            if not isinstance(path, str) or not path or path in seen:
+                continue
+            seen.add(path)
+            try:
+                with open(path, "rb") as fh:
+                    part = MIMEApplication(fh.read())
+            except OSError:
+                continue
+            filename = os.path.basename(path)
+            part["Content-Disposition"] = f'attachment; filename="{filename}"'
+            msg.attach(part)
+
+
+def _login_forms(username: str, password: str) -> tuple[str, ...]:
+    """The forms of ``password`` an SMTP login sends, which a reply may repeat.
+
+    LOGIN sends base64 of the password; PLAIN sends base64 of
+    ``\\0username\\0password``.
+    """
+    return (
+        password,
+        *(
+            base64.b64encode(sent.encode("utf-8")).decode("ascii")
+            for sent in (password, f"\0{username}\0{password}")
+        ),
+    )
 
 
 class WebhookNotifier:
@@ -364,9 +369,9 @@ class WebhookNotifier:
 
         headers = parse_headers(cfg.get("headers", {}))
 
-        signing_raw = cfg.get("hmac_secret", _NOT_CONFIGURED)
+        signing_raw = cfg.get("hmac_secret")
         signing: CredentialReference | None = None
-        if signing_raw is not _NOT_CONFIGURED:
+        if "hmac_secret" in cfg:
             signing = parse_secret_reference(signing_raw, HMAC_SETTING)
 
         references_credential = any(
@@ -397,23 +402,33 @@ class WebhookNotifier:
 
     def send(self, report: TransactionReport) -> None:
         """POST a JSON payload to the configured webhook URL."""
-        header_values, header_credentials = resolve_headers(self._headers, self._credentials)
-        # The credential values and the whole header values built from them: a
-        # server may repeat either in an error.
-        secrets = list(header_credentials) + [
-            header_values[name]
-            for name, entry in self._headers.items()
-            if isinstance(entry, CredentialReference)
-        ]
-        # The signing secret is read before the body is built, so an unusable
-        # one stops the send before a connection. It stays apart from the
-        # header values: it is never sent, only the signature is.
-        signing_name: str | None = None
-        signing_secret = ""
+        headers, secrets = resolve_headers(self._headers, self._credentials)
+        data = self._build_body(report)
         if self._signing is not None:
-            assert self._credentials is not None
-            signing_name = self._signing.name
+            assert self._credentials is not None  # checked by the constructor
             signing_secret = read_credential(self._credentials, self._signing.name)
+            secrets += (signing_secret,)
+            # One clock read per attempt: a retry sends the same id, derived
+            # from the same bytes, with a timestamp of its own.
+            headers |= signature_headers(
+                signing_secret,
+                self._signing.name,
+                message_id(data),
+                data,
+                int(time.time()),
+            )
+        req = urllib.request.Request(
+            self.url,
+            data=data,
+            headers={"Content-Type": "application/json", **headers},
+            method="POST",
+        )
+        with redacting_errors(secrets), open_without_redirects(
+            req, timeout=self.timeout, bypass_proxy=self._bypass_proxy,
+        ) as resp:
+            resp.read()
+
+    def _build_body(self, report: TransactionReport) -> bytes:
         report_payload = json.loads(render_json(report))
         transaction = report_payload["transaction"]
         assert isinstance(transaction, dict)
@@ -434,47 +449,7 @@ class WebhookNotifier:
             payload["transaction"] = transaction_record
         if self.include_report:
             payload["report"] = report_payload
-        data = json.dumps(payload).encode("utf-8")
-        if signing_name is not None:
-            secrets.append(signing_secret)
-            # One clock read per attempt: a retry sends the same id, derived
-            # from the same bytes, with a timestamp of its own.
-            header_values.update(
-                signature_headers(
-                    signing_secret,
-                    signing_name,
-                    message_id(data),
-                    data,
-                    int(time.time()),
-                )
-            )
-        with _redacting_on_error(tuple(secrets)):
-            req = urllib.request.Request(
-                self.url,
-                data=data,
-                headers={"Content-Type": "application/json", **header_values},
-                method="POST",
-            )
-            with open_without_redirects(
-                req, timeout=self.timeout, bypass_proxy=self._bypass_proxy,
-            ) as resp:
-                resp.read()
-
-
-@contextmanager
-def _redacting_on_error(secrets: tuple[str, ...]) -> Iterator[None]:
-    """Redact this attempt's credentials from a send error, then re-raise it.
-
-    The text is edited in place; the type, the status and a readable response
-    body stay as they were. ``MemoryError`` propagates untouched.
-    """
-    try:
-        yield
-    except MemoryError:
-        raise
-    except Exception as exc:
-        redact_exception(exc, secrets)
-        raise
+        return json.dumps(payload).encode("utf-8")
 
 
 def _redact_url_credentials(parsed: urllib.parse.ParseResult) -> str:

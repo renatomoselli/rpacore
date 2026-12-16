@@ -8,7 +8,6 @@ from __future__ import annotations
 
 import json
 import sys
-import traceback
 import urllib.error
 import urllib.request
 from io import StringIO
@@ -17,41 +16,28 @@ from unittest.mock import MagicMock
 
 import pytest
 
-from rpacore._notify_transport import CredentialReference, resolve_headers
+from rpacore._notify_transport import CredentialReference, open_without_redirects, resolve_headers
 from rpacore.credentials import CredentialNotFoundError
 from rpacore.logger import configure_logger
 from rpacore.notify import WebhookNotifier, build_notifiers, dispatch
-from rpacore.report import TransactionReport, render_json, render_text
-from rpacore._notify_transport import open_without_redirects
+from rpacore.report import render_json, render_text
 from tests.notify_helpers import (
-    _EnvProvider,
-    _MustNotRead,
-    _Provider,
-    _texts,
+    CREDENTIAL,
+    TOKEN,
+    CountingEnvProvider,
+    FakeProvider,
+    MustNotReadProvider,
     clear_proxy_environment,
+    credential_reference,
+    exception_texts,
+    sample_report,
+    webhook_config,
 )
 from tests.notify_servers import CannedResponse, HttpRecorder
-from tests.test_notify import _make_report
-
-CLIENT_TIMEOUT_SECONDS = 5
-TOKEN = "tok-7c1e5d93a4b84f2e"
-
 
 @pytest.fixture(autouse=True)
 def _no_proxy_environment(monkeypatch: pytest.MonkeyPatch) -> None:
     clear_proxy_environment(monkeypatch)
-
-
-def _report() -> TransactionReport:
-    return _make_report(reference="ref-transport")
-
-
-def _config(url: str, **webhook: object) -> dict[str, object]:
-    return {
-        "notification": {
-            "webhook": {"url": url, "timeout": CLIENT_TIMEOUT_SECONDS, **webhook},
-        }
-    }
 
 
 # ---------------------------------------------------------------------------
@@ -86,9 +72,9 @@ _BASE_MEMBERS = [
 def test_unchanged_webhook_request_matches_v0_4_1(
     options: dict[str, object], extra_members: list[str],
 ) -> None:
-    report = _report()
+    report = sample_report()
     with HttpRecorder() as server:
-        WebhookNotifier(_config(server.url("/notify"), **options)).send(report)
+        WebhookNotifier(webhook_config(server.url("/notify"), **options)).send(report)
         (request,) = server.requests
 
     assert request.method == "POST"
@@ -147,9 +133,9 @@ def test_redirect_raises_and_target_receives_nothing(status: int) -> None:
             status=status, headers=(("Location", target.url("/landing")),),
         )
         with HttpRecorder({"/hook": answer}) as endpoint:
-            notifier = WebhookNotifier(_config(endpoint.url("/hook")))
+            notifier = WebhookNotifier(webhook_config(endpoint.url("/hook")))
             with pytest.raises(urllib.error.HTTPError) as caught:
-                notifier.send(_report())
+                notifier.send(sample_report())
             caught.value.close()
             endpoint_requests = endpoint.requests
 
@@ -166,7 +152,7 @@ def test_redirect_rule_does_not_change_other_urllib_users(_ntf_id: int) -> None:
         redirect = CannedResponse(status=302, headers=(("Location", target.url("/landing")),))
         with HttpRecorder({"/hook": redirect}) as endpoint:
             with pytest.raises(urllib.error.HTTPError):
-                WebhookNotifier(_config(endpoint.url("/hook"))).send(_report())
+                WebhookNotifier(webhook_config(endpoint.url("/hook"))).send(sample_report())
             with urllib.request.urlopen(endpoint.url("/hook"), timeout=5) as response:
                 assert response.status == 200
         assert [request.method for request in target.requests] == ["GET"]
@@ -210,8 +196,8 @@ def test_dispatch_reports_redirect_once_without_location(
         location = _location(location_kind, target)
         answer = CannedResponse(status=status, headers=(("Location", location),))
         with HttpRecorder({"/hook": answer}) as endpoint:
-            notifier = WebhookNotifier(_config(endpoint.url("/hook")))
-            dispatch([notifier], _report(), logger=logger, on_failure=failures.append)
+            notifier = WebhookNotifier(webhook_config(endpoint.url("/hook")))
+            dispatch([notifier], sample_report(), logger=logger, on_failure=failures.append)
             endpoint_requests = endpoint.requests
         target_requests = target.requests
 
@@ -238,13 +224,6 @@ def test_dispatch_reports_redirect_once_without_location(
 # Credential providers and helpers for the header cases
 # ---------------------------------------------------------------------------
 
-CREDENTIAL = "webhook_token"
-
-
-def _reference(name: str = CREDENTIAL, **extra: object) -> dict[str, object]:
-    return {"credential": name, **extra}
-
-
 # ---------------------------------------------------------------------------
 # NTF-09: plain headers
 # ---------------------------------------------------------------------------
@@ -254,7 +233,7 @@ def _reference(name: str = CREDENTIAL, **extra: object) -> dict[str, object]:
 def test_plain_headers_reach_the_wire_and_override_user_agent(_ntf_id: int) -> None:
     headers = {"X-Api-Key": "key-4471", "User-Agent": "rpacore-test/1.0"}
     with HttpRecorder() as server:
-        WebhookNotifier(_config(server.url("/hook"), headers=headers)).send(_report())
+        WebhookNotifier(webhook_config(server.url("/hook"), headers=headers)).send(sample_report())
         (request,) = server.requests
 
     assert request.method == "POST"
@@ -279,7 +258,7 @@ def test_plain_headers_reach_the_wire_and_override_user_agent(_ntf_id: int) -> N
 @pytest.mark.parametrize("_ntf_id", [0], ids=["NTF-09-no-headers-key-no-provider"])
 def test_plain_headers_need_no_credential_provider(_ntf_id: int) -> None:
     with HttpRecorder() as server:
-        WebhookNotifier(_config(server.url(), headers={})).send(_report())
+        WebhookNotifier(webhook_config(server.url(), headers={})).send(sample_report())
         assert len(server.requests) == 1
 
 
@@ -291,18 +270,18 @@ def test_plain_headers_need_no_credential_provider(_ntf_id: int) -> None:
 @pytest.mark.parametrize(
     ("entry", "expected"),
     [
-        pytest.param(_reference(prefix="Bearer "), f"Bearer {TOKEN}", id="NTF-10-prefix"),
-        pytest.param(_reference(), TOKEN, id="NTF-10-no-prefix"),
-        pytest.param(_reference(prefix=""), TOKEN, id="NTF-10-empty-prefix"),
+        pytest.param(credential_reference(prefix="Bearer "), f"Bearer {TOKEN}", id="NTF-10-prefix"),
+        pytest.param(credential_reference(), TOKEN, id="NTF-10-no-prefix"),
+        pytest.param(credential_reference(prefix=""), TOKEN, id="NTF-10-empty-prefix"),
     ],
 )
 def test_credential_header_carries_prefix_and_value(
     entry: dict[str, object], expected: str,
 ) -> None:
-    provider = _Provider({CREDENTIAL: TOKEN})
+    provider = FakeProvider({CREDENTIAL: TOKEN})
     with HttpRecorder() as server:
-        config = _config(server.url("/hook"), headers={"Authorization": entry})
-        WebhookNotifier(config, provider).send(_report())
+        config = webhook_config(server.url("/hook"), headers={"Authorization": entry})
+        WebhookNotifier(config, provider).send(sample_report())
         (request,) = server.requests
 
     assert request.header_values("Authorization") == [expected]
@@ -311,17 +290,17 @@ def test_credential_header_carries_prefix_and_value(
 
 @pytest.mark.parametrize("_ntf_id", [0], ids=["NTF-10-rotation"])
 def test_credential_is_read_again_on_each_send(_ntf_id: int) -> None:
-    provider = _Provider({CREDENTIAL: "old-value-1111"})
+    provider = FakeProvider({CREDENTIAL: "old-value-1111"})
     with HttpRecorder() as server:
-        config = _config(
+        config = webhook_config(
             server.url("/hook"),
-            headers={"Authorization": _reference(prefix="Bearer ")},
+            headers={"Authorization": credential_reference(prefix="Bearer ")},
         )
         notifier = WebhookNotifier(config, provider)
         assert provider.reads == []
-        notifier.send(_report())
+        notifier.send(sample_report())
         provider.values[CREDENTIAL] = "new-value-2222"
-        notifier.send(_report())
+        notifier.send(sample_report())
         first, second = server.requests
 
     assert first.header_values("Authorization") == ["Bearer old-value-1111"]
@@ -331,10 +310,10 @@ def test_credential_is_read_again_on_each_send(_ntf_id: int) -> None:
 
 @pytest.mark.parametrize("_ntf_id", [0], ids=["NTF-10-plain-and-credential"])
 def test_plain_and_credential_headers_travel_together(_ntf_id: int) -> None:
-    provider = _Provider({CREDENTIAL: TOKEN})
-    headers = {"X-Team": "ops", "X-Token": _reference()}
+    provider = FakeProvider({CREDENTIAL: TOKEN})
+    headers = {"X-Team": "ops", "X-Token": credential_reference()}
     with HttpRecorder() as server:
-        WebhookNotifier(_config(server.url(), headers=headers), provider).send(_report())
+        WebhookNotifier(webhook_config(server.url(), headers=headers), provider).send(sample_report())
         (request,) = server.requests
 
     assert request.header_values("X-Team") == ["ops"]
@@ -343,10 +322,10 @@ def test_plain_and_credential_headers_travel_together(_ntf_id: int) -> None:
 
 @pytest.mark.parametrize("_ntf_id", [0], ids=["NTF-10-interior-space"])
 def test_credential_with_interior_space_is_accepted(_ntf_id: int) -> None:
-    provider = _Provider({CREDENTIAL: "part one part two"})
+    provider = FakeProvider({CREDENTIAL: "part one part two"})
     with HttpRecorder() as server:
-        config = _config(server.url(), headers={"X-Token": _reference()})
-        WebhookNotifier(config, provider).send(_report())
+        config = webhook_config(server.url(), headers={"X-Token": credential_reference()})
+        WebhookNotifier(config, provider).send(sample_report())
         (request,) = server.requests
 
     assert request.header_values("X-Token") == ["part one part two"]
@@ -392,9 +371,9 @@ _LEAKY = "sk-leaky-5521"
 def test_malformed_headers_name_the_setting_and_not_the_value(
     headers: object, expected_error: type[Exception],
 ) -> None:
-    config = _config("http://127.0.0.1:9/hook", headers=headers)
+    config = webhook_config("http://127.0.0.1:9/hook", headers=headers)
     with pytest.raises(expected_error) as caught:
-        WebhookNotifier(config, _MustNotRead())
+        WebhookNotifier(config, MustNotReadProvider())
 
     text = str(caught.value)
     assert "notification.webhook.headers" in text
@@ -410,9 +389,9 @@ def test_malformed_headers_name_the_setting_and_not_the_value(
 
 @pytest.mark.parametrize("_ntf_id", [0], ids=["NTF-12-missing-argument"])
 def test_reference_without_provider_names_the_credentials_argument(_ntf_id: int) -> None:
-    config = _config(
+    config = webhook_config(
         "http://127.0.0.1:9/hook",
-        headers={"Authorization": _reference(prefix="Bearer ")},
+        headers={"Authorization": credential_reference(prefix="Bearer ")},
     )
     with pytest.raises(ValueError) as caught:
         WebhookNotifier(config)
@@ -422,7 +401,7 @@ def test_reference_without_provider_names_the_credentials_argument(_ntf_id: int)
 
 @pytest.mark.parametrize("_ntf_id", [0], ids=["NTF-12-explicit-none"])
 def test_reference_with_none_provider_is_refused(_ntf_id: int) -> None:
-    config = _config("http://127.0.0.1:9/hook", headers={"X-Token": _reference()})
+    config = webhook_config("http://127.0.0.1:9/hook", headers={"X-Token": credential_reference()})
     with pytest.raises(ValueError, match="credentials argument"):
         WebhookNotifier(config, None)
 
@@ -438,7 +417,7 @@ def test_reference_with_none_provider_is_refused(_ntf_id: int) -> None:
             {"url": ""}, ValueError, "notification.webhook.url", id="NTF-12-order-url",
         ),
         pytest.param(
-            {"headers": {"X-Token": _reference(), "X-Bad": 5}},
+            {"headers": {"X-Token": credential_reference(), "X-Bad": 5}},
             TypeError,
             "notification.webhook.headers",
             id="NTF-12-order-headers",
@@ -450,7 +429,7 @@ def test_configuration_error_is_reported_before_missing_provider(
 ) -> None:
     section: dict[str, object] = {
         "url": "http://127.0.0.1:9/hook",
-        "headers": {"X-Token": _reference()},
+        "headers": {"X-Token": credential_reference()},
     }
     section.update(webhook)
     with pytest.raises(expected_error) as caught:
@@ -462,33 +441,33 @@ def test_configuration_error_is_reported_before_missing_provider(
 @pytest.mark.parametrize("_ntf_id", [0], ids=["NTF-12-plain-headers-without-provider"])
 def test_plain_headers_work_without_provider(_ntf_id: int) -> None:
     with HttpRecorder() as server:
-        config = _config(server.url(), headers={"X-Team": "ops"})
-        WebhookNotifier(config).send(_report())
+        config = webhook_config(server.url(), headers={"X-Team": "ops"})
+        WebhookNotifier(config).send(sample_report())
         (request,) = server.requests
     assert request.header_values("X-Team") == ["ops"]
 
 
 @pytest.mark.parametrize("_ntf_id", [0], ids=["NTF-12-construction-reads-nothing"])
 def test_construction_with_a_failing_provider_succeeds(_ntf_id: int) -> None:
-    config = _config(
+    config = webhook_config(
         "https://127.0.0.1:9/hook",
-        headers={"Authorization": _reference(prefix="Bearer ")},
+        headers={"Authorization": credential_reference(prefix="Bearer ")},
     )
-    notifier = WebhookNotifier(config, _MustNotRead())
+    notifier = WebhookNotifier(config, MustNotReadProvider())
     assert isinstance(notifier, WebhookNotifier)
 
 
 @pytest.mark.parametrize("_ntf_id", [0], ids=["NTF-12-build-notifiers"])
 def test_build_notifiers_passes_its_provider(_ntf_id: int) -> None:
-    provider = _Provider({CREDENTIAL: TOKEN})
+    provider = FakeProvider({CREDENTIAL: TOKEN})
     with HttpRecorder() as server:
-        config = _config(
+        config = webhook_config(
             server.url("/hook"),
-            headers={"Authorization": _reference(prefix="Bearer ")},
+            headers={"Authorization": credential_reference(prefix="Bearer ")},
         )
         (notifier,) = build_notifiers(config, provider)
         assert provider.reads == []
-        notifier.send(_report())
+        notifier.send(sample_report())
         (request,) = server.requests
 
     assert request.header_values("Authorization") == [f"Bearer {TOKEN}"]
@@ -497,13 +476,13 @@ def test_build_notifiers_passes_its_provider(_ntf_id: int) -> None:
 
 @pytest.mark.parametrize("_ntf_id", [0], ids=["NTF-12-no-resolved-value-kept"])
 def test_notifier_holds_no_resolved_credential(_ntf_id: int) -> None:
-    provider = _Provider({CREDENTIAL: TOKEN})
+    provider = FakeProvider({CREDENTIAL: TOKEN})
     with HttpRecorder() as server:
-        config = _config(
-            server.url(), headers={"Authorization": _reference(prefix="Bearer ")},
+        config = webhook_config(
+            server.url(), headers={"Authorization": credential_reference(prefix="Bearer ")},
         )
         notifier = WebhookNotifier(config, provider)
-        notifier.send(_report())
+        notifier.send(sample_report())
 
     held = {name: value for name, value in vars(notifier).items() if value is not provider}
     assert TOKEN not in repr(held)
@@ -557,12 +536,12 @@ _CREDENTIAL_CASES = [
 def _provider_for(case: str, value: object, monkeypatch: pytest.MonkeyPatch):
     if case == "missing":
         monkeypatch.delenv("RPACORE_CRED_WEBHOOK_TOKEN", raising=False)
-        return _EnvProvider()
-    return _Provider({CREDENTIAL: value})
+        return CountingEnvProvider()
+    return FakeProvider({CREDENTIAL: value})
 
 
 def _credential_config(url: str) -> dict[str, object]:
-    return _config(url, headers={"Authorization": _reference(prefix="Bearer ")})
+    return webhook_config(url, headers={"Authorization": credential_reference(prefix="Bearer ")})
 
 
 @pytest.mark.parametrize(("case", "value", "expected", "fragments"), _CREDENTIAL_CASES)
@@ -585,14 +564,14 @@ def test_unusable_credential_raises_before_any_connection(
     with HttpRecorder() as server:
         notifier = WebhookNotifier(_credential_config(server.url("/hook")), provider)
         with pytest.raises(expected) as caught:
-            notifier.send(_report())
+            notifier.send(sample_report())
         requests = server.requests
 
     assert opened == []
     assert requests == []
     exc = caught.value
     assert CREDENTIAL in str(exc)
-    texts = _texts(exc)
+    texts = exception_texts(exc)
     for fragment in fragments:
         for text in texts:
             assert fragment not in text
@@ -604,8 +583,8 @@ def test_printable_ascii_range_edges_are_accepted(_ntf_id: int) -> None:
     value = f"!{TOKEN} ~"
     with HttpRecorder() as server:
         WebhookNotifier(
-            _credential_config(server.url("/hook")), _Provider({CREDENTIAL: value}),
-        ).send(_report())
+            _credential_config(server.url("/hook")), FakeProvider({CREDENTIAL: value}),
+        ).send(sample_report())
         (request,) = server.requests
 
     assert request.header_values("Authorization") == [f"Bearer {value}"]
@@ -632,7 +611,7 @@ def test_dispatch_makes_one_attempt_for_an_unusable_credential(
 
     with HttpRecorder() as server:
         notifier = WebhookNotifier(_credential_config(server.url("/hook")), provider)
-        dispatch([notifier], _report(), logger=logger, on_failure=failures.append)
+        dispatch([notifier], sample_report(), logger=logger, on_failure=failures.append)
         requests = server.requests
 
     assert requests == []
@@ -654,18 +633,18 @@ def test_dispatch_makes_one_attempt_for_an_unusable_credential(
 
 @pytest.mark.parametrize("_ntf_id", [0], ids=["NTF-16-every-credential-checked-first"])
 def test_second_bad_credential_stops_the_send_before_connecting(_ntf_id: int) -> None:
-    provider = _Provider({"good_one": TOKEN, "bad_one": f"{TOKEN}\n"})
-    headers = {"X-One": _reference("good_one"), "X-Two": _reference("bad_one")}
+    provider = FakeProvider({"good_one": TOKEN, "bad_one": f"{TOKEN}\n"})
+    headers = {"X-One": credential_reference("good_one"), "X-Two": credential_reference("bad_one")}
     with HttpRecorder() as server:
-        notifier = WebhookNotifier(_config(server.url(), headers=headers), provider)
+        notifier = WebhookNotifier(webhook_config(server.url(), headers=headers), provider)
         with pytest.raises(ValueError, match="bad_one"):
-            notifier.send(_report())
+            notifier.send(sample_report())
         assert server.requests == []
 
 
 @pytest.mark.parametrize("_ntf_id", [0], ids=["NTF-16-resolve-headers-secrets"])
 def test_resolve_headers_returns_values_to_send_and_to_redact(_ntf_id: int) -> None:
-    provider = _Provider({"one": "alpha-1", "two": "beta-2"})
+    provider = FakeProvider({"one": "alpha-1", "two": "beta-2"})
     headers: dict[str, str | CredentialReference] = {
         "X-Plain": "fixed",
         "X-One": CredentialReference("one", "Bearer "),

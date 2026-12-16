@@ -140,8 +140,8 @@ database is inspected, including with an explicit database override. A library
 application may intentionally choose the config path.
 
 Doctor also checks the notification sections without reading a credential or
-printing a configured value. Each advisory has a `setting` field naming the
-setting concerned:
+printing a configured value. Each notification advisory has a `setting` field
+naming the setting concerned:
 
 - `notification_cleartext_transport` means the report content would travel
   without encryption. Its `setting` is `notification.email.security` when

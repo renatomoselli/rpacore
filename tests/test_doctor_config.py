@@ -508,24 +508,10 @@ def test_ntf_31_secret_pasted_as_plain_text_authorization_never_reaches_output(t
     "NTF-31-valid-email", "NTF-31-valid-email-ssl-username", "NTF-31-valid-email-no-auth",
     "NTF-31-valid-credential-header", "NTF-31-valid-hmac-secret", "NTF-31-valid-both",
 ])
-def test_valid_sections_give_no_invalid_advisory_and_read_no_credential(tmp_path, monkeypatch, source):
-    import rpacore._doctor_config as config_module
-
-    seen = []
-    for name in ("EmailNotifier", "WebhookNotifier"):
-        def spy(real=getattr(config_module, name)):
-            class Spy(real):
-                def __init__(self, config, credentials=None):
-                    seen.append(credentials)
-                    super().__init__(config, credentials)
-            return Spy
-        monkeypatch.setattr(config_module, name, spy())
+def test_valid_sections_give_no_invalid_advisory_and_read_no_credential(tmp_path, source):
+    # The stand-in provider raises on any read, which would escape discover.
     check = discover(tmp_path, source)
     assert check.status == "pass" and check.details == {}
-    assert seen
-    for provider in seen:
-        assert isinstance(provider, config_module._StaticCredentials)
-        assert provider.get("any") == ""
 
 
 def test_ntf_31_url_userinfo_never_reaches_output(tmp_path):

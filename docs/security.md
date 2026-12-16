@@ -109,8 +109,9 @@ construction reads no secret and the greeting never requests one. Existing
 projects require an explicit [injection edit](config.md#credential-selection-in-existing-projects).
 Doctor reads no credentials and does not import user code. Its config advisories
 expose only known setting names, aggregate counts and fixed path-mismatch and
-notification-transport facts, never unknown names, values or paths. Similarity warnings can match intentional
-application keys; they do not establish runtime wiring or actual credential use.
+notification-transport facts, never unknown names, values or paths. Similarity
+warnings can match intentional application keys; they do not establish runtime
+wiring or actual credential use.
 
 Generated `.gitignore` files exclude the default virtual environment, Python
 caches, pytest cache, sample SQLite database, and sample output file. Extend the
@@ -191,12 +192,12 @@ who sent a report and that it was not changed; it does not encrypt the report.
 
 When a notification fails, RPA Core replaces each credential value the attempt
 used with `<redacted>` in the exception text, so the log record and the error
-do not carry it. This covers a header credential (alone and with its prefix),
-the signing secret and the SMTP password with the base64 forms that SMTP login
-sends, when a server repeats one in an HTTP reason phrase, a malformed status
-line or an SMTP reply. The exception type, HTTP status, SMTP code and retry
-decision are unchanged, and the rest of the server's text is kept so an
-operator can still see why a login was refused. The rule has limits:
+do not carry it. This covers a header credential, the signing secret and the
+SMTP password with the base64 forms that SMTP login sends, when a server repeats
+one in an HTTP reason phrase, a malformed status line or an SMTP reply. The
+exception type, HTTP status, SMTP code and retry decision are unchanged, and the
+rest of the server's text is kept so an operator can still see why a login was
+refused. The rule has limits:
 
 - It matches the values above exactly. A value the server cut short or
   re-encoded, or a login exchange of another form such as a CRAM-MD5 digest, is
@@ -223,7 +224,8 @@ can duplicate an email or webhook side effect. Receivers should deduplicate
 using transaction identity where needed. Exhaustion and process exit can still
 lose notifications: there is no durable outbox or replay guarantee. Permanent
 HTTP/SMTP errors and certificate verification failures are not retried, and
-wherever TLS is used, verification remains enabled. See the [notification API contract](api.md#credentials-logging-reports-and-notifications).
+wherever TLS is used, verification remains enabled. See the
+[notification API contract](api.md#credentials-logging-reports-and-notifications).
 
 Email notifications can attach screenshots referenced by reports when
 `attach_screenshots` is true. Missing or unreadable screenshot files are skipped.

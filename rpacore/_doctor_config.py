@@ -62,26 +62,25 @@ def _typo_advisories(source: dict[str, object]) -> list[_TypoAdvisory]:
 
 
 class _StaticCredentials:
-    """Inert credential provider for static checks: answers without any lookup."""
+    """Stand-in provider for static checks: doctor reads no credential."""
 
     def get(self, name: str) -> str:
-        return ""
+        raise AssertionError("notifier constructors must not read a credential")
 
 
-def _notification_section(source: dict[str, object], name: str) -> tuple[bool, object]:
+def _notification_sections(source: dict[str, object]) -> dict[str, object]:
     notification = source.get("notification")
-    if not isinstance(notification, dict) or name not in notification:
-        return False, None
-    return True, notification[name]
+    return notification if isinstance(notification, dict) else {}
 
 
 def _cleartext_advisories(source: dict[str, object]) -> list[str]:
+    sections = _notification_sections(source)
     settings: list[str] = []
-    present, email = _notification_section(source, "email")
-    if present and isinstance(email, dict) and email.get("security") == "none":
+    email = sections.get("email")
+    if isinstance(email, dict) and email.get("security") == "none":
         settings.append("notification.email.security")
-    present, webhook = _notification_section(source, "webhook")
-    if present and isinstance(webhook, dict):
+    webhook = sections.get("webhook")
+    if isinstance(webhook, dict):
         url = webhook.get("url")
         if isinstance(url, str) and is_cleartext_remote_url(url):
             settings.append("notification.webhook.url")
@@ -90,14 +89,14 @@ def _cleartext_advisories(source: dict[str, object]) -> list[str]:
 
 def _invalid_sections(source: dict[str, object]) -> list[str]:
     """Name each present section that build_notifiers would reject, without its message."""
+    sections = _notification_sections(source)
     invalid: list[str] = []
-    for name, build in (("email", EmailNotifier), ("webhook", WebhookNotifier)):
-        if not _notification_section(source, name)[0]:
+    for name, notifier_class in (("email", EmailNotifier), ("webhook", WebhookNotifier)):
+        if name not in sections:
             continue
         try:
-            # Constructors open no connection and read no credential; the inert
-            # provider lets valid credential references pass without a lookup.
-            build(source, _StaticCredentials())
+            # The constructors open no connection and read no credential.
+            notifier_class(source, _StaticCredentials())
         except (TypeError, ValueError):
             # The message is dropped on purpose: it can hold a configured value.
             invalid.append(f"notification.{name}")

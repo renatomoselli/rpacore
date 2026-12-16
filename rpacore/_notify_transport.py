@@ -10,6 +10,8 @@ import re
 import string
 import urllib.parse
 import urllib.request
+from collections.abc import Iterator
+from contextlib import contextmanager
 from dataclasses import dataclass
 from email.message import Message
 from typing import IO, Any
@@ -50,7 +52,7 @@ _REDACTED = "<redacted>"
 # The attributes that build the text of HTTPError (msg), SMTPResponseException
 # (smtp_error), BadStatusLine (line), SMTPRecipientsRefused (recipients) and
 # URLError (reason).
-_REDACTED_ATTRIBUTES = ("msg", "smtp_error", "line", "recipients", "reason")
+_REDACTED_ATTRIBUTES = frozenset({"msg", "smtp_error", "line", "recipients", "reason"})
 
 
 @dataclass(frozen=True)
@@ -144,23 +146,19 @@ def parse_secret_reference(value: object, field: str) -> CredentialReference:
     return CredentialReference(name=_credential_name(value, field))
 
 
-def _is_printable_ascii(text: str) -> bool:
-    return all(" " <= char <= "~" for char in text)
-
-
-def _check_header_text(setting: str, text: str, *, trailing_space_allowed: bool) -> None:
+def _check_header_text(subject: str, text: str, *, trailing_space_allowed: bool) -> None:
     """Refuse text that ``http.client`` would reject or that ends up ambiguous.
 
     A ``prefix`` may end in spaces, because ``Bearer `` precedes the value. The
-    message names ``setting`` and never ``text``: the standard library would
-    print a rejected value, and with a credential appended that is the secret.
+    message names ``subject`` and never ``text``, which the standard library
+    would print.
     """
-    if not _is_printable_ascii(text):
-        raise ValueError(f"{setting} must be printable ASCII")
+    if not (text.isascii() and text.isprintable()):
+        raise ValueError(f"{subject} must be printable ASCII")
     if text.startswith(" "):
-        raise ValueError(f"{setting} must not start with a space")
+        raise ValueError(f"{subject} must not start with a space")
     if not trailing_space_allowed and text.endswith(" "):
-        raise ValueError(f"{setting} must not end with a space")
+        raise ValueError(f"{subject} must not end with a space")
 
 
 def is_cleartext_remote_url(url: str) -> bool:
@@ -215,28 +213,14 @@ def resolve_headers(
                 f"{HEADERS_SETTING} references credential '{entry.name}' "
                 "but no credentials provider was given"
             )
-        # Checked before the read: http.client prints a rejected value, and
-        # with a prefix in front that value is the credential.
-        _check_header_text(
-            f"{HEADERS_SETTING}[{name!r}].prefix",
-            entry.prefix,
-            trailing_space_allowed=True,
-        )
         value = read_credential(credentials, entry.name)
-        _check_header_credential(entry.name, value)
+        subject = f"credential '{entry.name}'"
+        if not value:
+            raise ValueError(f"{subject} must not be empty")
+        _check_header_text(subject, value, trailing_space_allowed=False)
         resolved[name] = entry.prefix + value
         secrets.append(value)
     return resolved, tuple(secrets)
-
-
-def _check_header_credential(name: str, value: str) -> None:
-    if not value:
-        raise ValueError(f"credential '{name}' must not be empty")
-    if not _is_printable_ascii(value) or value[0] == " " or value[-1] == " ":
-        raise ValueError(
-            f"credential '{name}' must be printable ASCII "
-            "without leading or trailing whitespace"
-        )
 
 
 def message_id(body: bytes) -> str:
@@ -269,119 +253,96 @@ def signature_headers(
     }
 
 
-def _signing_key(secret: object, credential_name: str) -> bytes:
-    """Decode ``whsec_`` plus base64 of 24 to 64 bytes, refusing anything else.
-
-    The alphabet is strict, so a stray newline or other character is refused
-    instead of dropped. Padding may be left out, but a padded value must be
-    padded correctly. The decoder's own error is dropped, not chained: it could carry
-    the value.
-    """
-    if not isinstance(secret, str):
-        raise TypeError(f"credential '{credential_name}' must be a string")
-    form = (
-        f"credential '{credential_name}' must be '{_SECRET_PREFIX}' followed by "
-        f"base64 of {_SECRET_MIN_BYTES} to {_SECRET_MAX_BYTES} bytes"
-    )
-    if not secret.startswith(_SECRET_PREFIX):
-        raise ValueError(form)
-    encoded = secret[len(_SECRET_PREFIX):]
-    padded = encoded if "=" in encoded else encoded + "=" * (-len(encoded) % 4)
-    key: bytes | None
-    try:
-        key = base64.b64decode(padded, validate=True)
-    except ValueError:
-        key = None
-    # Raised outside the handler, so the decoder's error, which can hold the value, is
-    # neither the cause nor the context. The decoder alone ignores excess pads after a
-    # complete quantum, so the encoded form must also be canonical: its padding fully
-    # present or fully stripped.
-    if key is None or not _SECRET_MIN_BYTES <= len(key) <= _SECRET_MAX_BYTES:
-        raise ValueError(form)
-    canonical = base64.b64encode(key).decode("ascii")
-    if encoded not in (canonical, canonical.rstrip("=")):
-        raise ValueError(form)
+def _signing_key(secret: str, credential_name: str) -> bytes:
+    """Decode ``whsec_`` plus base64 of 24 to 64 bytes, refusing anything else."""
+    key = _decode_canonical_base64(secret.removeprefix(_SECRET_PREFIX))
+    if (
+        not secret.startswith(_SECRET_PREFIX)
+        or key is None
+        or not _SECRET_MIN_BYTES <= len(key) <= _SECRET_MAX_BYTES
+    ):
+        raise ValueError(
+            f"credential '{credential_name}' must be '{_SECRET_PREFIX}' followed by "
+            f"base64 of {_SECRET_MIN_BYTES} to {_SECRET_MAX_BYTES} bytes"
+        )
     return key
 
 
-def redact_exception(exc: Exception, secrets: tuple[str, ...]) -> None:
-    """Replace each secret in ``exc`` with ``<redacted>``, in place.
+def _decode_canonical_base64(text: str) -> bytes | None:
+    """Decode ``text``, or return ``None`` unless it is canonical base64.
 
-    The text of an exception raised while a credential was in use can repeat
-    it: ``HTTPError`` prints the server's reason phrase, ``BadStatusLine`` the
-    status line, ``SMTPResponseException`` the reply and ``SMTPRecipientsRefused``
-    a dictionary of replies. This edits ``args`` and the attributes ``msg``,
-    ``smtp_error``, ``line``, ``recipients`` and ``reason`` of ``exc`` and of
-    every exception on its ``__cause__`` and ``__context__`` chain or held in
-    those values (``URLError`` wraps one). It replaces
-    inside ``str`` and ``bytes`` and goes into tuples, lists and dictionaries
-    (keys too), keeping their shape and leaving numbers alone, so ``HTTPError.code``
-    and ``smtp_code`` and the retry decision do not change. The longest secret
-    goes first and one pass is made, so a secret that is part of another, or of
-    the marker, cannot damage it. Type, traceback, chain objects and a readable
-    response body stay. An empty secret is ignored.
+    Padding is either complete or left out. Comparing with the canonical
+    encoding catches what ``b64decode(validate=True)`` lets through, such as
+    excess padding. The decoder's error can hold the value, so it stays here
+    and cannot be chained to the caller's.
     """
-    wanted = sorted({secret for secret in secrets if secret}, key=len, reverse=True)
+    try:
+        decoded = base64.b64decode(text + "=" * (-len(text) % 4), validate=True)
+    except ValueError:
+        return None
+    canonical = base64.b64encode(decoded).decode("ascii")
+    return decoded if text in (canonical, canonical.rstrip("=")) else None
+
+
+@contextmanager
+def redacting_errors(secrets: tuple[str, ...]) -> Iterator[None]:
+    """Redact ``secrets`` from an exception raised in the block, then re-raise it."""
+    try:
+        yield
+    except MemoryError:
+        raise
+    except Exception as exc:
+        redact_exception(exc, secrets)
+        raise
+
+
+def redact_exception(exc: Exception, secrets: tuple[str, ...]) -> None:
+    """Replace each secret in the text of ``exc`` with ``<redacted>``, in place.
+
+    A server can repeat a credential in an HTTP reason phrase, a status line or
+    an SMTP reply, and the standard library puts that text in the exception.
+    This edits ``args`` and ``_REDACTED_ATTRIBUTES`` of ``exc`` and of every
+    exception it is chained to or holds (``URLError`` wraps one). Only text
+    changes: the type, the traceback, the response body and the status codes
+    that decide a retry stay as they were. Empty secrets are ignored. Secrets are
+    ASCII, checked before they are sent, so one encoding covers ``bytes`` text.
+    """
+    # Longest first and in one pass, so a secret that is part of another, or of
+    # the marker, cannot leave a fragment behind.
+    wanted = sorted(filter(None, secrets), key=len, reverse=True)
     if not wanted:
         return
-    text_pattern = re.compile("|".join(re.escape(secret) for secret in wanted))
-    forms: set[bytes] = set()
-    for secret in wanted:
-        for encoding in ("utf-8", "latin-1"):
-            try:
-                forms.add(secret.encode(encoding))
-            except UnicodeEncodeError:
-                continue
-    # An empty alternation would match everywhere, so no form means never match.
-    bytes_pattern = re.compile(
-        b"|".join(re.escape(form) for form in sorted(forms, key=len, reverse=True))
-        or b"(?!)"
-    )
-    marker = _REDACTED.encode("ascii")
-
-    def scrub(value: Any) -> Any:
-        """Return ``value`` itself when nothing in it changes."""
-        if isinstance(value, BaseException):
-            pending.append(value)
-            return value
-        if isinstance(value, str):
-            text, count = text_pattern.subn(_REDACTED, value)
-            return text if count else value
-        if isinstance(value, bytes):
-            blob, count = bytes_pattern.subn(marker, value)
-            return blob if count else value
-        if type(value) is tuple or type(value) is list:
-            items = [scrub(item) for item in value]
-            if all(new is old for new, old in zip(items, value)):
-                return value
-            return tuple(items) if type(value) is tuple else items
-        if type(value) is dict:
-            pairs = [(scrub(key), scrub(item)) for key, item in value.items()]
-            if all(
-                new_key is key and new_item is item
-                for (new_key, new_item), (key, item) in zip(pairs, value.items())
-            ):
-                return value
-            return dict(pairs)
-        return value
+    pattern = "|".join(re.escape(secret) for secret in wanted)
+    text_pattern = re.compile(pattern)
+    bytes_pattern = re.compile(pattern.encode("utf-8"))
 
     seen: set[int] = set()
-    pending: list[BaseException] = [exc]
+    pending: list[BaseException | None] = [exc]
+
+    def redact(value: Any) -> Any:
+        """Return ``value`` with its text redacted; queue an exception found in it."""
+        if isinstance(value, BaseException):
+            pending.append(value)
+        elif isinstance(value, str):
+            return text_pattern.sub(_REDACTED, value)
+        elif isinstance(value, bytes):
+            return bytes_pattern.sub(_REDACTED.encode("ascii"), value)
+        elif type(value) in (tuple, list):
+            return type(value)(redact(item) for item in value)
+        elif type(value) is dict:
+            return {redact(key): redact(item) for key, item in value.items()}
+        return value
+
     while pending:
         current = pending.pop()
-        if id(current) in seen:
+        if current is None or id(current) in seen:
             continue
         seen.add(id(current))
-        args = scrub(current.args)
-        if args is not current.args:
-            current.args = args
+        current.args = redact(current.args)
         attributes = vars(current)
-        for name in _REDACTED_ATTRIBUTES:
-            if name in attributes:
-                attributes[name] = scrub(attributes[name])
-        for link in (current.__cause__, current.__context__):
-            if link is not None:
-                pending.append(link)
+        for name in attributes.keys() & _REDACTED_ATTRIBUTES:
+            attributes[name] = redact(attributes[name])
+        pending += (current.__cause__, current.__context__)
 
 
 class _NoRedirectHandler(urllib.request.HTTPRedirectHandler):

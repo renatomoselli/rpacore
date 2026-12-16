@@ -426,8 +426,8 @@ Doctor format v1 check details include the optional `reason`, `cause`,
 `location` and config `advisories` diagnostics documented in the
 [CLI reference](cli.md#rpacore-doctor). These documented additions preserve the
 envelope, check IDs and status vocabulary. Config advisories contain fixed
-codes, known suggested setting names, notification setting names and counts; they contain no config values
-or unknown application key names.
+codes, known suggested setting names, notification setting names and counts;
+they contain no config values or unknown application key names.
 
 Query cursors are opaque. Pass a cursor only back to the matching
 `query_transactions()` call; the framework accepts its supported cursor version

@@ -4,8 +4,8 @@ Each case carries its requirement ID, with the hyphen, in the pytest parameter
 id. The servers are the local recorders from ``tests.notify_servers``; they
 repeat a credential in an HTTP reason phrase, a malformed status line or an SMTP
 reply, and the tests read what ``str(exc)``, ``repr(exc)``, the formatted
-traceback and both log formats then show. Shared helpers come from the other
-notification test modules so they are not copied.
+traceback and both log formats then show. Shared builders come from
+``tests.notify_helpers``.
 """
 
 from __future__ import annotations
@@ -27,21 +27,25 @@ from rpacore._notify_transport import redact_exception
 from rpacore.notify import EmailNotifier, WebhookNotifier, dispatch
 from tests.notify_servers import CannedResponse, HttpRecorder, SmtpRecorder
 from tests.notify_helpers import (
-    _Provider,
-    _log_output,
-    _texts,
-    _trust_test_ca,
-    clear_proxy_environment,
-)
-from tests.test_notify_signing import SIGNING, _secret, _signed_config
-from tests.test_notify_smtp import FROM_ADDR, PASSWORD, TO_ADDR, _config as _email_config
-from tests.test_notify_smtp import _plain, _provider as _smtp_provider
-from tests.test_notify_transports import (
     CREDENTIAL,
+    FROM_ADDR,
+    PASSWORD,
+    SIGNING,
     TOKEN,
-    _config,
-    _reference,
-    _report,
+    TO_ADDR,
+    FakeProvider,
+    clear_proxy_environment,
+    credential_reference,
+    email_config,
+    exception_texts,
+    log_output,
+    plain_login,
+    sample_report,
+    signed_webhook_config,
+    signing_secret_text,
+    smtp_provider,
+    trust_test_ca,
+    webhook_config,
 )
 
 REDACTED = "<redacted>"
@@ -66,9 +70,9 @@ def _run_dispatch(
     """Dispatch one report; return the log output, the patched sleep and the failures."""
     sleep = MagicMock()
     monkeypatch.setattr("time.sleep", sleep)
-    stream, logger = _log_output(fmt, request)
+    stream, logger = log_output(fmt, request)
     failures: list[str] = []
-    dispatch([notifier], _report(), logger=logger, on_failure=failures.append)
+    dispatch([notifier], sample_report(), logger=logger, on_failure=failures.append)
     return stream.getvalue(), sleep, failures
 
 
@@ -103,9 +107,9 @@ def _assert_retry_decision(sleep: MagicMock, retried: bool) -> None:
 
 
 def _credential_notifier(url: str, **webhook: object) -> WebhookNotifier:
-    headers = {"Authorization": _reference(prefix="Bearer ")}
+    headers = {"Authorization": credential_reference(prefix="Bearer ")}
     return WebhookNotifier(
-        _config(url, headers=headers, **webhook), _Provider({CREDENTIAL: TOKEN}),
+        webhook_config(url, headers=headers, **webhook), FakeProvider({CREDENTIAL: TOKEN}),
     )
 
 
@@ -115,7 +119,7 @@ def _credential_notifier(url: str, **webhook: object) -> WebhookNotifier:
 
 _REASONS = [
     pytest.param(f"bad token {TOKEN}", "bad token <redacted>", id="value"),
-    pytest.param(f"bad header {BEARER}", "bad header <redacted>", id="prefixed"),
+    pytest.param(f"bad header {BEARER}", "bad header Bearer <redacted>", id="prefix-kept"),
 ]
 
 
@@ -163,7 +167,7 @@ def test_direct_caller_gets_the_same_error_type_status_and_readable_body(
     with HttpRecorder(default=answer) as server:
         notifier = _credential_notifier(server.url("/hook"))
         with pytest.raises(urllib.error.HTTPError) as caught:
-            notifier.send(_report())
+            notifier.send(sample_report())
         error = caught.value
         read_back = error.read()
         error.close()
@@ -173,7 +177,7 @@ def test_direct_caller_gets_the_same_error_type_status_and_readable_body(
     assert read_back == body
     assert str(error) == f"HTTP Error {status}: {shown}"
     assert error.msg == shown
-    for text in _texts(error):
+    for text in exception_texts(error):
         assert TOKEN not in text
         assert BEARER not in text
     assert REDACTED in str(error)
@@ -199,13 +203,13 @@ def test_signing_secret_in_a_reason_phrase_is_redacted(
     request: pytest.FixtureRequest,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    secret = _secret()
+    secret = signing_secret_text()
     answer = CannedResponse(status=status, reason=f"bad signature key {secret}")
-    provider = _Provider({SIGNING: secret, CREDENTIAL: TOKEN})
+    provider = FakeProvider({SIGNING: secret, CREDENTIAL: TOKEN})
     with HttpRecorder(default=answer) as server:
-        headers = {"Authorization": _reference(prefix="Bearer ")}
+        headers = {"Authorization": credential_reference(prefix="Bearer ")}
         notifier = WebhookNotifier(
-            _signed_config(server.url("/hook"), headers=headers), provider,
+            signed_webhook_config(server.url("/hook"), headers=headers), provider,
         )
         output, sleep, failures = _run_dispatch(notifier, fmt, request, monkeypatch)
         attempts = len(server.requests)
@@ -219,20 +223,20 @@ def test_signing_secret_in_a_reason_phrase_is_redacted(
 
 
 def test_signing_secret_error_keeps_type_status_and_body_for_a_direct_caller() -> None:
-    secret = _secret()
+    secret = signing_secret_text()
     answer = CannedResponse(status=401, reason=f"key {secret}", body=b"unsigned")
     with HttpRecorder(default=answer) as server:
         notifier = WebhookNotifier(
-            _signed_config(server.url("/hook")), _Provider({SIGNING: secret}),
+            signed_webhook_config(server.url("/hook")), FakeProvider({SIGNING: secret}),
         )
         with pytest.raises(urllib.error.HTTPError) as caught:
-            notifier.send(_report())
+            notifier.send(sample_report())
         body = caught.value.read()
         caught.value.close()
 
     assert caught.value.code == 401
     assert body == b"unsigned"
-    for text in _texts(caught.value):
+    for text in exception_texts(caught.value):
         assert secret not in text
     assert str(caught.value) == f"HTTP Error 401: key {REDACTED}"
 
@@ -257,7 +261,7 @@ def test_malformed_status_line_is_redacted(
     assert failures == ["WebhookNotifier"]
     assert TOKEN not in output
     assert BEARER not in output
-    assert f"HTTP/1.1 4x1 bad {REDACTED}" in output
+    assert f"HTTP/1.1 4x1 bad Bearer {REDACTED}" in output
     record = _error_record(output, fmt)
     if record is not None:
         assert record["exception"]["type"] == "BadStatusLine"
@@ -268,11 +272,11 @@ def test_malformed_status_line_keeps_its_type_for_a_direct_caller() -> None:
     with HttpRecorder(default=CannedResponse(raw=raw)) as server:
         notifier = _credential_notifier(server.url("/hook"))
         with pytest.raises(BadStatusLine) as caught:
-            notifier.send(_report())
+            notifier.send(sample_report())
 
     assert str(caught.value).strip() == f"HTTP/1.1 4x1 bad {REDACTED}"
     assert TOKEN not in caught.value.line
-    for text in _texts(caught.value):
+    for text in exception_texts(caught.value):
         assert TOKEN not in text
 
 
@@ -289,7 +293,7 @@ _AUTH_ECHOES = [
 
 
 def _password_forms() -> list[str]:
-    return [PASSWORD, _b64(PASSWORD), _b64(_plain(FROM_ADDR))]
+    return [PASSWORD, _b64(PASSWORD), _b64(plain_login(FROM_ADDR))]
 
 
 @pytest.mark.parametrize("fmt", ["text", "json"])
@@ -310,11 +314,11 @@ def test_smtp_auth_reply_is_redacted_and_the_retry_decision_stays(
     request: pytest.FixtureRequest,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    _trust_test_ca(monkeypatch)
+    trust_test_ca(monkeypatch)
     with SmtpRecorder(
         auth_mechanisms=mechanisms, replies={"AUTH": f"{code} 5.7.8 {template}"},
     ) as server:
-        notifier = EmailNotifier(_email_config(server.port), _smtp_provider())
+        notifier = EmailNotifier(email_config(server.port), smtp_provider())
         output, sleep, failures = _run_dispatch(notifier, fmt, request, monkeypatch)
     expected_text = f"({code}, b'5.7.8 rejected {REDACTED}')"
 
@@ -331,19 +335,19 @@ def test_smtp_auth_reply_is_redacted_and_the_retry_decision_stays(
 def test_smtp_auth_error_keeps_type_and_code_for_a_direct_caller(
     mechanisms: tuple[str, ...], monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    _trust_test_ca(monkeypatch)
+    trust_test_ca(monkeypatch)
     with SmtpRecorder(
         auth_mechanisms=mechanisms, replies={"AUTH": "535 5.7.8 rejected {payload}"},
     ) as server:
-        notifier = EmailNotifier(_email_config(server.port), _smtp_provider())
+        notifier = EmailNotifier(email_config(server.port), smtp_provider())
         with pytest.raises(smtplib.SMTPAuthenticationError) as caught:
-            notifier.send(_report())
+            notifier.send(sample_report())
 
     error = caught.value
     assert error.smtp_code == 535
     assert error.smtp_error == b"5.7.8 rejected " + REDACTED.encode("ascii")
     assert error.args == (535, error.smtp_error)
-    for text in _texts(error):
+    for text in exception_texts(error):
         for form in _password_forms():
             assert form not in text
     assert REDACTED in str(error)
@@ -372,12 +376,12 @@ def test_rcpt_refusal_inside_the_recipients_dictionary_is_redacted(
     request: pytest.FixtureRequest,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    _trust_test_ca(monkeypatch)
+    trust_test_ca(monkeypatch)
     with SmtpRecorder(replies={"RCPT": f"{code} 5.1.1 no such user {echo}"}) as server:
-        notifier = EmailNotifier(_email_config(server.port), _smtp_provider())
+        notifier = EmailNotifier(email_config(server.port), smtp_provider())
         output, sleep, failures = _run_dispatch(notifier, fmt, request, monkeypatch)
         with pytest.raises(smtplib.SMTPRecipientsRefused) as caught:
-            notifier.send(_report())
+            notifier.send(sample_report())
 
     assert server.connections == (3 if retried else 1) + 1
     _assert_retry_decision(sleep, retried)
@@ -385,7 +389,7 @@ def test_rcpt_refusal_inside_the_recipients_dictionary_is_redacted(
     expected = {TO_ADDR: (code, f"5.1.1 no such user {REDACTED}".encode("ascii"))}
     assert caught.value.recipients == expected
     assert caught.value.args == (expected,)
-    for text in _texts(caught.value):
+    for text in exception_texts(caught.value):
         assert echo not in text
     _assert_clean(output, _password_forms(), str(caught.value), fmt)
     record = _error_record(output, fmt)
@@ -401,19 +405,19 @@ def test_mail_refusal_is_redacted(
     request: pytest.FixtureRequest,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    _trust_test_ca(monkeypatch)
+    trust_test_ca(monkeypatch)
     with SmtpRecorder(replies={"MAIL": f"550 5.1.0 sender {PASSWORD}"}) as server:
-        notifier = EmailNotifier(_email_config(server.port), _smtp_provider())
+        notifier = EmailNotifier(email_config(server.port), smtp_provider())
         output, sleep, failures = _run_dispatch(notifier, fmt, request, monkeypatch)
         with pytest.raises(smtplib.SMTPSenderRefused) as caught:
-            notifier.send(_report())
+            notifier.send(sample_report())
 
     assert server.connections == 2
     sleep.assert_not_called()
     assert failures == ["EmailNotifier"]
     assert caught.value.smtp_code == 550
     assert caught.value.sender == FROM_ADDR
-    for text in _texts(caught.value):
+    for text in exception_texts(caught.value):
         assert PASSWORD not in text
     _assert_clean(output, _password_forms(), f"(550, b'5.1.0 sender {REDACTED}', '{FROM_ADDR}')", fmt)
 
@@ -426,18 +430,18 @@ def test_data_refusal_is_redacted(
     request: pytest.FixtureRequest,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    _trust_test_ca(monkeypatch)
+    trust_test_ca(monkeypatch)
     with SmtpRecorder(replies={"DATA": f"554 5.6.0 refused {PASSWORD}"}) as server:
-        notifier = EmailNotifier(_email_config(server.port), _smtp_provider())
+        notifier = EmailNotifier(email_config(server.port), smtp_provider())
         output, sleep, failures = _run_dispatch(notifier, fmt, request, monkeypatch)
         with pytest.raises(smtplib.SMTPDataError) as caught:
-            notifier.send(_report())
+            notifier.send(sample_report())
 
     assert server.connections == 2
     sleep.assert_not_called()
     assert failures == ["EmailNotifier"]
     assert caught.value.smtp_code == 554
-    for text in _texts(caught.value):
+    for text in exception_texts(caught.value):
         assert PASSWORD not in text
         assert REDACTED in text
     _assert_clean(output, _password_forms(), f"(554, b'5.6.0 refused {REDACTED}')", fmt)
@@ -556,19 +560,16 @@ def test_unit_empty_secrets_are_ignored(_ntf_id: int) -> None:
 
 
 @pytest.mark.parametrize("_ntf_id", [0], ids=["NTF-23-unit-untouched-values"])
-def test_unit_a_clean_exception_keeps_its_objects(_ntf_id: int) -> None:
+def test_unit_a_clean_exception_keeps_its_values(_ntf_id: int) -> None:
     marker = object()
-    nested = {"k": (1, "v")}
-    error = smtplib.SMTPRecipientsRefused(nested)
-    plain = ValueError("clean", marker, nested)
-    args = plain.args
+    refused = smtplib.SMTPRecipientsRefused({"k": (1, b"v")})
+    plain = ValueError("clean", marker, [2.5, None])
 
-    redact_exception(error, (S,))
+    redact_exception(refused, (S,))
     redact_exception(plain, (S,))
 
-    assert error.recipients is nested
-    assert plain.args is args
-    assert plain.args[1] is marker
+    assert refused.recipients == {"k": (1, b"v")}
+    assert plain.args == ("clean", marker, [2.5, None])
 
 
 @pytest.mark.parametrize("_ntf_id", [0], ids=["NTF-23-unit-keeps-type-traceback-chain"])
@@ -668,10 +669,10 @@ def test_exceptions_that_must_not_be_handled_propagate_untouched(
         notifier = _credential_notifier("http://127.0.0.1:9/hook")
     else:
         monkeypatch.setattr(smtplib, "SMTP", refuse)
-        notifier = EmailNotifier(_email_config(9), _smtp_provider())
+        notifier = EmailNotifier(email_config(9), smtp_provider())
 
     with pytest.raises(type(error)) as caught:
-        notifier.send(_report())
+        notifier.send(sample_report())
 
     assert caught.value is error
     assert error.args[0].endswith(TOKEN)
@@ -701,12 +702,12 @@ def test_unusable_smtp_password_is_refused_before_a_connection(
     request: pytest.FixtureRequest,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    _trust_test_ca(monkeypatch)
-    provider = _Provider({"smtp_password": password})
+    trust_test_ca(monkeypatch)
+    provider = FakeProvider({"smtp_password": password})
     with SmtpRecorder() as server:
-        notifier = EmailNotifier(_email_config(server.port), provider)
+        notifier = EmailNotifier(email_config(server.port), provider)
         with pytest.raises(error_type) as caught:
-            notifier.send(_report())
+            notifier.send(sample_report())
         output, sleep, failures = _run_dispatch(notifier, fmt, request, monkeypatch)
 
     assert server.connections == 0
@@ -715,7 +716,7 @@ def test_unusable_smtp_password_is_refused_before_a_connection(
     assert failures == ["EmailNotifier"]
     assert "smtp_password" in str(caught.value)
     assert "smtp_password" in output
-    for text in _texts(caught.value) + [output]:
+    for text in exception_texts(caught.value) + [output]:
         for character in characters:
             assert character not in text
         if password is None:

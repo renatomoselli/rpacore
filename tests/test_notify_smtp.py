@@ -2,8 +2,8 @@
 
 Covers NTF-01 to NTF-08 on real local sockets. Each case carries
 its requirement ID, with the hyphen, in the pytest parameter id. The server is
-``SmtpRecorder`` from ``tests.notify_servers``; shared helpers come from the
-webhook test modules so they are not copied.
+``SmtpRecorder`` from ``tests.notify_servers``; shared builders come from
+``tests.notify_helpers``.
 """
 
 from __future__ import annotations
@@ -19,38 +19,23 @@ from unittest.mock import MagicMock
 import pytest
 
 from rpacore.notify import EmailNotifier, dispatch
-from tests.notify_helpers import _Provider, _log_output, _trust_nothing_extra, _trust_test_ca
+from tests.notify_helpers import (
+    FROM_ADDR,
+    PASSWORD,
+    TO_ADDR,
+    MustNotReadProvider,
+    email_config,
+    log_output,
+    plain_login,
+    sample_report,
+    smtp_provider,
+    trust_nothing_extra,
+    trust_test_ca,
+)
 from tests.notify_servers import SmtpRecorder, SmtpSession
-from tests.test_notify_transports import _report
-
-FROM_ADDR = "robot@example.test"
-TO_ADDR = "ops@example.test"
-PASSWORD = "smtp-pw-5b1c9e07"
-CLIENT_TIMEOUT_SECONDS = 5
 
 _V041_SESSION = ["EHLO", "STARTTLS", "EHLO", "AUTH", "MAIL", "RCPT", "DATA", "QUIT"]
 _IMPLICIT_TLS_SESSION = ["EHLO", "AUTH", "MAIL", "RCPT", "DATA", "QUIT"]
-
-
-def _config(port: int | None = None, host: str = "127.0.0.1", **email: object) -> dict[str, object]:
-    section: dict[str, object] = {
-        "host": host,
-        "from_addr": FROM_ADDR,
-        "to_addrs": [TO_ADDR],
-        "timeout": CLIENT_TIMEOUT_SECONDS,
-    }
-    if port is not None:
-        section["port"] = port
-    section.update(email)
-    return {"notification": {"email": section}}
-
-
-def _provider() -> _Provider:
-    return _Provider({"smtp_password": PASSWORD})
-
-
-def _plain(identity: str) -> str:
-    return f"\0{identity}\0{PASSWORD}"
 
 
 def _arguments(session: SmtpSession, verb: str) -> list[str]:
@@ -75,16 +60,16 @@ def _only_session(server: SmtpRecorder) -> SmtpSession:
 def test_unchanged_configuration_sends_the_v041_session(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    _trust_test_ca(monkeypatch)
-    provider = _provider()
+    trust_test_ca(monkeypatch)
+    provider = smtp_provider()
     with SmtpRecorder(require_auth=True) as server:
-        notifier = EmailNotifier(_config(server.port), provider)
-        notifier.send(_report())
+        notifier = EmailNotifier(email_config(server.port), provider)
+        notifier.send(sample_report())
     session = _only_session(server)
 
     assert session.verbs == _V041_SESSION
     assert session.tls is True
-    assert session.decoded_auth() == [_plain(FROM_ADDR)]
+    assert session.decoded_auth() == [plain_login(FROM_ADDR)]
     assert _arguments(session, "MAIL") == [f"FROM:<{FROM_ADDR}>"]
     assert _arguments(session, "RCPT") == [f"TO:<{TO_ADDR}>"]
     assert server.connections == 1
@@ -102,12 +87,12 @@ def test_unchanged_configuration_sends_the_v041_session(
 def test_unchanged_configuration_keeps_the_port(
     section: dict[str, object], expected_port: int,
 ) -> None:
-    assert EmailNotifier(_config(**section), _provider()).port == expected_port
+    assert EmailNotifier(email_config(**section), smtp_provider()).port == expected_port
 
 
 @pytest.mark.parametrize("_ntf_id", [0], ids=["NTF-01-new-attributes-default"])
 def test_new_attributes_default_to_the_v041_session(_ntf_id: int) -> None:
-    notifier = EmailNotifier(_config(), _provider())
+    notifier = EmailNotifier(email_config(), smtp_provider())
 
     assert notifier.username == FROM_ADDR
     assert notifier.security == "starttls"
@@ -115,9 +100,9 @@ def test_new_attributes_default_to_the_v041_session(_ntf_id: int) -> None:
 
 
 def test_configured_port_is_the_one_connected(monkeypatch: pytest.MonkeyPatch) -> None:
-    _trust_test_ca(monkeypatch)
+    trust_test_ca(monkeypatch)
     with SmtpRecorder() as server:
-        EmailNotifier(_config(server.port), _provider()).send(_report())
+        EmailNotifier(email_config(server.port), smtp_provider()).send(sample_report())
 
     assert server.connections == 1
     assert [session.verbs for session in server.sessions] == [_V041_SESSION]
@@ -151,16 +136,16 @@ def _server_for(security: str, **options: Any) -> SmtpRecorder:
 def test_username_is_the_login_identity_and_from_addr_stays_the_sender(
     security: str, mechanisms: tuple[str, ...], monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    _trust_test_ca(monkeypatch)
-    provider = _provider()
+    trust_test_ca(monkeypatch)
+    provider = smtp_provider()
     with _server_for(security, auth_mechanisms=mechanisms) as server:
-        config = _config(server.port, username="apikey", security=security)
-        EmailNotifier(config, provider).send(_report())
+        config = email_config(server.port, username="apikey", security=security)
+        EmailNotifier(config, provider).send(sample_report())
     session = _only_session(server)
 
     decoded = session.decoded_auth()
     if mechanisms == ("PLAIN",):
-        assert decoded == [_plain("apikey")]
+        assert decoded == [plain_login("apikey")]
     else:
         assert decoded == ["apikey", PASSWORD]
     assert _arguments(session, "MAIL") == [f"FROM:<{FROM_ADDR}>"]
@@ -172,29 +157,15 @@ def test_username_is_the_login_identity_and_from_addr_stays_the_sender(
 
 
 def test_username_attribute_defaults_to_from_addr_and_keeps_a_configured_value() -> None:
-    assert EmailNotifier(_config(), _provider()).username == FROM_ADDR
-    assert EmailNotifier(_config(username="apikey"), _provider()).username == "apikey"
+    assert EmailNotifier(email_config(), smtp_provider()).username == FROM_ADDR
+    assert EmailNotifier(email_config(username="apikey"), smtp_provider()).username == "apikey"
 
 
 @pytest.mark.parametrize("_ntf_id", [0], ids=["NTF-01-non-ascii-from-addr-still-constructs"])
 def test_a_non_ascii_from_addr_without_username_is_not_blamed_on_username(_ntf_id: int) -> None:
     # v0.4.1 accepted this configuration and failed at login; construction must not newly fail.
-    config = _config(from_addr="rôbot@example.test")
-    assert EmailNotifier(config, _provider()).username == "rôbot@example.test"
-
-
-@pytest.mark.parametrize(
-    ("value", "error"),
-    [
-        pytest.param(5, TypeError, id="NTF-02-username-int"),
-        pytest.param(None, TypeError, id="NTF-02-username-none"),
-        pytest.param("", ValueError, id="NTF-02-username-empty"),
-        pytest.param("usér", ValueError, id="NTF-02-username-non-ascii"),
-    ],
-)
-def test_username_must_be_a_non_empty_ascii_string(value: object, error: type[Exception]) -> None:
-    with pytest.raises(error, match=r"notification\.email\.username"):
-        EmailNotifier(_config(username=value), _provider())
+    config = email_config(from_addr="rôbot@example.test")
+    assert EmailNotifier(config, smtp_provider()).username == "rôbot@example.test"
 
 
 # ---------------------------------------------------------------------------
@@ -212,11 +183,11 @@ def test_username_must_be_a_non_empty_ascii_string(value: object, error: type[Ex
 def test_ssl_mode_speaks_tls_first_and_never_sends_starttls(
     section: dict[str, object], identity: str, monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    _trust_test_ca(monkeypatch)
-    provider = _provider()
+    trust_test_ca(monkeypatch)
+    provider = smtp_provider()
     with SmtpRecorder(implicit_tls=True, require_auth=True) as server:
-        config = _config(server.port, security="ssl", **section)
-        EmailNotifier(config, provider).send(_report())
+        config = email_config(server.port, security="ssl", **section)
+        EmailNotifier(config, provider).send(sample_report())
     session = _only_session(server)
 
     # A TLS record: handshake type 0x16, then the 0x03 major version.
@@ -224,7 +195,7 @@ def test_ssl_mode_speaks_tls_first_and_never_sends_starttls(
     assert session.tls is True
     assert session.verbs == _IMPLICIT_TLS_SESSION
     assert "STARTTLS" not in session.verbs
-    assert session.decoded_auth() == [_plain(identity)]
+    assert session.decoded_auth() == [plain_login(identity)]
     assert _arguments(session, "MAIL") == [f"FROM:<{FROM_ADDR}>"]
     assert message_from_bytes(session.message)["From"] == FROM_ADDR
     assert server.connections == 1
@@ -239,23 +210,10 @@ def test_ssl_mode_speaks_tls_first_and_never_sends_starttls(
     ],
 )
 def test_ssl_mode_defaults_to_port_465(section: dict[str, object], expected_port: int) -> None:
-    notifier = EmailNotifier(_config(security="ssl", **section), _provider())
+    notifier = EmailNotifier(email_config(security="ssl", **section), smtp_provider())
 
     assert notifier.security == "ssl"
     assert notifier.port == expected_port
-
-
-@pytest.mark.parametrize(
-    ("value", "error"),
-    [
-        pytest.param("tls", ValueError, id="NTF-03-security-unknown"),
-        pytest.param("SSL", ValueError, id="NTF-03-security-case"),
-        pytest.param(1, TypeError, id="NTF-03-security-int"),
-    ],
-)
-def test_security_other_than_a_known_mode_is_refused(value: object, error: type[Exception]) -> None:
-    with pytest.raises(error, match=r"notification\.email\.security"):
-        EmailNotifier(_config(security=value), _provider())
 
 
 # ---------------------------------------------------------------------------
@@ -282,9 +240,9 @@ def _refusing_server(case: str) -> tuple[SmtpRecorder, str]:
 
 def _trust(monkeypatch: pytest.MonkeyPatch, trusted: bool) -> None:
     if trusted:
-        _trust_test_ca(monkeypatch)
+        trust_test_ca(monkeypatch)
     else:
-        _trust_nothing_extra(monkeypatch)
+        trust_nothing_extra(monkeypatch)
 
 
 def _assert_nothing_sensitive_was_sent(server: SmtpRecorder) -> None:
@@ -302,9 +260,9 @@ def test_unverified_session_raises_before_auth_or_mail(
     _trust(monkeypatch, trusted)
     server, security = _refusing_server(case)
     with server:
-        notifier = EmailNotifier(_config(server.port, host=host, security=security), _provider())
+        notifier = EmailNotifier(email_config(server.port, host=host, security=security), smtp_provider())
         with pytest.raises(error):
-            notifier.send(_report())
+            notifier.send(sample_report())
 
     _assert_nothing_sensitive_was_sent(server)
     verbs = server.sessions[0].verbs
@@ -331,18 +289,18 @@ def test_dispatch_makes_one_attempt_for_an_unverified_session(
     sleep = MagicMock()
     monkeypatch.setattr("time.sleep", sleep)
     failures: list[str] = []
-    stream, logger = _log_output(fmt, request)
+    stream, logger = log_output(fmt, request)
     server, security = _refusing_server(case)
     with server:
-        notifier = EmailNotifier(_config(server.port, host=host, security=security), _provider())
-        dispatch([notifier], _report(), logger=logger, on_failure=failures.append)
+        notifier = EmailNotifier(email_config(server.port, host=host, security=security), smtp_provider())
+        dispatch([notifier], sample_report(), logger=logger, on_failure=failures.append)
 
     _assert_nothing_sensitive_was_sent(server)
     sleep.assert_not_called()
     assert failures == ["EmailNotifier"]
     output = stream.getvalue()
     assert PASSWORD not in output
-    assert base64.b64encode(_plain(FROM_ADDR).encode()).decode() not in output
+    assert base64.b64encode(plain_login(FROM_ADDR).encode()).decode() not in output
     if fmt == "json":
         records = [json.loads(line) for line in output.splitlines()]
         assert [record["event"] for record in records] == ["rpacore.notifier.error"]
@@ -362,12 +320,12 @@ def test_dispatch_makes_one_attempt_for_an_unverified_session(
 def test_dispatch_delivers_when_the_session_verifies(
     security: str, request: pytest.FixtureRequest, monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    _trust_test_ca(monkeypatch)
+    trust_test_ca(monkeypatch)
     failures: list[str] = []
-    stream, logger = _log_output("text", request)
+    stream, logger = log_output("text", request)
     with _server_for(security) as server:
-        notifier = EmailNotifier(_config(server.port, security=security), _provider())
-        dispatch([notifier], _report(), logger=logger, on_failure=failures.append)
+        notifier = EmailNotifier(email_config(server.port, security=security), smtp_provider())
+        dispatch([notifier], sample_report(), logger=logger, on_failure=failures.append)
 
     assert server.connections == 1
     assert "MAIL" in _only_session(server).verbs
@@ -378,17 +336,6 @@ def test_dispatch_delivers_when_the_session_verifies(
 # ---------------------------------------------------------------------------
 # NTF-04: auth = false sends no AUTH and never reads a credential
 # ---------------------------------------------------------------------------
-
-
-class _ForbiddenProvider:
-    """A provider that fails the test, and records the attempt, on any read."""
-
-    def __init__(self) -> None:
-        self.reads: list[str] = []
-
-    def get(self, name: str) -> str:
-        self.reads.append(name)
-        raise AssertionError(f"credential {name!r} must not be read when auth is false")
 
 
 _NO_LOGIN_SESSION = ["EHLO", "MAIL", "RCPT", "DATA", "QUIT"]
@@ -417,13 +364,13 @@ def _assert_delivered_without_login(session: SmtpSession) -> None:
 def test_auth_false_sends_no_auth_command_and_reads_no_credential(
     security: str, session_verbs: list[str], tls: bool, monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    _trust_test_ca(monkeypatch)
-    provider = _ForbiddenProvider()
+    trust_test_ca(monkeypatch)
+    provider = MustNotReadProvider()
     # The server offers AUTH and requires nothing, so a client that logged in could.
     with _server_for(security, offer_auth=True) as server:
-        config = _config(server.port, security=security, auth=False)
+        config = email_config(server.port, security=security, auth=False)
         notifier = EmailNotifier(config, provider)
-        notifier.send(_report())
+        notifier.send(sample_report())
     session = _only_session(server)
 
     assert notifier.auth is False
@@ -443,7 +390,7 @@ def test_auth_false_sends_no_auth_command_and_reads_no_credential(
     ],
 )
 def test_auth_false_with_a_defaulted_username_constructs(security: str) -> None:
-    notifier = EmailNotifier(_config(security=security, auth=False), _ForbiddenProvider())
+    notifier = EmailNotifier(email_config(security=security, auth=False), MustNotReadProvider())
 
     assert notifier.auth is False
     assert notifier.username == FROM_ADDR
@@ -454,12 +401,12 @@ def test_auth_false_does_not_log_in_even_when_the_server_demands_it(
     _ntf_id: int, monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     """The refusal is the server's answer; rpacore does not fall back to a login."""
-    _trust_test_ca(monkeypatch)
-    provider = _ForbiddenProvider()
+    trust_test_ca(monkeypatch)
+    provider = MustNotReadProvider()
     with SmtpRecorder(require_auth=True) as server:
-        notifier = EmailNotifier(_config(server.port, auth=False), provider)
+        notifier = EmailNotifier(email_config(server.port, auth=False), provider)
         with pytest.raises(smtplib.SMTPSenderRefused):
-            notifier.send(_report())
+            notifier.send(sample_report())
     session = _only_session(server)
 
     assert "AUTH" not in session.verbs
@@ -482,12 +429,12 @@ def test_auth_false_does_not_log_in_even_when_the_server_demands_it(
 def test_none_mode_delivers_without_tls_and_never_sends_starttls(
     offer_starttls: bool, monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    _trust_test_ca(monkeypatch)
-    provider = _ForbiddenProvider()
+    trust_test_ca(monkeypatch)
+    provider = MustNotReadProvider()
     with SmtpRecorder(offer_starttls=offer_starttls) as server:
-        config = _config(server.port, security="none", auth=False)
+        config = email_config(server.port, security="none", auth=False)
         notifier = EmailNotifier(config, provider)
-        notifier.send(_report())
+        notifier.send(sample_report())
     session = _only_session(server)
 
     assert notifier.security == "none"
@@ -507,7 +454,7 @@ def test_none_mode_delivers_without_tls_and_never_sends_starttls(
     ],
 )
 def test_none_mode_defaults_to_port_25(section: dict[str, object], expected_port: int) -> None:
-    notifier = EmailNotifier(_config(security="none", auth=False, **section), _ForbiddenProvider())
+    notifier = EmailNotifier(email_config(security="none", auth=False, **section), MustNotReadProvider())
 
     assert notifier.security == "none"
     assert notifier.port == expected_port
@@ -525,9 +472,9 @@ def test_none_mode_without_port_connects_to_port_25(
         raise ConnectionRefusedError("port 25 is not served by the test")
 
     monkeypatch.setattr(smtplib.SMTP, "connect", refuse)
-    notifier = EmailNotifier(_config(security="none", auth=False), _ForbiddenProvider())
+    notifier = EmailNotifier(email_config(security="none", auth=False), MustNotReadProvider())
     with pytest.raises(ConnectionRefusedError):
-        notifier.send(_report())
+        notifier.send(sample_report())
 
     assert connected == [("127.0.0.1", 25)]
 
@@ -550,13 +497,13 @@ def test_auth_false_still_refuses_an_unverified_tls_session(
 ) -> None:
     _trust(monkeypatch, trusted)
     server, security = _refusing_server(case)
-    provider = _ForbiddenProvider()
+    provider = MustNotReadProvider()
     with server:
         notifier = EmailNotifier(
-            _config(server.port, host=host, security=security, auth=False), provider
+            email_config(server.port, host=host, security=security, auth=False), provider
         )
         with pytest.raises(error):
-            notifier.send(_report())
+            notifier.send(sample_report())
 
     _assert_nothing_sensitive_was_sent(server)
     assert provider.reads == []
@@ -584,9 +531,9 @@ def test_auth_false_still_refuses_an_unverified_tls_session(
 def test_none_mode_without_auth_false_is_refused_at_construction(
     auth: dict[str, object], extra: dict[str, object],
 ) -> None:
-    provider = _Provider({"smtp_password": PASSWORD})
+    provider = smtp_provider()
     with pytest.raises(ValueError, match=r"notification\.email\.auth") as raised:
-        EmailNotifier(_config(security="none", **auth, **extra), provider)
+        EmailNotifier(email_config(security="none", **auth, **extra), provider)
 
     message = str(raised.value)
     assert "false" in message
@@ -611,7 +558,7 @@ def test_none_mode_without_auth_false_is_refused_at_construction(
 )
 def test_security_must_be_one_of_the_three_modes(value: object, error: type[Exception]) -> None:
     with pytest.raises(error, match=r"notification\.email\.security"):
-        EmailNotifier(_config(security=value, auth=False), _provider())
+        EmailNotifier(email_config(security=value, auth=False), smtp_provider())
 
 
 @pytest.mark.parametrize(
@@ -624,7 +571,7 @@ def test_security_must_be_one_of_the_three_modes(value: object, error: type[Exce
 )
 def test_every_security_mode_is_accepted_with_auth_false(security: str) -> None:
     notifier = EmailNotifier(
-        _config(security=security, auth=False), _ForbiddenProvider()
+        email_config(security=security, auth=False), MustNotReadProvider()
     )
 
     assert notifier.security == security
@@ -641,7 +588,7 @@ def test_every_security_mode_is_accepted_with_auth_false(security: str) -> None:
 )
 def test_auth_must_be_a_bool(value: object) -> None:
     with pytest.raises(TypeError, match=r"notification\.email\.auth"):
-        EmailNotifier(_config(auth=value), _provider())
+        EmailNotifier(email_config(auth=value), smtp_provider())
 
 
 @pytest.mark.parametrize(
@@ -649,6 +596,7 @@ def test_auth_must_be_a_bool(value: object) -> None:
     [
         pytest.param("", ValueError, id="NTF-07-username-empty"),
         pytest.param(5, TypeError, id="NTF-07-username-int"),
+        pytest.param(None, TypeError, id="NTF-07-username-none"),
         pytest.param("usér", ValueError, id="NTF-07-username-non-ascii"),
     ],
 )
@@ -657,7 +605,7 @@ def test_username_must_be_a_non_empty_ascii_string_in_every_mode(
     value: object, error: type[Exception], auth: dict[str, object],
 ) -> None:
     with pytest.raises(error, match=r"notification\.email\.username"):
-        EmailNotifier(_config(username=value, **auth), _provider())
+        EmailNotifier(email_config(username=value, **auth), smtp_provider())
 
 
 @pytest.mark.parametrize(
@@ -671,9 +619,9 @@ def test_username_must_be_a_non_empty_ascii_string_in_every_mode(
 def test_username_with_auth_false_is_refused_naming_username(
     username: str, security: str,
 ) -> None:
-    provider = _Provider({"smtp_password": PASSWORD})
+    provider = smtp_provider()
     with pytest.raises(ValueError, match=r"notification\.email\.username") as raised:
-        EmailNotifier(_config(username=username, security=security, auth=False), provider)
+        EmailNotifier(email_config(username=username, security=security, auth=False), provider)
 
     assert "notification.email.auth" in str(raised.value)
     assert provider.reads == []
@@ -712,4 +660,4 @@ def test_checks_report_types_then_values_then_combinations(
     section: dict[str, object], error: type[Exception], key: str,
 ) -> None:
     with pytest.raises(error, match=rf"notification\.email\.{key}"):
-        EmailNotifier(_config(**section), _provider())
+        EmailNotifier(email_config(**section), smtp_provider())

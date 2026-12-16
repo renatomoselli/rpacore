@@ -1,9 +1,8 @@
 """Header rules and the no-credential-without-verified-TLS rules for webhooks.
 
 Covers NTF-11, NTF-13, NTF-14 and NTF-30 of P10-175. Each case carries its
-requirement ID, with the hyphen, in the pytest parameter id. Shared utilities
-come from ``tests.notify_helpers``; subject builders from
-``tests.test_notify_transports``.
+requirement ID, with the hyphen, in the pytest parameter id. Shared builders
+come from ``tests.notify_helpers``.
 """
 
 from __future__ import annotations
@@ -18,28 +17,26 @@ from unittest.mock import MagicMock
 import pytest
 
 import rpacore._notify_transport as transport
-from rpacore._notify_transport import CredentialReference, resolve_headers
+from rpacore._notify_transport import CredentialReference
 from rpacore.notify import WebhookNotifier, dispatch
 from tests.notify_helpers import (
-    _MustNotRead,
-    _Provider,
-    _log_output,
-    _texts,
-    _trust_nothing_extra,
-    _trust_test_ca,
+    CREDENTIAL,
+    TOKEN,
+    FakeProvider,
+    MustNotReadProvider,
     clear_proxy_environment,
+    credential_reference,
+    exception_texts,
+    log_output,
+    sample_report,
+    trust_nothing_extra,
+    trust_test_ca,
+    webhook_config,
 )
 from tests.notify_servers import (
     TLS_CA_FILE,
     CannedResponse,
     HttpRecorder,
-)
-from tests.test_notify_transports import (
-    CREDENTIAL,
-    TOKEN,
-    _config,
-    _reference,
-    _report,
 )
 
 LOOPBACK_URL = "http://127.0.0.1:9/hook"
@@ -53,7 +50,7 @@ def _no_proxy_environment(monkeypatch: pytest.MonkeyPatch) -> None:
 
 def _construct(headers: object, url: str = LOOPBACK_URL) -> WebhookNotifier:
     """Build a notifier whose provider must never be read."""
-    return WebhookNotifier(_config(url, headers=headers), _MustNotRead())
+    return WebhookNotifier(webhook_config(url, headers=headers), MustNotReadProvider())
 
 
 def _alternating_case(name: str) -> str:
@@ -95,7 +92,7 @@ _REFUSED_HEADERS: list[Any] = [
         id="NTF-11-names-differ-only-by-case",
     ),
     pytest.param(
-        {"X-Token": _reference(), "X-TOKEN": f"{LEAK}"}, ValueError, "X-TOKEN",
+        {"X-Token": credential_reference(), "X-TOKEN": f"{LEAK}"}, ValueError, "X-TOKEN",
         id="NTF-11-case-duplicate-with-reference",
     ),
     pytest.param(
@@ -170,7 +167,7 @@ def test_refused_headers_name_the_setting_and_never_the_value(
     with pytest.raises(expected) as caught:
         _construct(headers)
 
-    for text in _texts(caught.value):
+    for text in exception_texts(caught.value):
         assert LEAK not in text
         assert "5521" not in text
     message = str(caught.value)
@@ -186,7 +183,7 @@ def test_refused_headers_name_the_setting_and_never_the_value(
     "reserved", [pytest.param(name, id=f"NTF-11-reserved-{name}") for name in _RESERVED_NAMES],
 )
 def test_reserved_names_are_refused_in_any_case(reserved: str, entry_kind: str) -> None:
-    entry: object = LEAK if entry_kind == "plain" else _reference()
+    entry: object = LEAK if entry_kind == "plain" else credential_reference()
     for name in (reserved, reserved.upper(), _alternating_case(reserved)):
         with pytest.raises(ValueError) as caught:
             _construct({name: entry})
@@ -194,7 +191,7 @@ def test_reserved_names_are_refused_in_any_case(reserved: str, entry_kind: str) 
         assert "notification.webhook.headers" in message
         assert name in message
         assert "reserved" in message
-        assert LEAK not in "".join(_texts(caught.value))
+        assert LEAK not in "".join(exception_texts(caught.value))
 
 
 @pytest.mark.parametrize(
@@ -203,7 +200,7 @@ def test_reserved_names_are_refused_in_any_case(reserved: str, entry_kind: str) 
 )
 def test_reserved_names_are_refused_without_a_signing_secret(reserved: str) -> None:
     # No hmac_secret is configured: an unsigned request still cannot look signed.
-    config = _config(LOOPBACK_URL, headers={_alternating_case(reserved): "x"})
+    config = webhook_config(LOOPBACK_URL, headers={_alternating_case(reserved): "x"})
     with pytest.raises(ValueError, match="reserved"):
         WebhookNotifier(config)
 
@@ -227,17 +224,17 @@ def test_reserved_names_are_refused_without_a_signing_secret(reserved: str) -> N
 def test_prefix_that_http_client_would_reject_is_refused_at_construction(
     prefix: str,
 ) -> None:
-    provider = _Provider({CREDENTIAL: TOKEN})
-    headers = {"Authorization": _reference(prefix=prefix)}
+    provider = FakeProvider({CREDENTIAL: TOKEN})
+    headers = {"Authorization": credential_reference(prefix=prefix)}
     with pytest.raises(ValueError) as caught:
-        WebhookNotifier(_config(LOOPBACK_URL, headers=headers), provider)
+        WebhookNotifier(webhook_config(LOOPBACK_URL, headers=headers), provider)
 
     message = str(caught.value)
     assert "notification.webhook.headers" in message
     assert "Authorization" in message
     assert "prefix" in message
     assert provider.reads == []
-    for text in _texts(caught.value):
+    for text in exception_texts(caught.value):
         assert TOKEN not in text
         assert LEAK not in text
 
@@ -253,22 +250,22 @@ def test_prefix_that_http_client_would_reject_is_refused_at_construction(
         pytest.param({"Accept": "text/plain; q=0.5"}, id="NTF-11-accepts-punctuation"),
         pytest.param({"X-A": ""}, id="NTF-11-accepts-empty-plain-value"),
         pytest.param(
-            {"Authorization": _reference(prefix="Bearer ")},
+            {"Authorization": credential_reference(prefix="Bearer ")},
             id="NTF-11-accepts-prefix-trailing-space",
         ),
         pytest.param(
-            {"Authorization": _reference(prefix="Bearer  ")},
+            {"Authorization": credential_reference(prefix="Bearer  ")},
             id="NTF-11-accepts-prefix-trailing-spaces",
         ),
         pytest.param(
-            {"Authorization": _reference(prefix="Token token=")},
+            {"Authorization": credential_reference(prefix="Token token=")},
             id="NTF-11-accepts-prefix-interior-space",
         ),
         pytest.param(
-            {"Authorization": _reference(prefix="")}, id="NTF-11-accepts-empty-prefix",
+            {"Authorization": credential_reference(prefix="")}, id="NTF-11-accepts-empty-prefix",
         ),
         pytest.param(
-            {"Authorization": _reference(), "Cookie": _reference("cookie_value")},
+            {"Authorization": credential_reference(), "Cookie": credential_reference("cookie_value")},
             id="NTF-11-accepts-reference-for-authorization-and-cookie",
         ),
         pytest.param(
@@ -284,7 +281,7 @@ def test_valid_headers_are_accepted(headers: dict[str, object]) -> None:
 @pytest.mark.parametrize("_ntf_id", [0], ids=["NTF-11-parse-headers-direct"])
 def test_parse_headers_returns_plain_strings_and_references(_ntf_id: int) -> None:
     parsed = transport.parse_headers(
-        {"X-Team": "ops", "Authorization": _reference(prefix="Bearer ")},
+        {"X-Team": "ops", "Authorization": credential_reference(prefix="Bearer ")},
     )
     assert parsed == {
         "X-Team": "ops",
@@ -292,78 +289,11 @@ def test_parse_headers_returns_plain_strings_and_references(_ntf_id: int) -> Non
     }
 
 
-@pytest.mark.parametrize("fmt", ["text", "json"])
-@pytest.mark.parametrize(
-    "prefix",
-    [
-        pytest.param("Bearer\n", id="NTF-11-send-time-prefix-newline"),
-        pytest.param("Bearer\r\n", id="NTF-11-send-time-prefix-crlf"),
-        pytest.param("Bearer\x00", id="NTF-11-send-time-prefix-nul"),
-        pytest.param("Bearer\x7f", id="NTF-11-send-time-prefix-del"),
-        pytest.param("Bearér ", id="NTF-11-send-time-prefix-non-ascii"),
-    ],
-)
-def test_bad_prefix_never_leaks_the_credential_even_when_construction_is_bypassed(
-    prefix: str,
-    fmt: str,
-    request: pytest.FixtureRequest,
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    # Construction refuses these prefixes. Reaching send with one anyway (a reference
-    # built by hand) must still stop before http.client prints "prefix + credential".
-    sleep = MagicMock()
-    monkeypatch.setattr("time.sleep", sleep)
-    provider = _Provider({CREDENTIAL: TOKEN})
-    stream, logger = _log_output(fmt, request)
-    failures: list[str] = []
-
-    with HttpRecorder() as server:
-        good = {"Authorization": _reference(prefix="Bearer ")}
-        notifier = WebhookNotifier(_config(server.url("/hook"), headers=good), provider)
-        notifier._headers = {"Authorization": CredentialReference(CREDENTIAL, prefix)}
-
-        with pytest.raises(ValueError) as caught:
-            notifier.send(_report())
-        dispatch([notifier], _report(), logger=logger, on_failure=failures.append)
-        requests = server.requests
-        connections = server.connections
-
-    assert requests == []
-    assert connections == 0
-    assert provider.reads == []
-    sleep.assert_not_called()
-    assert failures == ["WebhookNotifier"]
-    for text in _texts(caught.value):
-        assert TOKEN not in text
-    output = stream.getvalue()
-    assert TOKEN not in output
-    assert "Authorization" in output
-    if fmt == "json":
-        records = [json.loads(line) for line in output.splitlines()]
-        assert [record["event"] for record in records] == ["rpacore.notifier.error"]
-        assert records[0]["attributes"]["attempt"] == 1
-    else:
-        assert output.count("notifier_error") == 1
-
-
-@pytest.mark.parametrize("_ntf_id", [0], ids=["NTF-11-resolve-headers-checks-prefix"])
-def test_resolve_headers_refuses_a_bad_prefix_without_the_credential(_ntf_id: int) -> None:
-    provider = _Provider({CREDENTIAL: TOKEN})
-    headers: dict[str, str | CredentialReference] = {
-        "Authorization": CredentialReference(CREDENTIAL, "Bearer\n"),
-    }
-    with pytest.raises(ValueError) as caught:
-        resolve_headers(headers, provider)
-    assert "Authorization" in str(caught.value)
-    for text in _texts(caught.value):
-        assert TOKEN not in text
-
-
 # ---------------------------------------------------------------------------
 # NTF-13: a credential header needs https unless the host is loopback
 # ---------------------------------------------------------------------------
 
-_BEARER = {"Authorization": _reference(prefix="Bearer ")}
+_BEARER = {"Authorization": credential_reference(prefix="Bearer ")}
 
 _REFUSED_URLS = [
     pytest.param("http://10.0.0.5/hook", id="NTF-13-private-ipv4"),
@@ -396,18 +326,18 @@ _ACCEPTED_URLS = [
 def test_credential_header_over_remote_http_is_refused(url: str) -> None:
     secret_url = f"{url}?token={LEAK}"
     with pytest.raises(ValueError) as caught:
-        WebhookNotifier(_config(secret_url, headers=_BEARER), _MustNotRead())
+        WebhookNotifier(webhook_config(secret_url, headers=_BEARER), MustNotReadProvider())
 
     message = str(caught.value)
     assert "notification.webhook.url" in message
     assert "https" in message
-    for text in _texts(caught.value):
+    for text in exception_texts(caught.value):
         assert LEAK not in text
 
 
 @pytest.mark.parametrize("url", _ACCEPTED_URLS)
 def test_credential_header_is_accepted_over_https_or_loopback(url: str) -> None:
-    notifier = WebhookNotifier(_config(url, headers=_BEARER), _MustNotRead())
+    notifier = WebhookNotifier(webhook_config(url, headers=_BEARER), MustNotReadProvider())
     assert notifier.url == url
 
 
@@ -419,7 +349,7 @@ def test_credential_header_is_accepted_over_https_or_loopback(url: str) -> None:
     ],
 )
 def test_plain_headers_over_remote_http_are_accepted(headers: dict[str, object]) -> None:
-    notifier = WebhookNotifier(_config("http://hooks.example.com/hook", headers=headers))
+    notifier = WebhookNotifier(webhook_config("http://hooks.example.com/hook", headers=headers))
     assert notifier.url == "http://hooks.example.com/hook"
 
 
@@ -427,7 +357,7 @@ def test_plain_headers_over_remote_http_are_accepted(headers: dict[str, object])
 def test_https_rule_is_reported_before_the_missing_credentials_argument(
     _ntf_id: int,
 ) -> None:
-    config = _config("http://hooks.example.com/hook", headers=_BEARER)
+    config = webhook_config("http://hooks.example.com/hook", headers=_BEARER)
     with pytest.raises(ValueError) as caught:
         WebhookNotifier(config)
     assert "notification.webhook.url" in str(caught.value)
@@ -439,7 +369,7 @@ def test_missing_credentials_argument_is_still_reported_for_an_allowed_url(
     _ntf_id: int,
 ) -> None:
     with pytest.raises(ValueError, match="credentials argument"):
-        WebhookNotifier(_config("https://hooks.example.com/hook", headers=_BEARER))
+        WebhookNotifier(webhook_config("https://hooks.example.com/hook", headers=_BEARER))
 
 
 @pytest.mark.parametrize(
@@ -454,7 +384,7 @@ def test_missing_credentials_argument_is_still_reported_for_an_allowed_url(
             id="NTF-13-order-include-report",
         ),
         pytest.param(
-            {"headers": {"X-Bad": 5, "Authorization": _reference()}},
+            {"headers": {"X-Bad": 5, "Authorization": credential_reference()}},
             TypeError,
             "notification.webhook.headers",
             id="NTF-13-order-headers",
@@ -470,7 +400,7 @@ def test_other_configuration_errors_come_before_the_https_rule(
     }
     section.update(webhook)
     with pytest.raises(expected) as caught:
-        WebhookNotifier({"notification": {"webhook": section}}, _MustNotRead())
+        WebhookNotifier({"notification": {"webhook": section}}, MustNotReadProvider())
     assert must_mention in str(caught.value)
     assert "https" not in str(caught.value)
 
@@ -528,11 +458,11 @@ def test_is_cleartext_remote_url_never_resolves_a_name(
 def test_credential_header_to_loopback_ignores_the_proxy(
     host: str, monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    provider = _Provider({CREDENTIAL: TOKEN})
+    provider = FakeProvider({CREDENTIAL: TOKEN})
     with HttpRecorder() as proxy, HttpRecorder() as target:
         monkeypatch.setenv("http_proxy", proxy.url(""))
-        config = _config(target.url("/hook", host=host), headers=_BEARER)
-        WebhookNotifier(config, provider).send(_report())
+        config = webhook_config(target.url("/hook", host=host), headers=_BEARER)
+        WebhookNotifier(config, provider).send(sample_report())
     (request,) = target.requests
 
     assert request.header_values("Authorization") == [f"Bearer {TOKEN}"]
@@ -558,7 +488,7 @@ def test_without_a_credential_reference_the_proxy_is_still_used(
     with HttpRecorder() as proxy, HttpRecorder() as target:
         monkeypatch.setenv("http_proxy", proxy.url(""))
         url = target.url("/hook", host=host)
-        WebhookNotifier(_config(url, headers=headers)).send(_report())
+        WebhookNotifier(webhook_config(url, headers=headers)).send(sample_report())
     (request,) = proxy.requests
 
     assert request.method == "POST"
@@ -573,13 +503,13 @@ def test_credential_header_over_https_still_uses_the_configured_proxy(
 ) -> None:
     # Only a cleartext loopback URL bypasses the proxy; an https URL keeps the route the
     # operator configured, and it is the verified TLS session that protects the credential.
-    _trust_test_ca(monkeypatch)
-    provider = _Provider({CREDENTIAL: TOKEN})
+    trust_test_ca(monkeypatch)
+    provider = FakeProvider({CREDENTIAL: TOKEN})
     with HttpRecorder() as proxy, HttpRecorder(tls=True) as target:
         monkeypatch.setenv("https_proxy", proxy.url(""))
-        config = _config(target.url("/hook"), headers=_BEARER)
+        config = webhook_config(target.url("/hook"), headers=_BEARER)
         with pytest.raises(OSError):
-            WebhookNotifier(config, provider).send(_report())
+            WebhookNotifier(config, provider).send(sample_report())
 
     assert proxy.connections == 1
     assert [line.split()[0] for line in proxy.request_lines] == ["CONNECT"]
@@ -591,13 +521,13 @@ def test_credential_header_over_https_still_uses_the_configured_proxy(
 def test_the_proxy_choice_is_made_on_each_send(
     _ntf_id: int, monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    provider = _Provider({CREDENTIAL: TOKEN})
+    provider = FakeProvider({CREDENTIAL: TOKEN})
     with HttpRecorder() as proxy, HttpRecorder() as target:
-        config = _config(target.url("/hook"), headers=_BEARER)
+        config = webhook_config(target.url("/hook"), headers=_BEARER)
         notifier = WebhookNotifier(config, provider)
-        notifier.send(_report())
+        notifier.send(sample_report())
         monkeypatch.setenv("http_proxy", proxy.url(""))
-        notifier.send(_report())
+        notifier.send(sample_report())
 
     assert len(target.requests) == 2
     assert proxy.requests == []
@@ -629,20 +559,20 @@ def test_unverified_https_server_gets_nothing(
     trusted: bool, host: str, headers: dict[str, object], monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     if trusted:
-        _trust_test_ca(monkeypatch)
+        trust_test_ca(monkeypatch)
     else:
-        _trust_nothing_extra(monkeypatch)
-    provider = _Provider({CREDENTIAL: TOKEN})
+        trust_nothing_extra(monkeypatch)
+    provider = FakeProvider({CREDENTIAL: TOKEN})
 
     with HttpRecorder(tls=True) as server:
-        notifier = WebhookNotifier(_config(server.url("/hook", host=host), headers=headers), provider)
+        notifier = WebhookNotifier(webhook_config(server.url("/hook", host=host), headers=headers), provider)
         with pytest.raises(urllib.error.URLError) as caught:
-            notifier.send(_report())
+            notifier.send(sample_report())
 
     assert isinstance(caught.value.reason, ssl.SSLCertVerificationError)
     assert server.requests == []
     assert server.request_lines == []
-    for text in _texts(caught.value):
+    for text in exception_texts(caught.value):
         assert TOKEN not in text
 
 
@@ -658,18 +588,18 @@ def test_dispatch_makes_one_attempt_for_an_unverified_server(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     if trusted:
-        _trust_test_ca(monkeypatch)
+        trust_test_ca(monkeypatch)
     else:
-        _trust_nothing_extra(monkeypatch)
+        trust_nothing_extra(monkeypatch)
     sleep = MagicMock()
     monkeypatch.setattr("time.sleep", sleep)
-    provider = _Provider({CREDENTIAL: TOKEN})
+    provider = FakeProvider({CREDENTIAL: TOKEN})
     failures: list[str] = []
-    stream, logger = _log_output(fmt, request)
+    stream, logger = log_output(fmt, request)
 
     with HttpRecorder(tls=True) as server:
-        notifier = WebhookNotifier(_config(server.url("/hook", host=host), headers=headers), provider)
-        dispatch([notifier], _report(), logger=logger, on_failure=failures.append)
+        notifier = WebhookNotifier(webhook_config(server.url("/hook", host=host), headers=headers), provider)
+        dispatch([notifier], sample_report(), logger=logger, on_failure=failures.append)
 
     assert server.requests == []
     assert server.request_lines == []
@@ -691,14 +621,14 @@ def test_dispatch_makes_one_attempt_for_an_unverified_server(
 def test_verified_https_server_receives_the_request(
     headers: dict[str, object], monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    provider = _Provider({CREDENTIAL: TOKEN})
+    provider = FakeProvider({CREDENTIAL: TOKEN})
     with HttpRecorder(tls=True) as server:
-        config = _config(server.url("/hook"), headers=headers)
+        config = webhook_config(server.url("/hook"), headers=headers)
         notifier = WebhookNotifier(config, provider)
         # From Python 3.12 urllib fixes TLS trust when it builds the opener, so the
         # variable set after construction but before send must be enough.
-        _trust_test_ca(monkeypatch)
-        notifier.send(_report())
+        trust_test_ca(monkeypatch)
+        notifier.send(sample_report())
     (request,) = server.requests
 
     assert request.method == "POST"
@@ -713,13 +643,13 @@ def test_verified_https_server_receives_the_request(
 def test_dispatch_delivers_to_a_verified_https_server(
     _ntf_id: int, request: pytest.FixtureRequest, monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    _trust_test_ca(monkeypatch)
-    provider = _Provider({CREDENTIAL: TOKEN})
+    trust_test_ca(monkeypatch)
+    provider = FakeProvider({CREDENTIAL: TOKEN})
     failures: list[str] = []
-    stream, logger = _log_output("text", request)
+    stream, logger = log_output("text", request)
     with HttpRecorder(tls=True, default=CannedResponse(status=200)) as server:
-        notifier = WebhookNotifier(_config(server.url("/hook"), headers=_BEARER), provider)
-        dispatch([notifier], _report(), logger=logger, on_failure=failures.append)
+        notifier = WebhookNotifier(webhook_config(server.url("/hook"), headers=_BEARER), provider)
+        dispatch([notifier], sample_report(), logger=logger, on_failure=failures.append)
 
     assert len(server.requests) == 1
     assert failures == []

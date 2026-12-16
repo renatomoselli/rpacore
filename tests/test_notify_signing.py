@@ -4,8 +4,7 @@ Covers NTF-19, NTF-20, NTF-21 and NTF-22 of P10-175, plus the parts of NTF-12,
 NTF-13 and NTF-14 that a signing secret touches. Each case carries its
 requirement ID, with the hyphen, in the pytest parameter id. The expected
 signatures are computed here with ``hmac`` and ``base64`` directly, never with
-the code under test, and shared helpers come from
-``tests.test_notify_transports``.
+the code under test, and shared builders come from ``tests.notify_helpers``.
 """
 
 from __future__ import annotations
@@ -30,17 +29,23 @@ from rpacore.logger import configure_logger
 from rpacore.status import Status
 from rpacore.notify import WebhookNotifier, build_notifiers, dispatch
 from tests.notify_servers import CannedResponse, HttpRecorder, RecordedRequest
-from tests.notify_helpers import _MustNotRead, _Provider, _texts, clear_proxy_environment
-from tests.test_notify_transports import (
+from tests.notify_helpers import (
     CREDENTIAL,
+    SIGNING,
     TOKEN,
-    _config,
-    _make_report,
-    _reference,
-    _report,
+    FakeProvider,
+    MustNotReadProvider,
+    clear_proxy_environment,
+    credential_reference,
+    exception_texts,
+    sample_report,
+    signed_webhook_config,
+    signing_key_text,
+    signing_secret_text,
+    webhook_config,
 )
+from tests.test_notify import _make_report
 
-SIGNING = "signing_secret"
 HMAC_SETTING = "notification.webhook.hmac_secret"
 ID_PATTERN = re.compile(r"msg_[0-9a-f]{32}")
 
@@ -48,21 +53,6 @@ ID_PATTERN = re.compile(r"msg_[0-9a-f]{32}")
 @pytest.fixture(autouse=True)
 def _no_proxy_environment(monkeypatch: pytest.MonkeyPatch) -> None:
     clear_proxy_environment(monkeypatch)
-
-
-def _key_text(size: int, *, padded: bool = True) -> str:
-    """Standard base64 of ``size`` deterministic bytes."""
-    raw = bytes((index * 11 + 5) % 256 for index in range(size))
-    text = base64.b64encode(raw).decode("ascii")
-    return text if padded else text.rstrip("=")
-
-
-def _secret(size: int = 32, *, padded: bool = True) -> str:
-    return "whsec_" + _key_text(size, padded=padded)
-
-
-def _signed_config(url: str, **webhook: object) -> dict[str, object]:
-    return _config(url, hmac_secret={"credential": SIGNING}, **webhook)
 
 
 def _independent_signature(secret: str, msg_id: str, timestamp: str, body: bytes) -> str:
@@ -117,11 +107,11 @@ def _leakable(secret: str, fragments: list[str]) -> list[str]:
 def test_signature_matches_headers_and_raw_body_received(
     options: dict[str, object], reference: str,
 ) -> None:
-    secret = _secret()
-    provider = _Provider({SIGNING: secret})
+    secret = signing_secret_text()
+    provider = FakeProvider({SIGNING: secret})
     report = _make_report(reference=reference)
     with HttpRecorder() as server:
-        WebhookNotifier(_signed_config(server.url("/hook"), **options), provider).send(report)
+        WebhookNotifier(signed_webhook_config(server.url("/hook"), **options), provider).send(report)
         (request,) = server.requests
 
     msg_id, _ = _assert_signed_correctly(request, secret)
@@ -131,7 +121,7 @@ def test_signature_matches_headers_and_raw_body_received(
     assert provider.reads == [SIGNING]
     raw = "\n".join(f"{name}: {value}" for name, value in request.headers).encode("utf-8")
     assert secret.encode("ascii") not in raw + request.body
-    assert _key_text(32).encode("ascii") not in raw + request.body
+    assert signing_key_text(32).encode("ascii") not in raw + request.body
 
 
 @pytest.mark.parametrize("_ntf_id", [0], ids=["NTF-19-published-vector"])
@@ -155,7 +145,7 @@ def test_standard_webhooks_published_vector(_ntf_id: int) -> None:
 @pytest.mark.parametrize("_ntf_id", [0], ids=["NTF-19-non-ascii-bytes"])
 def test_signature_covers_raw_utf8_bytes(_ntf_id: int) -> None:
     body = "café € ☃".encode("utf-8")
-    secret = _secret(40)
+    secret = signing_secret_text(40)
     headers = transport.signature_headers(secret, SIGNING, "msg_x", body, 1700000000)
     assert headers["webhook-signature"] == _independent_signature(
         secret, "msg_x", "1700000000", body,
@@ -164,7 +154,7 @@ def test_signature_covers_raw_utf8_bytes(_ntf_id: int) -> None:
 
 @pytest.mark.parametrize("_ntf_id", [0], ids=["NTF-19-function-shape"])
 def test_signature_headers_returns_exactly_the_three_headers(_ntf_id: int) -> None:
-    headers = transport.signature_headers(_secret(), SIGNING, "msg_abc", b"{}", 1700000123)
+    headers = transport.signature_headers(signing_secret_text(), SIGNING, "msg_abc", b"{}", 1700000123)
     assert list(headers) == ["webhook-id", "webhook-timestamp", "webhook-signature"]
     assert headers["webhook-id"] == "msg_abc"
     assert headers["webhook-timestamp"] == "1700000123"
@@ -174,13 +164,13 @@ def test_signature_headers_returns_exactly_the_three_headers(_ntf_id: int) -> No
 
 @pytest.mark.parametrize("_ntf_id", [0], ids=["NTF-19-rotation"])
 def test_signing_secret_is_read_again_on_each_send(_ntf_id: int) -> None:
-    first, second = _secret(24), _secret(48)
-    provider = _Provider({SIGNING: first})
+    first, second = signing_secret_text(24), signing_secret_text(48)
+    provider = FakeProvider({SIGNING: first})
     with HttpRecorder() as server:
-        notifier = WebhookNotifier(_signed_config(server.url()), provider)
-        notifier.send(_report())
+        notifier = WebhookNotifier(signed_webhook_config(server.url()), provider)
+        notifier.send(sample_report())
         provider.values[SIGNING] = second
-        notifier.send(_report())
+        notifier.send(sample_report())
         one, two = server.requests
 
     _assert_signed_correctly(one, first)
@@ -191,21 +181,21 @@ def test_signing_secret_is_read_again_on_each_send(_ntf_id: int) -> None:
 @pytest.mark.parametrize("_ntf_id", [0], ids=["NTF-19-without-hmac-secret-unsigned"])
 def test_no_signature_headers_without_hmac_secret(_ntf_id: int) -> None:
     with HttpRecorder() as server:
-        WebhookNotifier(_config(server.url())).send(_report())
+        WebhookNotifier(webhook_config(server.url())).send(sample_report())
         (request,) = server.requests
     assert not [name for name in request.header_names if name.lower().startswith("webhook-")]
 
 
 @pytest.mark.parametrize("_ntf_id", [0], ids=["NTF-19-with-credential-header"])
 def test_signature_and_credential_header_travel_together(_ntf_id: int) -> None:
-    secret = _secret()
-    provider = _Provider({SIGNING: secret, CREDENTIAL: TOKEN})
+    secret = signing_secret_text()
+    provider = FakeProvider({SIGNING: secret, CREDENTIAL: TOKEN})
     with HttpRecorder() as server:
-        config = _signed_config(
+        config = signed_webhook_config(
             server.url("/hook"),
-            headers={"Authorization": _reference(prefix="Bearer "), "X-Team": "ops"},
+            headers={"Authorization": credential_reference(prefix="Bearer "), "X-Team": "ops"},
         )
-        WebhookNotifier(config, provider).send(_report())
+        WebhookNotifier(config, provider).send(sample_report())
         (request,) = server.requests
 
     _assert_signed_correctly(request, secret)
@@ -216,12 +206,12 @@ def test_signature_and_credential_header_travel_together(_ntf_id: int) -> None:
 
 @pytest.mark.parametrize("_ntf_id", [0], ids=["NTF-19-build-notifiers"])
 def test_build_notifiers_passes_its_provider_for_the_signing_secret(_ntf_id: int) -> None:
-    secret = _secret()
-    provider = _Provider({SIGNING: secret})
+    secret = signing_secret_text()
+    provider = FakeProvider({SIGNING: secret})
     with HttpRecorder() as server:
-        (notifier,) = build_notifiers(_signed_config(server.url("/hook")), provider)
+        (notifier,) = build_notifiers(signed_webhook_config(server.url("/hook")), provider)
         assert provider.reads == []
-        notifier.send(_report())
+        notifier.send(sample_report())
         (request,) = server.requests
     _assert_signed_correctly(request, secret)
 
@@ -251,7 +241,7 @@ def test_message_id_comes_from_the_body(_ntf_id: int) -> None:
 )
 def test_signed_webhook_does_not_need_https(url: str) -> None:
     # The signing secret is never sent, so a cleartext URL does not expose it.
-    notifier = WebhookNotifier(_signed_config(url), _MustNotRead())
+    notifier = WebhookNotifier(signed_webhook_config(url), MustNotReadProvider())
     assert notifier.url == url
 
 
@@ -261,12 +251,12 @@ def test_signed_loopback_webhook_still_uses_the_configured_proxy(
 ) -> None:
     # Spec answer Q9: adding a signature does not change the route. NO_PROXY is
     # the operator's control, and an unsigned webhook already goes through it.
-    secret = _secret()
-    provider = _Provider({SIGNING: secret})
+    secret = signing_secret_text()
+    provider = FakeProvider({SIGNING: secret})
     with HttpRecorder() as proxy, HttpRecorder() as target:
         monkeypatch.setenv("http_proxy", proxy.url(""))
         url = target.url("/hook")
-        WebhookNotifier(_signed_config(url), provider).send(_report())
+        WebhookNotifier(signed_webhook_config(url), provider).send(sample_report())
         (request,) = proxy.requests
 
     assert request.method == "POST"
@@ -318,16 +308,16 @@ def test_retries_keep_one_id_and_take_three_timestamps(
     fmt: str, monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     clock, sleep = _patch_clock(monkeypatch)
-    secret = _secret()
-    provider = _Provider({SIGNING: secret})
+    secret = signing_secret_text()
+    provider = FakeProvider({SIGNING: secret})
     failures: list[str] = []
     stream = StringIO()
     logger = configure_logger(name=f"rpacore.test.ntf20.{fmt}", fmt=fmt, stream=stream)
 
     with HttpRecorder() as server:
         _answer_in_order(server, [503, 503, 200], monkeypatch)
-        notifier = WebhookNotifier(_signed_config(server.url("/hook")), provider)
-        dispatch([notifier], _report(), logger=logger, on_failure=failures.append)
+        notifier = WebhookNotifier(signed_webhook_config(server.url("/hook")), provider)
+        dispatch([notifier], sample_report(), logger=logger, on_failure=failures.append)
         requests = server.requests
 
     assert len(requests) == 3
@@ -347,11 +337,11 @@ def test_retries_keep_one_id_and_take_three_timestamps(
 def test_timestamp_is_whole_unix_seconds(_ntf_id: int, monkeypatch: pytest.MonkeyPatch) -> None:
     # 1700000000.9 truncates to 1700000000; rounding would give ...001.
     _patch_clock(monkeypatch)
-    secret = _secret()
+    secret = signing_secret_text()
     with HttpRecorder() as server:
         WebhookNotifier(
-            _signed_config(server.url()), _Provider({SIGNING: secret}),
-        ).send(_report())
+            signed_webhook_config(server.url()), FakeProvider({SIGNING: secret}),
+        ).send(sample_report())
         (request,) = server.requests
     assert _only(request, "webhook-timestamp") == "1700000000"
     _assert_signed_correctly(request, secret)
@@ -359,10 +349,10 @@ def test_timestamp_is_whole_unix_seconds(_ntf_id: int, monkeypatch: pytest.Monke
 
 @pytest.mark.parametrize("_ntf_id", [0], ids=["NTF-20-different-reports"])
 def test_different_reports_get_different_ids(_ntf_id: int) -> None:
-    secret = _secret()
-    provider = _Provider({SIGNING: secret})
+    secret = signing_secret_text()
+    provider = FakeProvider({SIGNING: secret})
     with HttpRecorder() as server:
-        notifier = WebhookNotifier(_signed_config(server.url()), provider)
+        notifier = WebhookNotifier(signed_webhook_config(server.url()), provider)
         notifier.send(_make_report(reference="ref-one"))
         notifier.send(_make_report(reference="ref-two"))
         notifier.send(_make_report(reference="ref-one"))
@@ -375,10 +365,10 @@ def test_different_reports_get_different_ids(_ntf_id: int) -> None:
 
 @pytest.mark.parametrize("_ntf_id", [0], ids=["NTF-20-id-follows-the-body-not-the-reference"])
 def test_reports_with_one_reference_but_different_bodies_get_different_ids(_ntf_id: int) -> None:
-    secret = _secret()
-    provider = _Provider({SIGNING: secret})
+    secret = signing_secret_text()
+    provider = FakeProvider({SIGNING: secret})
     with HttpRecorder() as server:
-        notifier = WebhookNotifier(_signed_config(server.url()), provider)
+        notifier = WebhookNotifier(signed_webhook_config(server.url()), provider)
         notifier.send(_make_report(reference="ref-one", status=Status.SUCCESSFUL))
         notifier.send(_make_report(reference="ref-one", status=Status.FAILED))
         first, second = server.requests
@@ -391,7 +381,7 @@ def test_reports_with_one_reference_but_different_bodies_get_different_ids(_ntf_
 # NTF-21: an unusable secret stops the send before a connection
 # ---------------------------------------------------------------------------
 
-_GOOD_TEXT = _key_text(32)
+_GOOD_TEXT = signing_key_text(32)
 _EXPECTED_FORM = ("whsec_", "24 to 64 bytes")
 
 
@@ -404,9 +394,9 @@ _REFUSED_SECRETS = [
     _refused("whsec-" + _GOOD_TEXT, [_GOOD_TEXT], "wrong-prefix"),
     _refused("whsec_", [], "empty-key"),
     _refused("", [], "empty"),
-    _refused(_secret() + "\n", [_GOOD_TEXT], "trailing-newline"),
-    _refused(_secret() + "\r\n", [_GOOD_TEXT], "trailing-crlf"),
-    _refused(_secret() + " ", [_GOOD_TEXT], "trailing-space"),
+    _refused(signing_secret_text() + "\n", [_GOOD_TEXT], "trailing-newline"),
+    _refused(signing_secret_text() + "\r\n", [_GOOD_TEXT], "trailing-crlf"),
+    _refused(signing_secret_text() + " ", [_GOOD_TEXT], "trailing-space"),
     _refused("whsec_ " + _GOOD_TEXT, [_GOOD_TEXT], "leading-space"),
     _refused(
         "whsec_" + _GOOD_TEXT[:8] + "-_*!" + _GOOD_TEXT[8:],
@@ -424,21 +414,21 @@ _REFUSED_SECRETS = [
         "non-ascii",
     ),
     _refused("whsec_" + _GOOD_TEXT + "A", [_GOOD_TEXT], "impossible-length"),
-    _refused(_secret(64) + "=", [_key_text(64)], "excess-padding"),
-    _refused(_secret(24) + "=", [_key_text(24)], "excess-padding-24"),
-    _refused(_secret(24) + "==", [_key_text(24)], "excess-padding-24-twice"),
-    _refused(_secret(64)[:-1], [_key_text(64)[:-1]], "short-padding"),
-    _refused(_secret(23), [_key_text(23)], "23-bytes-padded"),
-    _refused(_secret(23, padded=False), [_key_text(23, padded=False)], "23-bytes-unpadded"),
-    _refused(_secret(65), [_key_text(65)], "65-bytes-padded"),
-    _refused(_secret(65, padded=False), [_key_text(65, padded=False)], "65-bytes-unpadded"),
-    _refused(_secret(1), [_key_text(1)], "1-byte"),
+    _refused(signing_secret_text(64) + "=", [signing_key_text(64)], "excess-padding"),
+    _refused(signing_secret_text(24) + "=", [signing_key_text(24)], "excess-padding-24"),
+    _refused(signing_secret_text(24) + "==", [signing_key_text(24)], "excess-padding-24-twice"),
+    _refused(signing_secret_text(64)[:-1], [signing_key_text(64)[:-1]], "short-padding"),
+    _refused(signing_secret_text(23), [signing_key_text(23)], "23-bytes-padded"),
+    _refused(signing_secret_text(23, padded=False), [signing_key_text(23, padded=False)], "23-bytes-unpadded"),
+    _refused(signing_secret_text(65), [signing_key_text(65)], "65-bytes-padded"),
+    _refused(signing_secret_text(65, padded=False), [signing_key_text(65, padded=False)], "65-bytes-unpadded"),
+    _refused(signing_secret_text(1), [signing_key_text(1)], "1-byte"),
 ]
 
 _UNUSABLE_VALUES = [
     pytest.param("missing", None, CredentialNotFoundError, id="NTF-21-missing"),
     pytest.param("none", None, TypeError, id="NTF-21-none"),
-    pytest.param("bytes", _secret().encode("ascii"), TypeError, id="NTF-21-bytes"),
+    pytest.param("bytes", signing_secret_text().encode("ascii"), TypeError, id="NTF-21-bytes"),
     pytest.param("integer", 5521, TypeError, id="NTF-21-integer"),
 ]
 
@@ -459,11 +449,11 @@ def test_malformed_secret_raises_before_any_connection(
     secret: str, fragments: list[str], monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     opened = _spy_open(monkeypatch)
-    provider = _Provider({SIGNING: secret})
+    provider = FakeProvider({SIGNING: secret})
     with HttpRecorder() as server:
-        notifier = WebhookNotifier(_signed_config(server.url("/hook")), provider)
+        notifier = WebhookNotifier(signed_webhook_config(server.url("/hook")), provider)
         with pytest.raises(ValueError) as caught:
-            notifier.send(_report())
+            notifier.send(sample_report())
         requests, connections = server.requests, server.connections
 
     assert opened == []
@@ -473,7 +463,7 @@ def test_malformed_secret_raises_before_any_connection(
     assert SIGNING in message
     for expected in _EXPECTED_FORM:
         assert expected in message
-    texts = _texts(caught.value)
+    texts = exception_texts(caught.value)
     for leaked in _leakable(secret, fragments):
         assert all(leaked not in text for text in texts)
     assert all("é" not in text for text in texts)
@@ -486,18 +476,18 @@ def test_unusable_secret_value_raises_before_any_connection(
     opened = _spy_open(monkeypatch)
     values = {} if case == "missing" else {SIGNING: value}
     with HttpRecorder() as server:
-        notifier = WebhookNotifier(_signed_config(server.url("/hook")), _Provider(values))
+        notifier = WebhookNotifier(signed_webhook_config(server.url("/hook")), FakeProvider(values))
         with pytest.raises(expected) as caught:
-            notifier.send(_report())
+            notifier.send(sample_report())
         requests, connections = server.requests, server.connections
 
     assert opened == []
     assert requests == []
     assert connections == 0
     assert SIGNING in str(caught.value)
-    texts = _texts(caught.value)
+    texts = exception_texts(caught.value)
     for text in texts:
-        assert _key_text(32) not in text
+        assert signing_key_text(32) not in text
         assert "5521" not in text
 
 
@@ -508,15 +498,15 @@ def test_dispatch_makes_one_attempt_for_a_malformed_secret(
 ) -> None:
     sleep = MagicMock()
     monkeypatch.setattr("time.sleep", sleep)
-    provider = _Provider({SIGNING: secret})
+    provider = FakeProvider({SIGNING: secret})
     failures: list[str] = []
     stream = StringIO()
     name = f"rpacore.test.ntf21.{abs(hash((secret, fmt)))}"
     logger = configure_logger(name=name, fmt=fmt, stream=stream)
 
     with HttpRecorder() as server:
-        notifier = WebhookNotifier(_signed_config(server.url("/hook")), provider)
-        dispatch([notifier], _report(), logger=logger, on_failure=failures.append)
+        notifier = WebhookNotifier(signed_webhook_config(server.url("/hook")), provider)
+        dispatch([notifier], sample_report(), logger=logger, on_failure=failures.append)
         requests, connections = server.requests, server.connections
 
     assert requests == []
@@ -544,21 +534,21 @@ def test_dispatch_makes_one_attempt_for_an_unusable_secret_value(
     sleep = MagicMock()
     monkeypatch.setattr("time.sleep", sleep)
     values = {} if case == "missing" else {SIGNING: value}
-    provider = _Provider(values)
+    provider = FakeProvider(values)
     failures: list[str] = []
     stream = StringIO()
     logger = configure_logger(name=f"rpacore.test.ntf21.value.{case}", fmt="json", stream=stream)
 
     with HttpRecorder() as server:
-        notifier = WebhookNotifier(_signed_config(server.url("/hook")), provider)
-        dispatch([notifier], _report(), logger=logger, on_failure=failures.append)
+        notifier = WebhookNotifier(signed_webhook_config(server.url("/hook")), provider)
+        dispatch([notifier], sample_report(), logger=logger, on_failure=failures.append)
         requests = server.requests
 
     assert requests == []
     assert provider.reads == [SIGNING]
     sleep.assert_not_called()
     assert failures == ["WebhookNotifier"]
-    assert _key_text(32) not in stream.getvalue()
+    assert signing_key_text(32) not in stream.getvalue()
 
 
 @pytest.mark.parametrize(
@@ -572,11 +562,11 @@ def test_dispatch_makes_one_attempt_for_an_unusable_secret_value(
     ],
 )
 def test_boundary_secret_sizes_are_accepted(padded: bool, size: int) -> None:
-    secret = _secret(size, padded=padded)
+    secret = signing_secret_text(size, padded=padded)
     with HttpRecorder() as server:
         WebhookNotifier(
-            _signed_config(server.url()), _Provider({SIGNING: secret}),
-        ).send(_report())
+            signed_webhook_config(server.url()), FakeProvider({SIGNING: secret}),
+        ).send(sample_report())
         (request,) = server.requests
     # The recomputation decodes with the padding restored, as a verifier would.
     key = base64.b64decode(secret.removeprefix("whsec_") + "=" * (-len(secret[6:]) % 4))
@@ -590,8 +580,8 @@ def test_boundary_secret_sizes_are_accepted(padded: bool, size: int) -> None:
 
 @pytest.mark.parametrize("_ntf_id", [0], ids=["NTF-21-padding-optional"])
 def test_padded_and_unpadded_secrets_sign_identically(_ntf_id: int) -> None:
-    padded = transport.signature_headers(_secret(64), SIGNING, "msg_a", b"{}", 1700000000)
-    unpadded = transport.signature_headers(_secret(64, padded=False), SIGNING, "msg_a", b"{}", 1700000000)
+    padded = transport.signature_headers(signing_secret_text(64), SIGNING, "msg_a", b"{}", 1700000000)
+    unpadded = transport.signature_headers(signing_secret_text(64, padded=False), SIGNING, "msg_a", b"{}", 1700000000)
     assert padded == unpadded
 
 
@@ -606,38 +596,19 @@ def test_signature_headers_refuses_a_malformed_secret_without_echoing_it(
     for expected in _EXPECTED_FORM:
         assert expected in message
     for leaked in _leakable(secret, fragments):
-        assert all(leaked not in text for text in _texts(caught.value))
+        assert all(leaked not in text for text in exception_texts(caught.value))
     # The decoder's own error is not chained: a verbatim value could ride on it.
     assert caught.value.__cause__ is None
     assert caught.value.__context__ is None
 
 
-@pytest.mark.parametrize(
-    "secret",
-    [
-        pytest.param(None, id="NTF-21-function-none"),
-        pytest.param(b"whsec_" + _GOOD_TEXT.encode("ascii"), id="NTF-21-function-bytes"),
-        pytest.param(bytearray(b"whsec_abc"), id="NTF-21-function-bytearray"),
-        pytest.param(5521, id="NTF-21-function-integer"),
-    ],
-)
-def test_signature_headers_refuses_a_non_string_secret(secret: object) -> None:
-    unchecked: Any = secret
-    with pytest.raises((TypeError, ValueError)) as caught:
-        transport.signature_headers(unchecked, SIGNING, "msg_a", b"{}", 1700000000)
-    assert SIGNING in str(caught.value)
-    for text in _texts(caught.value):
-        assert _GOOD_TEXT not in text
-        assert "5521" not in text
-
-
 @pytest.mark.parametrize("_ntf_id", [0], ids=["NTF-21-header-credential-checked-first"])
 def test_a_bad_header_credential_is_reported_before_the_signing_secret(_ntf_id: int) -> None:
-    provider = _Provider({CREDENTIAL: f"{TOKEN}\n", SIGNING: "not-a-secret"})
+    provider = FakeProvider({CREDENTIAL: f"{TOKEN}\n", SIGNING: "not-a-secret"})
     with HttpRecorder() as server:
-        config = _signed_config(server.url(), headers={"X-Token": _reference()})
+        config = signed_webhook_config(server.url(), headers={"X-Token": credential_reference()})
         with pytest.raises(ValueError, match=CREDENTIAL) as caught:
-            WebhookNotifier(config, provider).send(_report())
+            WebhookNotifier(config, provider).send(sample_report())
         assert server.requests == []
     assert SIGNING not in str(caught.value)
 
@@ -679,18 +650,18 @@ _BAD_REFERENCES = [
 def test_malformed_hmac_secret_is_refused_at_construction(
     value: object, fragments: list[str],
 ) -> None:
-    config = _config("https://hooks.example.com/hook", hmac_secret=value)
+    config = webhook_config("https://hooks.example.com/hook", hmac_secret=value)
     with pytest.raises((TypeError, ValueError)) as caught:
-        WebhookNotifier(config, _MustNotRead())
+        WebhookNotifier(config, MustNotReadProvider())
     assert HMAC_SETTING in str(caught.value)
-    for text in _texts(caught.value):
+    for text in exception_texts(caught.value):
         for fragment in fragments:
             assert fragment not in text
 
 
 @pytest.mark.parametrize("_ntf_id", [0], ids=["NTF-22-valid-reference"])
 def test_valid_hmac_secret_reference_is_accepted(_ntf_id: int) -> None:
-    notifier = WebhookNotifier(_signed_config("https://hooks.example.com/hook"), _MustNotRead())
+    notifier = WebhookNotifier(signed_webhook_config("https://hooks.example.com/hook"), MustNotReadProvider())
     assert isinstance(notifier, WebhookNotifier)
 
 
@@ -698,7 +669,7 @@ def test_valid_hmac_secret_reference_is_accepted(_ntf_id: int) -> None:
 def test_hmac_secret_error_is_reported_before_the_missing_credentials_argument(
     _ntf_id: int,
 ) -> None:
-    config = _config("https://hooks.example.com/hook", hmac_secret={"credential": ""})
+    config = webhook_config("https://hooks.example.com/hook", hmac_secret={"credential": ""})
     with pytest.raises(ValueError) as caught:
         WebhookNotifier(config)
     assert HMAC_SETTING in str(caught.value)
@@ -718,11 +689,11 @@ def test_parse_secret_reference_returns_a_reference_and_names_the_field(_ntf_id:
 
 @pytest.mark.parametrize("_ntf_id", [0], ids=["NTF-22-reserved-names-stay-reserved"])
 def test_signature_header_names_stay_reserved_with_a_secret(_ntf_id: int) -> None:
-    config = _signed_config(
+    config = signed_webhook_config(
         "https://hooks.example.com/hook", headers={"Webhook-Signature": "v1,forged"},
     )
     with pytest.raises(ValueError, match="reserved"):
-        WebhookNotifier(config, _MustNotRead())
+        WebhookNotifier(config, MustNotReadProvider())
 
 
 # ---------------------------------------------------------------------------
@@ -733,7 +704,7 @@ def test_signature_header_names_stay_reserved_with_a_secret(_ntf_id: int) -> Non
 @pytest.mark.parametrize("_ntf_id", [0], ids=["NTF-12-hmac-secret-needs-the-argument"])
 def test_hmac_secret_without_provider_names_the_credentials_argument(_ntf_id: int) -> None:
     with pytest.raises(ValueError) as caught:
-        WebhookNotifier(_signed_config("https://hooks.example.com/hook"))
+        WebhookNotifier(signed_webhook_config("https://hooks.example.com/hook"))
     assert "credentials" in str(caught.value)
     assert "notification.webhook" in str(caught.value)
 
@@ -741,14 +712,14 @@ def test_hmac_secret_without_provider_names_the_credentials_argument(_ntf_id: in
 @pytest.mark.parametrize("_ntf_id", [0], ids=["NTF-12-hmac-secret-explicit-none"])
 def test_hmac_secret_with_none_provider_is_refused(_ntf_id: int) -> None:
     with pytest.raises(ValueError, match="credentials"):
-        WebhookNotifier(_signed_config("https://hooks.example.com/hook"), None)
+        WebhookNotifier(signed_webhook_config("https://hooks.example.com/hook"), None)
 
 
 @pytest.mark.parametrize("_ntf_id", [0], ids=["NTF-12-hmac-secret-checked-last"])
 def test_headers_error_comes_before_the_missing_argument_for_a_signed_webhook(
     _ntf_id: int,
 ) -> None:
-    config = _signed_config("https://hooks.example.com/hook", headers={"X-Bad": 5})
+    config = signed_webhook_config("https://hooks.example.com/hook", headers={"X-Bad": 5})
     with pytest.raises(TypeError) as caught:
         WebhookNotifier(config)
     assert "notification.webhook.headers" in str(caught.value)
@@ -756,18 +727,18 @@ def test_headers_error_comes_before_the_missing_argument_for_a_signed_webhook(
 
 @pytest.mark.parametrize("_ntf_id", [0], ids=["NTF-12-hmac-secret-construction-reads-nothing"])
 def test_constructing_a_signed_webhook_reads_no_credential(_ntf_id: int) -> None:
-    provider = _Provider({SIGNING: _secret()})
-    WebhookNotifier(_signed_config("https://hooks.example.com/hook"), provider)
+    provider = FakeProvider({SIGNING: signing_secret_text()})
+    WebhookNotifier(signed_webhook_config("https://hooks.example.com/hook"), provider)
     assert provider.reads == []
 
 
 @pytest.mark.parametrize("_ntf_id", [0], ids=["NTF-12-hmac-secret-no-resolved-value-kept"])
 def test_signed_notifier_holds_no_resolved_secret(_ntf_id: int) -> None:
-    secret = _secret()
-    provider = _Provider({SIGNING: secret})
+    secret = signing_secret_text()
+    provider = FakeProvider({SIGNING: secret})
     with HttpRecorder() as server:
-        notifier = WebhookNotifier(_signed_config(server.url()), provider)
-        notifier.send(_report())
+        notifier = WebhookNotifier(signed_webhook_config(server.url()), provider)
+        notifier.send(sample_report())
     held = {name: value for name, value in vars(notifier).items() if value is not provider}
     assert secret not in repr(held)
-    assert _key_text(32) not in repr(held)
+    assert signing_key_text(32) not in repr(held)
