@@ -41,6 +41,9 @@ from rpacore.report import (
 )
 
 
+_SECURITY_MODES = ("starttls", "ssl")
+_DEFAULT_SMTP_PORTS = {"starttls": 587, "ssl": 465}
+
 # Tells an absent ``hmac_secret`` from one set to an unusable value such as None.
 _NOT_CONFIGURED: object = object()
 
@@ -62,10 +65,18 @@ class EmailNotifier:
 
     Config section: [notification.email]
       host      (str, required)
-      port      (int, default 587)
+      port      (int, default 587; 465 when security = "ssl")
       from_addr (str, required)
       to_addrs  (list[str] or comma-separated str, required)
       attach_screenshots (bool, default true)
+      security  (str, "starttls" (default) or "ssl": TLS from the first byte)
+      auth      (bool, default true: log in with the smtp_password credential)
+      username  (str, default from_addr: the SMTP login identity; the sender
+                 address and the From header stay from_addr)
+
+    Both TLS modes verify the server certificate and host name before any
+    credential or message is sent; ``starttls`` raises when the server does
+    not offer STARTTLS.
 
     Screenshots referenced in the report are attached as files if they
     exist on disk and attach_screenshots is true. Missing or unreadable
@@ -91,7 +102,15 @@ class EmailNotifier:
         if not host:
             raise value_error("notification.email.host", "non-empty str", host)
 
-        port = cfg.get("port", 587)
+        security = cfg.get("security", "starttls")
+        if not isinstance(security, str):
+            raise type_error("notification.email.security", "str", security)
+        if security not in _SECURITY_MODES:
+            raise value_error(
+                "notification.email.security", "'starttls' or 'ssl'", security
+            )
+
+        port = cfg.get("port", _DEFAULT_SMTP_PORTS[security])
         if isinstance(port, bool) or not isinstance(port, int):
             raise type_error("notification.email.port", "int", port)
 
@@ -127,6 +146,21 @@ class EmailNotifier:
         if timeout <= 0:
             raise value_error("notification.email.timeout", "int > 0", timeout)
 
+        auth = cfg.get("auth", True)
+        if not isinstance(auth, bool):
+            raise type_error("notification.email.auth", "bool", auth)
+
+        # A defaulted username is not checked: a from_addr that smtplib cannot encode
+        # fails at login, as in v0.4.1, instead of blaming a key nobody wrote.
+        username = cfg.get("username", from_addr)
+        if "username" in cfg:
+            if not isinstance(username, str):
+                raise type_error("notification.email.username", "str", username)
+            if not username or not username.isascii():
+                raise value_error(
+                    "notification.email.username", "non-empty ASCII str", username
+                )
+
         attach_screenshots = cfg.get("attach_screenshots", True)
         if not isinstance(attach_screenshots, bool):
             raise type_error(
@@ -139,13 +173,16 @@ class EmailNotifier:
         self.port: int = port
         self.timeout: int = timeout
         self.from_addr: str = from_addr
+        self.security: str = security
+        self.auth: bool = auth
+        self.username: str = username
         self.to_addrs: list[str] = to_addrs
         self.attach_screenshots: bool = attach_screenshots
         self._credentials: CredentialProvider = credentials
 
     def send(self, report: TransactionReport) -> None:
         """Build and send an HTML email with optional screenshot attachments."""
-        password = self._credentials.get("smtp_password")
+        password = self._credentials.get("smtp_password") if self.auth else ""
         report_payload = json.loads(render_json(report))
         transaction = report_payload["transaction"]
         assert isinstance(transaction, dict)
@@ -189,9 +226,22 @@ class EmailNotifier:
                         except OSError:
                             pass
 
-        with smtplib.SMTP(self.host, self.port, timeout=self.timeout) as smtp:
-            smtp.starttls(context=ssl.create_default_context())
-            smtp.login(self.from_addr, password)
+        session: smtplib.SMTP
+        if self.security == "ssl":
+            session = smtplib.SMTP_SSL(
+                self.host,
+                self.port,
+                timeout=self.timeout,
+                context=ssl.create_default_context(),
+            )
+        else:
+            session = smtplib.SMTP(self.host, self.port, timeout=self.timeout)
+        with session as smtp:
+            if self.security == "starttls":
+                # Raises SMTPNotSupportedError when the server does not offer it.
+                smtp.starttls(context=ssl.create_default_context())
+            if self.auth:
+                smtp.login(self.username, password)
             smtp.sendmail(self.from_addr, self.to_addrs, msg.as_string())
 
 

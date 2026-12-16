@@ -1,17 +1,19 @@
 """Local servers for notification transport tests.
 
-Every server binds ``127.0.0.1`` on an ephemeral port, serves from daemon
-threads, records what it receives, and times idle connections out after five
-seconds. Nothing here reaches another host.
+Every server (HTTP or SMTP) binds ``127.0.0.1`` on an ephemeral port, serves
+from daemon threads, records what it receives, and times idle connections out
+after five seconds. Nothing here reaches another host.
 """
 
 from __future__ import annotations
 
+import base64
 import socket
+import socketserver
 import ssl
 import sys
 import threading
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from types import TracebackType
@@ -233,3 +235,279 @@ class HttpRecorder:
 
     def _answer_for(self, path: str) -> CannedResponse:
         return self._responses.get(path.split("?", 1)[0], self._default)
+
+
+# ---------------------------------------------------------------------------
+# SMTP recorder
+# ---------------------------------------------------------------------------
+
+
+@dataclass
+class SmtpSession:
+    """One SMTP connection as the server saw it.
+
+    ``commands`` holds every line the client sent, in order, including the lines
+    that follow ``AUTH`` (a base64 payload, or the LOGIN user name and password)
+    and excluding the message text. Decode AUTH payloads in the test.
+    ``first_bytes`` is what the client sent before the server wrote anything; it
+    is filled only for an implicit-TLS server, where the client must speak first.
+    """
+
+    commands: list[str] = field(default_factory=list)
+    first_bytes: bytes = b""
+    message: bytes = b""
+    tls: bool = False
+
+    @property
+    def verbs(self) -> list[str]:
+        """The upper-case command words, in order, without the AUTH payload lines."""
+        return [line.split(" ", 1)[0].upper() for line in self.commands if line]
+
+    def decoded_auth(self) -> list[str]:
+        """The AUTH payloads, base64-decoded: PLAIN gives ``\\0user\\0password``."""
+        payloads: list[str] = []
+        capture = False
+        for line in self.commands:
+            parts = line.split(" ")
+            if parts[0].upper() == "AUTH":
+                capture = True
+                payloads.extend(
+                    base64.b64decode(part).decode("utf-8") for part in parts[2:]
+                )
+            elif capture and parts[0].upper() not in _SMTP_VERBS:
+                payloads.append(base64.b64decode(line).decode("utf-8"))
+            else:
+                capture = False
+        return payloads
+
+
+_SMTP_VERBS = frozenset({
+    "EHLO", "HELO", "STARTTLS", "AUTH", "MAIL", "RCPT", "DATA", "RSET", "NOOP", "QUIT",
+})
+
+
+class _LineReader:
+    """CRLF line reader over a socket that may later be replaced by a TLS one."""
+
+    def __init__(self, connection: socket.socket) -> None:
+        self._connection = connection
+        self._buffer = b""
+
+    def readline(self) -> bytes | None:
+        while b"\r\n" not in self._buffer:
+            chunk = self._connection.recv(4096)
+            if not chunk:
+                return None
+            self._buffer += chunk
+        line, self._buffer = self._buffer.split(b"\r\n", 1)
+        return line
+
+
+class _SmtpServer(socketserver.ThreadingTCPServer):
+    """Threading server that waits for its connection threads and stays quiet."""
+
+    allow_reuse_address = True
+    daemon_threads = True
+
+    def __init__(self, handler: Any) -> None:
+        super().__init__(("127.0.0.1", 0), handler)
+        self.handler_threads: list[threading.Thread] = []
+
+    def process_request(self, request: Any, client_address: Any) -> None:
+        thread = threading.Thread(
+            target=self.process_request_thread,
+            args=(request, client_address),
+            name="smtp-recorder-connection",
+            daemon=True,
+        )
+        self.handler_threads.append(thread)
+        thread.start()
+
+    def handle_error(self, request: Any, client_address: Any) -> None:
+        error = sys.exc_info()[1]
+        if isinstance(error, OSError):
+            return
+        super().handle_error(request, client_address)
+
+
+class SmtpRecorder:
+    """Small SMTP server that records every command of every session.
+
+    ``offer_starttls`` advertises STARTTLS before the upgrade (a server that
+    withholds it answers 502 to the command). ``implicit_tls`` runs TLS from the
+    first byte. ``offer_auth`` advertises ``AUTH`` with ``auth_mechanisms`` in
+    every EHLO answer, before TLS too, so a client that logs in without TLS has a
+    chance to do it. ``require_auth`` answers ``MAIL`` with 530 until a login
+    succeeded; any login is accepted. TLS uses the test certificate, which names
+    only ``IP:127.0.0.1``. Use as a context manager so the thread stops, and read
+    ``sessions`` and ``connections`` after the block: ``stop`` waits for every
+    connection to finish.
+    """
+
+    host = "127.0.0.1"
+
+    def __init__(
+        self,
+        *,
+        offer_starttls: bool = True,
+        implicit_tls: bool = False,
+        offer_auth: bool = True,
+        auth_mechanisms: tuple[str, ...] = ("PLAIN", "LOGIN"),
+        require_auth: bool = False,
+    ) -> None:
+        self._offer_starttls = offer_starttls
+        self._implicit_tls = implicit_tls
+        self._offer_auth = offer_auth
+        self._auth_mechanisms = auth_mechanisms
+        self._require_auth = require_auth
+        self._lock = threading.Lock()
+        self._sessions: list[SmtpSession] = []
+        self._tls_context = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
+        self._tls_context.load_cert_chain(TLS_CERT_FILE, TLS_KEY_FILE)
+        recorder = self
+
+        class Handler(socketserver.BaseRequestHandler):
+            def handle(self) -> None:
+                connection: socket.socket = self.request
+                connection.settimeout(SERVER_TIMEOUT_SECONDS)
+                recorder._serve(connection, recorder._open_session())
+
+        self._server = _SmtpServer(Handler)
+        self._thread = threading.Thread(
+            target=self._server.serve_forever,
+            kwargs={"poll_interval": 0.02},
+            name="smtp-recorder",
+            daemon=True,
+        )
+
+    @property
+    def port(self) -> int:
+        return int(self._server.server_address[1])
+
+    @property
+    def sessions(self) -> list[SmtpSession]:
+        with self._lock:
+            return list(self._sessions)
+
+    @property
+    def connections(self) -> int:
+        """How many connections the server accepted, handshake failures included."""
+        with self._lock:
+            return len(self._sessions)
+
+    def start(self) -> SmtpRecorder:
+        self._thread.start()
+        return self
+
+    def stop(self) -> None:
+        self._server.shutdown()
+        self._server.server_close()
+        self._thread.join(timeout=SERVER_TIMEOUT_SECONDS)
+        for handler in self._server.handler_threads:
+            handler.join(timeout=SERVER_TIMEOUT_SECONDS)
+
+    def __enter__(self) -> SmtpRecorder:
+        return self.start()
+
+    def __exit__(
+        self,
+        exc_type: type[BaseException] | None,
+        exc: BaseException | None,
+        traceback: TracebackType | None,
+    ) -> None:
+        self.stop()
+
+    def _open_session(self) -> SmtpSession:
+        session = SmtpSession()
+        with self._lock:
+            self._sessions.append(session)
+        return session
+
+    def _ehlo_answer(self, session: SmtpSession) -> bytes:
+        lines = ["rpacore-test-smtp"]
+        if self._offer_starttls and not session.tls:
+            lines.append("STARTTLS")
+        if self._offer_auth:
+            lines.append("AUTH " + " ".join(self._auth_mechanisms))
+        lines.append("OK")
+        text = "".join(f"250-{line}\r\n" for line in lines[:-1]) + f"250 {lines[-1]}\r\n"
+        return text.encode("ascii")
+
+    def _serve(self, connection: socket.socket, session: SmtpSession) -> None:
+        try:
+            self._converse(connection, session)
+        except OSError:
+            # A client that refuses the certificate resets or closes the connection
+            # during or right after the handshake; that is the expected outcome.
+            return
+
+    def _converse(self, connection: socket.socket, session: SmtpSession) -> None:
+        if self._implicit_tls:
+            session.first_bytes = connection.recv(3, socket.MSG_PEEK)
+            connection = self._tls_context.wrap_socket(connection, server_side=True)
+            session.tls = True
+        reader = _LineReader(connection)
+        authenticated = False
+        connection.sendall(b"220 rpacore-test-smtp ESMTP\r\n")
+
+        def read_command() -> str | None:
+            raw = reader.readline()
+            if raw is None:
+                return None
+            line = raw.decode("iso-8859-1")
+            session.commands.append(line)
+            return line
+
+        while (line := read_command()) is not None:
+            parts = line.split(" ")
+            verb = parts[0].upper()
+            if verb in {"EHLO", "HELO"}:
+                connection.sendall(self._ehlo_answer(session))
+            elif verb == "STARTTLS":
+                if self._offer_starttls and not session.tls:
+                    connection.sendall(b"220 Ready to start TLS\r\n")
+                    connection = self._tls_context.wrap_socket(
+                        connection, server_side=True,
+                    )
+                    reader = _LineReader(connection)
+                    session.tls = True
+                else:
+                    connection.sendall(b"502 5.5.1 STARTTLS not available\r\n")
+            elif verb == "AUTH" and self._offer_auth:
+                mechanism = parts[1].upper() if len(parts) > 1 else ""
+                inline = len(parts) > 2
+                if mechanism == "PLAIN":
+                    if not inline:
+                        connection.sendall(b"334 \r\n")
+                        read_command()
+                elif mechanism == "LOGIN":
+                    if not inline:
+                        connection.sendall(
+                            b"334 " + base64.b64encode(b"Username:") + b"\r\n"
+                        )
+                        read_command()
+                    connection.sendall(
+                        b"334 " + base64.b64encode(b"Password:") + b"\r\n"
+                    )
+                    read_command()
+                else:
+                    connection.sendall(b"504 5.5.4 Unrecognized mechanism\r\n")
+                    continue
+                authenticated = True
+                connection.sendall(b"235 2.7.0 Authentication successful\r\n")
+            elif verb == "MAIL" and self._require_auth and not authenticated:
+                connection.sendall(b"530 5.7.0 Authentication required\r\n")
+            elif verb == "DATA":
+                connection.sendall(b"354 End data with <CR><LF>.<CR><LF>\r\n")
+                chunks: list[bytes] = []
+                while (text := reader.readline()) is not None and text != b".":
+                    chunks.append(text)
+                session.message = b"\r\n".join(chunks)
+                connection.sendall(b"250 2.0.0 Queued\r\n")
+            elif verb == "QUIT":
+                connection.sendall(b"221 2.0.0 Bye\r\n")
+                return
+            elif verb in {"MAIL", "RCPT", "RSET", "NOOP"}:
+                connection.sendall(b"250 2.0.0 OK\r\n")
+            else:
+                connection.sendall(b"500 5.5.2 Command not recognized\r\n")
