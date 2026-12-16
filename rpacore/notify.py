@@ -17,6 +17,7 @@ from email.mime.multipart import MIMEMultipart
 from email.mime.text import MIMEText
 from typing import Callable, Protocol, runtime_checkable
 
+from rpacore._notify_transport import open_without_redirects
 from rpacore._validation import type_error, value_error
 from rpacore.credentials import CredentialProvider
 from rpacore.logger import get_logger
@@ -276,7 +277,9 @@ class WebhookNotifier:
             headers={"Content-Type": "application/json"},
             method="POST",
         )
-        with urllib.request.urlopen(req, timeout=self.timeout) as resp:
+        with open_without_redirects(
+            req, timeout=self.timeout, bypass_proxy=False,
+        ) as resp:
             resp.read()
 
 

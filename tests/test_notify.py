@@ -730,7 +730,7 @@ class TestWebhookNotifierSend:
             resp.read = MagicMock(return_value=b"ok")
             return resp
 
-        with patch("rpacore.notify.urllib.request.urlopen", side_effect=fake_urlopen):
+        with patch("rpacore.notify.urllib.request.OpenerDirector.open", side_effect=fake_urlopen):
             notifier.send(report)
 
         return posted[0]
@@ -836,7 +836,7 @@ class TestWebhookNotifierSend:
             resp.read = MagicMock(return_value=b"")
             return resp
 
-        with patch("rpacore.notify.urllib.request.urlopen", side_effect=fake_urlopen):
+        with patch("rpacore.notify.urllib.request.OpenerDirector.open", side_effect=fake_urlopen):
             notifier.send(_make_report())
 
         assert called_urls == ["https://custom.url/hook"]
@@ -853,7 +853,7 @@ class TestWebhookNotifierSend:
             resp.read = MagicMock(return_value=b"")
             return resp
 
-        with patch("rpacore.notify.urllib.request.urlopen", side_effect=fake_urlopen):
+        with patch("rpacore.notify.urllib.request.OpenerDirector.open", side_effect=fake_urlopen):
             notifier.send(_make_report())
 
         assert captured[0].get_header("Content-type") == "application/json"
@@ -870,7 +870,7 @@ class TestWebhookNotifierSend:
             resp.read = MagicMock(return_value=b"")
             return resp
 
-        with patch("rpacore.notify.urllib.request.urlopen", side_effect=fake_urlopen):
+        with patch("rpacore.notify.urllib.request.OpenerDirector.open", side_effect=fake_urlopen):
             notifier.send(_make_report())
 
         assert calls[0]["timeout"] == 30
@@ -1024,7 +1024,7 @@ class TestDispatch:
     def test_real_adapter_recovery_and_direct_send_single_attempt(self, backend, monkeypatch):
         monkeypatch.setattr("time.sleep", MagicMock())
         notifier = WebhookNotifier(_webhook_config()) if backend == "webhook" else EmailNotifier(_email_config(), _creds())
-        target = "rpacore.notify.urllib.request.urlopen" if backend == "webhook" else "rpacore.notify.smtplib.SMTP"
+        target = "rpacore.notify.urllib.request.OpenerDirector.open" if backend == "webhook" else "rpacore.notify.smtplib.SMTP"
         with patch(target) as transport:
             transport.side_effect = [TimeoutError(), MagicMock()]
             callback = MagicMock()
@@ -1047,7 +1047,7 @@ class TestDispatch:
         notifier = WebhookNotifier(_webhook_config())
 
         try:
-            with patch("rpacore.notify.urllib.request.urlopen", side_effect=error) as transport:
+            with patch("rpacore.notify.urllib.request.OpenerDirector.open", side_effect=error) as transport:
                 with pytest.raises(HTTPError) as caught:
                     notifier.send(_make_report())
             assert caught.value is error
@@ -1068,7 +1068,7 @@ class TestDispatch:
             assert body.closed
 
         monkeypatch.setattr("time.sleep", wait)
-        with patch("rpacore.notify.urllib.request.urlopen", side_effect=[error, MagicMock()]) as transport:
+        with patch("rpacore.notify.urllib.request.OpenerDirector.open", side_effect=[error, MagicMock()]) as transport:
             callback = MagicMock()
             dispatch([notifier], _make_report(), on_failure=callback)
 
@@ -1108,7 +1108,7 @@ class TestDispatch:
         if backend == "webhook":
             notifier = WebhookNotifier(_webhook_config())
             error = HTTPError("https://example.invalid", 400, "permanent", {}, BytesIO())
-            with patch("rpacore.notify.urllib.request.urlopen", side_effect=error) as transport:
+            with patch("rpacore.notify.urllib.request.OpenerDirector.open", side_effect=error) as transport:
                 dispatch([notifier], _make_report(), logger=log, on_failure=failed.append)
         else:
             notifier = EmailNotifier(_email_config(), _creds())
@@ -1154,7 +1154,7 @@ class TestDispatch:
             return resp
 
         with patch("rpacore.notify.smtplib.SMTP") as smtp_cls, patch(
-            "rpacore.notify.urllib.request.urlopen", side_effect=fake_urlopen,
+            "rpacore.notify.urllib.request.OpenerDirector.open", side_effect=fake_urlopen,
         ):
             dispatch([
                 EmailNotifier(_email_config(), _creds()),
@@ -1388,7 +1388,7 @@ class TestDispatch:
 
         failed: list[str] = []
         with patch("rpacore.notify.smtplib.SMTP") as smtp_cls, patch(
-            "rpacore.notify.urllib.request.urlopen", side_effect=fake_urlopen,
+            "rpacore.notify.urllib.request.OpenerDirector.open", side_effect=fake_urlopen,
         ):
             dispatch([
                 EmailNotifier(_email_config(), _creds()),
