@@ -184,10 +184,21 @@ A valid `project.config` can report `warning` with optional
 `details.advisories`. A typo entry has exactly
 `code="possible_framework_key_typo"`, a known dotted `suggested_key`, and
 positive integer `count` (the number of unrecognized names suggesting that
-setting). Entries are sorted by suggested key. A final
-`{"code": "transaction_path_mismatch"}` entry warns that explicit config and
-manifest transaction paths differ; it contains no paths. Human summaries show
-every suggestion/count and explain manifest storage authority for generated or
+setting). Typo entries are sorted by suggested key and come first. Other
+entries follow in this order:
+
+- `{"code": "transaction_path_mismatch"}` warns that explicit config and
+  manifest transaction paths differ; it contains no paths.
+- `{"code": "notification_cleartext_transport", "setting": "<setting>"}` warns
+  that notification content would travel without encryption. `setting` is
+  `notification.email.security` or `notification.webhook.url`.
+- `{"code": "notification_section_invalid", "setting": "<setting>"}` warns that
+  `build_notifiers` would reject the section. `setting` is
+  `notification.email` or `notification.webhook`.
+
+The notification entries carry only the setting name: no configured value, and
+no credential is read. Human summaries show every suggestion/count and name each
+notification setting, and explain manifest storage authority for generated or
 CLI-managed projects versus explicit library storage choice. Clean config
 checks retain their existing empty details.
 

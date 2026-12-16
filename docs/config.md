@@ -139,11 +139,31 @@ An omitted default or equivalent path does not warn. This does not change which
 database is inspected, including with an explicit database override. A library
 application may intentionally choose the config path.
 
+Doctor also checks the notification sections without reading a credential or
+printing a configured value. Each advisory has a `setting` field naming the
+setting concerned:
+
+- `notification_cleartext_transport` means the report content would travel
+  without encryption. Its `setting` is `notification.email.security` when
+  `[notification.email].security` is `"none"`, or `notification.webhook.url`
+  when the webhook URL uses `http` for a host that is not loopback. A value of
+  the wrong type adds no such advisory.
+- `notification_section_invalid` means `build_notifiers` would reject the
+  section, so the process would stop when it builds its notifiers even though
+  the file is valid TOML. Its `setting` is `notification.email` or
+  `notification.webhook`. Doctor runs the same checks as the notifiers'
+  constructors (types, allowed values, the combinations described in
+  [Notification settings](#notification-settings), header rules and the
+  `https` rule). It does not say which rule failed, because that text could
+  repeat a configured value, and it does not check that a referenced credential
+  exists.
+
 Warnings are nonfatal. Human summaries and JSON advisories contain only known
-suggested setting names, counts and a path-ownership explanation, without
-unknown key names, values or paths. Doctor never imports the entrypoint or
-reads credentials. It cannot certify callable availability, definition identity,
-step wiring, or whether application code invokes any config consumer above.
+suggested setting names, counts, notification setting names and a
+path-ownership explanation, without unknown key names, values or paths. Doctor
+never imports the entrypoint or reads credentials. It cannot certify callable
+availability, definition identity, step wiring, or whether application code
+invokes any config consumer above.
 
 Transaction and queue database paths must name non-empty filesystem paths.
 Blank paths and `:memory:` with or without surrounding whitespace are rejected
@@ -152,7 +172,9 @@ queue transitions, and heartbeats; SQLite in-memory databases would give those
 connections unrelated state. Both databases belong on a fixed local disk of
 one machine; see [Storage Location](durability.md#storage-location).
 
-Notification settings are optional:
+### Notification settings
+
+Notification settings are optional.
 
 `dispatch` automatically retries recognized transient transport failures up to
 three total attempts, with 1- and 2-second waits. No retry setting is required
@@ -175,11 +197,82 @@ include_report = false
 timeout = 10
 ```
 
-Email delivery negotiates STARTTLS with certificate validation and hostname
-checking before SMTP credentials are sent. Servers using a private or
-self-signed certificate authority must install that CA in the trust store used
-by the Python runtime. RPA Core does not provide a switch to disable TLS
-verification.
+Email delivery verifies the server certificate and host name, in both TLS
+modes below, before any SMTP credential or message is sent. Servers using a
+private or self-signed certificate authority must install that CA in the trust
+store used by the Python runtime. RPA Core does not provide a switch to disable
+TLS verification.
+
+#### Email connection and login
+
+`security` chooses how the connection is protected and `auth` whether the
+robot logs in. With neither key set, delivery connects to `port` (587 by
+default), completes STARTTLS and logs in as `from_addr`, as in earlier
+releases.
+
+| `security` | `auth` | Default `port` | Session |
+| --- | --- | --- | --- |
+| `"starttls"` (default) | `true` (default) | 587 | Verified STARTTLS, then login |
+| `"starttls"` | `false` | 587 | Verified STARTTLS, no login |
+| `"ssl"` | `true` | 465 | TLS from the first byte, then login |
+| `"ssl"` | `false` | 465 | TLS from the first byte, no login |
+| `"none"` | `false`, written explicitly | 25 | No encryption, no login |
+
+`security = "starttls"` fails the send when the server does not offer STARTTLS;
+it never continues unencrypted. `security = "ssl"` opens the connection with
+TLS and sends no `STARTTLS` command. A configured `port` always wins over the
+default for the mode. An attempt that cannot verify the server is not retried.
+
+`security = "none"` sends the message without any encryption, even when the
+server offers STARTTLS. Because a login is never sent without TLS, it is
+accepted only together with `auth = false`; writing both keys is the explicit
+opt-in for a trusted internal relay. `security = "none"` alone, or with
+`auth = true`, is rejected when notifiers are built, with an error naming
+`notification.email.auth`. Use it only on a network you control; see
+[Security and Privacy](security.md#notifications-and-network-calls).
+
+`username` is the SMTP login name and defaults to `from_addr`. Set it when your
+provider's login is not the sender address, for example the literal `apikey`
+that some services expect with an API key as the password. The envelope sender
+and the `From` header always stay `from_addr`. It must be a non-empty ASCII
+string, and it is not allowed with `auth = false`, because no login is sent.
+
+```toml
+# TLS from the first byte, with a login name that is not the sender
+[notification.email]
+host = "smtp.example.com"
+from_addr = "rpacore@example.com"
+to_addrs = ["admin@example.com"]
+security = "ssl"
+username = "apikey"
+```
+
+```toml
+# A trusted internal relay: no encryption and no login
+[notification.email]
+host = "relay.example.com"
+from_addr = "rpacore@example.com"
+to_addrs = ["admin@example.com"]
+security = "none"
+auth = false
+```
+
+The password always comes from the `smtp_password` credential, read on each
+send. It must be an ASCII string: a missing, non-string or non-ASCII value
+fails the send before any connection opens, with an error that names
+`smtp_password` and shows none of its characters. With `auth = false` the
+credential is never read. Building the notifiers also raises `TypeError` or
+`ValueError`, naming the key, for a `security` other than `"starttls"`,
+`"ssl"` or `"none"` (the match is exact, including case), an `auth` that is
+not `true` or `false`, a `username` that is not a non-empty ASCII string, and
+the combinations above.
+
+SMTP login supports a password or API key only. OAuth login (XOAUTH2) is not
+supported, so a mailbox that accepts only OAuth cannot be used directly; a
+relay configured with `auth = false`, or a provider with password or API-key
+login, works.
+
+#### Webhook delivery
 
 Webhook URLs must use `http` or `https`. Local and private hosts are allowed
 because webhook endpoints are trusted operator configuration. Treat webhook
@@ -188,3 +281,98 @@ transaction JSON v4 payload. `include_report` separately adds report format v4;
 it is disabled by default because it includes diagnostic metadata, artifact
 paths, and exception details. Enabling either option does not alter the default
 webhook fields.
+
+#### Webhook headers and signatures
+
+Without `headers` and `hmac_secret`, a webhook request carries the same
+headers and body as in earlier releases. A webhook never follows a redirect:
+any 3xx answer is a failed delivery, so configure the final URL.
+
+`headers` adds request headers to the POST. Each entry is a plain string or a
+reference to a credential. A reference, `{ credential = "<name>", prefix = "<text>" }`,
+is read from the credential provider on every send, never when notifiers are
+built, and the header value is `prefix` followed by the credential's value. An
+absent `prefix` means empty, and a `prefix` may end in spaces.
+
+```toml
+[notification.webhook]
+url = "https://hooks.example.com/rpacore"
+
+[notification.webhook.headers]
+X-Environment = "production"
+Authorization = { credential = "webhook_token", prefix = "Bearer " }
+```
+
+The rules for `headers` are checked when notifiers are built. The error names
+`notification.webhook.headers` and the header, never its value.
+
+- A header name must be an HTTP token, and two names may not differ only by
+  letter case.
+- `Connection`, `Content-Length`, `Content-Type`, `Host`,
+  `Proxy-Authorization`, `Transfer-Encoding`, `webhook-id`,
+  `webhook-timestamp` and `webhook-signature` are reserved, in any letter case.
+  Other names, such as `User-Agent`, replace the transport's default.
+- A plain `Authorization` or `Cookie` value is refused, so a pasted secret is
+  never accepted from `config.toml`: use a credential reference. Other plain
+  values are stored in the file, so keep secrets out of them.
+- Plain values and a `prefix` must be printable ASCII. A plain value may not
+  start or end with a space, and a `prefix` may not start with one.
+- A reference table allows only the keys `credential` and `prefix`, both
+  strings.
+
+A credential used as a header value must be a non-empty string of printable
+ASCII without leading or trailing whitespace. A missing credential, or one in
+another form, fails the send before any connection opens, with an error that
+names the credential and not its value; `dispatch` makes one attempt and
+reports the failure. A reference needs the credential provider:
+`build_notifiers` passes its own, and `WebhookNotifier(config)` constructed
+without `credentials` raises `ValueError` when a header or `hmac_secret`
+references a credential.
+
+A header that references a credential requires an `https` URL, so the secret
+never leaves the machine unencrypted. The `https` certificate and host name are
+verified before the request is sent. The only exception is a loopback host:
+`localhost`, an address in `127.0.0.0/8`, or `::1`. Other `http` hosts,
+including `0.0.0.0`, `localhost.example.com` and `::ffff:127.0.0.1`, make
+building the notifiers raise `ValueError` naming `notification.webhook.url`.
+For a loopback `http` URL with a credential header, the request ignores proxy
+settings from the environment and connects directly. Plain headers and
+`hmac_secret` do not need `https`, because plain values are not secret and the
+signing secret is never sent; the report content still travels unencrypted over
+`http`.
+
+`hmac_secret = { credential = "<name>" }` signs each POST so the receiver can
+verify the sender and detect changes and replays. The table holds exactly the
+key `credential`, which names a credential holding a secret of the form
+`whsec_` followed by the base64 of 24 to 64 bytes (padding may be left out).
+Anything else fails the send before any connection opens, naming the
+credential and the expected form, not the value.
+
+```toml
+[notification.webhook]
+url = "https://hooks.example.com/rpacore"
+hmac_secret = { credential = "webhook_signing_secret" }
+```
+
+Generate a secret with the standard library, store the printed value in your
+credential provider under the name used above, and give the same value to the
+receiver:
+
+```text
+python -c "import base64, secrets; print('whsec_' + base64.b64encode(secrets.token_bytes(32)).decode())"
+```
+
+The signature follows the Standard Webhooks scheme, so its published
+verification libraries accept it. Each signed POST carries three headers, whose
+names are not configurable:
+
+- `webhook-id`: `msg_` and 32 hexadecimal digits, derived from the body. Every
+  attempt for the same report carries the same id, so a receiver can drop
+  duplicates; a different report carries a different id.
+- `webhook-timestamp`: the time of the attempt, in whole Unix seconds.
+- `webhook-signature`: `v1,` and the base64 HMAC-SHA256 of
+  `<webhook-id>.<webhook-timestamp>.<body>`, over the exact bytes sent and
+  keyed with the decoded secret.
+
+Receivers should check the timestamp and deduplicate by `webhook-id`; see
+[Security and Privacy](security.md#notifications-and-network-calls).

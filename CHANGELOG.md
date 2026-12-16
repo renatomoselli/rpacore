@@ -6,6 +6,35 @@ All notable user-facing changes are recorded here.
 
 ### Added
 
+- `[notification.email]` accepts `security` (`"starttls"` by default, `"ssl"`
+  for TLS from the first byte on port 465, or `"none"` for no encryption on port
+  25), `auth` (default `true`; `false` sends no login and never reads the
+  `smtp_password` credential) and `username` (the SMTP login name, default
+  `from_addr`, which stays the sender address and `From` header).
+  `security = "none"` requires `auth = false`, so a login is never sent without
+  TLS. Both TLS modes verify the certificate and host name before any credential
+  is sent. OAuth login for SMTP is not supported. A configuration without the
+  new keys sends the same SMTP session as before; the one difference is that a
+  non-string or non-ASCII `smtp_password` now fails the send with an error
+  naming it before any connection opens.
+- `[notification.webhook]` accepts `headers`, each a plain string or
+  `{ credential = "<name>", prefix = "<text>" }` read from the credential
+  provider on every send, and `hmac_secret = { credential = "<name>" }`, which
+  signs each POST with the Standard Webhooks scheme (`webhook-id`,
+  `webhook-timestamp` and `webhook-signature`; the secret is `whsec_` plus
+  base64). A credential-backed header requires an `https` URL unless the host is
+  loopback. `WebhookNotifier(config, credentials=None)` takes the optional
+  provider, which `build_notifiers` passes. A configuration without the new keys
+  sends the same request as before.
+- Credential values a notifier used are replaced by `<redacted>` in the text of
+  a failed notification, so a server that repeats one in an HTTP reason phrase
+  or an SMTP reply no longer puts it in the exception or the logs.
+- `rpacore doctor` suggests the new notification keys through its typo advisory
+  and adds the nonfatal advisories `notification_cleartext_transport` (an
+  unencrypted email session, or an `http` webhook URL for a host that is not
+  loopback) and `notification_section_invalid` (a section `build_notifiers`
+  would reject), each with a `setting` field and no configured value.
+  No schema change and no examples-repository update is required.
 - Every recorded step exception now durably carries its original exception
   class (`original_exception_class`) and the classes of its cause chain
   (`cause_exception_classes`, nearest first, at most 16), visible in
@@ -61,6 +90,20 @@ All notable user-facing changes are recorded here.
 
 ### Changed
 
+- A webhook that answers with a 301, 302 or 303 is now a delivery failure:
+  `WebhookNotifier.send` raises `urllib.error.HTTPError` with that status,
+  sends nothing to the `Location` target, and `dispatch` logs one failure and
+  does not retry. Before, the POST was re-sent as an empty GET and the target's
+  200 counted as delivered, so the report was lost. This includes an endpoint
+  that accepts the POST and then redirects, for example with `303`: it is now
+  reported as failed, so configure the final URL. A 300, 304, 305, 307 or 308
+  answer already failed.
+- Webhooks now use a private opener for each send. An opener installed with
+  `urllib.request.install_opener` no longer applies to them, and tests that
+  patch `urllib.request.urlopen` no longer intercept webhook requests; patch
+  `urllib.request.OpenerDirector.open` or use a local server instead. Proxy
+  variables and `SSL_CERT_FILE` still apply. No schema change and no
+  examples-repository update is required.
 - Breaking format and message changes for v0.5: transaction schema v11 (a
   v10 database is migrated by a write-capable call before read-only
   inspection works, and a migrated database cannot be opened by older

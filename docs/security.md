@@ -108,8 +108,8 @@ New entrypoints explicitly build and inject the selected config provider;
 construction reads no secret and the greeting never requests one. Existing
 projects require an explicit [injection edit](config.md#credential-selection-in-existing-projects).
 Doctor reads no credentials and does not import user code. Its config advisories
-expose only known setting names, aggregate counts and fixed path-mismatch facts,
-never unknown names, values or paths. Similarity warnings can match intentional
+expose only known setting names, aggregate counts and fixed path-mismatch and
+notification-transport facts, never unknown names, values or paths. Similarity warnings can match intentional
 application keys; they do not establish runtime wiring or actual credential use.
 
 Generated `.gitignore` files exclude the default virtual environment, Python
@@ -163,11 +163,58 @@ untrusted party control configuration files or command-line arguments.
 Webhook URLs must use `http` or `https`. Local, private, loopback, and link-local
 hosts are allowed because webhook endpoints are trusted operator configuration.
 Treat webhook URLs as sensitive: outbound requests can reach internal services,
-and DNS resolution or redirects may involve infrastructure outside RPA Core's
-control.
+and DNS resolution may involve infrastructure outside RPA Core's control.
+
+A webhook never follows a redirect. Any 3xx answer, including 301, 302 and 303,
+is a delivery failure: nothing is sent to the `Location` target, so a report, a
+credential header or a signature cannot reach a host that the operator did not
+configure, and the `Location` value is neither read nor logged. A failed
+redirect is not retried. A receiver that accepts the POST and then redirects is
+reported as failed; configure the final URL.
 
 Webhook timeouts bound socket operations after resolution starts; they do not
 fully control operating-system DNS latency.
+
+Secrets leave the machine only over verified TLS. A webhook header that
+references a credential requires an `https` URL, or a loopback host, which also
+bypasses proxy settings from the environment; the `https` certificate and host
+name are verified before the request is sent, and RPA Core has no switch to
+disable verification. SMTP login runs only after a verified STARTTLS or TLS
+session. `security = "none"` is the exception to encryption in general: it
+sends the report, which can hold exception messages, metadata and artifact
+paths, in clear text, so anyone on the network path can read or alter it. RPA
+Core accepts it only with `auth = false`, so no password is sent, and
+`rpacore doctor` reports it as `notification_cleartext_transport`, as it does
+an `http` webhook URL for a host that is not loopback. Use `security = "none"`
+only for a relay on a network you control. An `hmac_secret` signature proves
+who sent a report and that it was not changed; it does not encrypt the report.
+
+When a notification fails, RPA Core replaces each credential value the attempt
+used with `<redacted>` in the exception text, so the log record and the error
+do not carry it. This covers a header credential (alone and with its prefix),
+the signing secret and the SMTP password with the base64 forms that SMTP login
+sends, when a server repeats one in an HTTP reason phrase, a malformed status
+line or an SMTP reply. The exception type, HTTP status, SMTP code and retry
+decision are unchanged, and the rest of the server's text is kept so an
+operator can still see why a login was refused. The rule has limits:
+
+- It matches the values above exactly. A value the server cut short or
+  re-encoded, or a login exchange of another form such as a CRAM-MD5 digest, is
+  not found.
+- It edits the text of the exception and of the exceptions chained or nested in
+  it, not other attributes or subclasses of plain containers.
+- It does not edit a response body that a caller reads from an `HTTPError`, or
+  anything your own steps or custom notifiers log.
+
+Do not rely on it to make a credential safe to print.
+
+A signed webhook proves the sender but does not stop a captured request from
+being sent again. A receiver should verify the signature with a Standard
+Webhooks library and reject a `webhook-timestamp` outside its tolerance (five
+minutes in the published libraries), which requires the robot's clock to be
+synchronized. Because retries and ambiguous acknowledgements can deliver a
+report twice, the receiver should also deduplicate by `webhook-id`, which is the
+same on every attempt for a report.
 
 Notification dispatch retries selected transient failures up to three attempts,
 adding 1- and 2-second waits. Each attempt may incur transport timeouts; this
@@ -175,8 +222,8 @@ is not an overall delivery deadline. Retries after an ambiguous acknowledgement
 can duplicate an email or webhook side effect. Receivers should deduplicate
 using transaction identity where needed. Exhaustion and process exit can still
 lose notifications: there is no durable outbox or replay guarantee. Permanent
-HTTP/SMTP errors and certificate verification failures are not retried, and TLS
-verification remains enabled. See the [notification API contract](api.md#credentials-logging-reports-and-notifications).
+HTTP/SMTP errors and certificate verification failures are not retried, and
+wherever TLS is used, verification remains enabled. See the [notification API contract](api.md#credentials-logging-reports-and-notifications).
 
 Email notifications can attach screenshots referenced by reports when
 `attach_screenshots` is true. Missing or unreadable screenshot files are skipped.
@@ -219,7 +266,11 @@ Use this checklist for changes that touch security-sensitive surfaces:
 - paths: user-controlled paths are resolved intentionally and containment checks
   are used where a root boundary is required
 - webhooks: scheme, timeout, payload shape, credentials redaction, and redirect
-  behavior are reviewed
+  behavior are reviewed; a 3xx answer stays a delivery failure, credential
+  headers use `https` or loopback, and receivers check `webhook-timestamp` and
+  deduplicate by `webhook-id`
+- email: `security = "none"` is used only for a trusted relay with
+  `auth = false`, and `<redacted>` still replaces the SMTP password in errors
 - credentials: secret values are not persisted, logged, exported, or included in
   reports by framework code
 - serialization: exports include only documented transaction fields and never

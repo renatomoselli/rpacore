@@ -18,7 +18,14 @@ max_retries = 3
 # from_addr = "rpacore@example.com"
 # to_addrs = ["admin@example.com"]
 # attach_screenshots = true
+# security = "starttls"  # "starttls", "ssl" or "none"
+# auth = true            # false sends no login (required with "none")
+# username = "apikey"    # login name; defaults to from_addr
 
 # [notification.webhook]
 # url = "https://hooks.example.com/rpacore"
 # include_transaction = false
+# hmac_secret = { credential = "webhook_signing_secret" }
+
+# [notification.webhook.headers]
+# Authorization = { credential = "webhook_token", prefix = "Bearer " }

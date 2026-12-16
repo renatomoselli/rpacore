@@ -337,6 +337,40 @@ values remain intact in report JSON, text, and persisted exceptions.
 containing report format v4. This is opt-in because reports include existing
 diagnostic metadata, artifact paths, and exception details.
 
+`WebhookNotifier(config, credentials=None)` takes an optional credential
+provider. The `notification.webhook.headers` entries that reference a
+credential, and `notification.webhook.hmac_secret`, read it from `credentials`
+on every `send`, never at construction. Construction without `credentials`
+works when no setting references a credential and otherwise raises
+`ValueError` naming the `credentials` argument; `build_notifiers(config,
+credentials)` passes its provider. Constructing either notifier raises
+`TypeError` or `ValueError` for an invalid section, including the `https` rule
+for credential-backed headers and the `EmailNotifier` `security`, `auth` and
+`username` combinations; see the
+[configuration reference](config.md#notification-settings) for every rule. A
+missing or malformed credential raises from `send` before any connection opens,
+and `dispatch` makes one attempt.
+
+`WebhookNotifier.send` never follows a redirect. Any 3xx answer, including 301,
+302 and 303, raises `urllib.error.HTTPError` with that status, nothing is sent
+to the `Location` target, and the `Location` value is not read. `dispatch`
+treats it as a terminal failure: one attempt, one `rpacore.notifier.error`
+record whose exception text reads `HTTP Error <status>`, and one `on_failure`
+call. A receiver that accepts the POST and then answers with a redirect is
+therefore reported as failed. Each send builds its own opener, so an opener
+installed with `urllib.request.install_opener` does not apply to webhooks,
+while proxy variables and `SSL_CERT_FILE` still do.
+
+With `hmac_secret`, every POST carries `webhook-id`, `webhook-timestamp` and
+`webhook-signature` (Standard Webhooks). The id is the same on each attempt for
+a report and the timestamp is per attempt.
+
+When a send fails, the notifier replaces credential values it used with
+`<redacted>` in the exception text before it propagates, leaving the exception
+type, HTTP status, SMTP code and retry decision unchanged; see
+[Security and Privacy](security.md#notifications-and-network-calls) for the
+limits.
+
 ### Logging format contract
 
 `TextFormatter` emits human-readable sections separated by ` | `. Exception
@@ -391,7 +425,7 @@ Doctor format v1 check details include the optional `reason`, `cause`,
 `location` and config `advisories` diagnostics documented in the
 [CLI reference](cli.md#rpacore-doctor). These documented additions preserve the
 envelope, check IDs and status vocabulary. Config advisories contain fixed
-codes, known suggested setting names and counts; they contain no config values
+codes, known suggested setting names, notification setting names and counts; they contain no config values
 or unknown application key names.
 
 Query cursors are opaque. Pass a cursor only back to the matching
