@@ -26,7 +26,13 @@ import pytest
 from rpacore._notify_transport import redact_exception
 from rpacore.notify import EmailNotifier, WebhookNotifier, dispatch
 from tests.notify_servers import CannedResponse, HttpRecorder, SmtpRecorder
-from tests.test_notify_headers import _log_output, _texts, _trust_test_ca
+from tests.notify_helpers import (
+    _Provider,
+    _log_output,
+    _texts,
+    _trust_test_ca,
+    clear_proxy_environment,
+)
 from tests.test_notify_signing import SIGNING, _secret, _signed_config
 from tests.test_notify_smtp import FROM_ADDR, PASSWORD, TO_ADDR, _config as _email_config
 from tests.test_notify_smtp import _plain, _provider as _smtp_provider
@@ -34,7 +40,6 @@ from tests.test_notify_transports import (
     CREDENTIAL,
     TOKEN,
     _config,
-    _Provider,
     _reference,
     _report,
 )
@@ -45,10 +50,7 @@ BEARER = f"Bearer {TOKEN}"
 
 @pytest.fixture(autouse=True)
 def _no_proxy_environment(monkeypatch: pytest.MonkeyPatch) -> None:
-    """Keep every request on the local sockets the test started."""
-    for name in ("http_proxy", "https_proxy", "all_proxy", "no_proxy"):
-        monkeypatch.delenv(name, raising=False)
-        monkeypatch.delenv(name.upper(), raising=False)
+    clear_proxy_environment(monkeypatch)
 
 
 def _b64(text: str) -> str:

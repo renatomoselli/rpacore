@@ -19,9 +19,9 @@ from unittest.mock import MagicMock
 import pytest
 
 from rpacore.notify import EmailNotifier, dispatch
+from tests.notify_helpers import _Provider, _log_output, _trust_nothing_extra, _trust_test_ca
 from tests.notify_servers import SmtpRecorder, SmtpSession
-from tests.test_notify_headers import _log_output, _trust_nothing_extra, _trust_test_ca
-from tests.test_notify_transports import _Provider, _report
+from tests.test_notify_transports import _report
 
 FROM_ADDR = "robot@example.test"
 TO_ADDR = "ops@example.test"

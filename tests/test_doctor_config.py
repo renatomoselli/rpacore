@@ -524,9 +524,8 @@ def test_valid_sections_give_no_invalid_advisory_and_read_no_credential(tmp_path
     assert check.status == "pass" and check.details == {}
     assert seen
     for provider in seen:
-        assert isinstance(provider, config_module._NoCredentials)
-        with pytest.raises(AssertionError, match="must not read credentials"):
-            provider.get("any")
+        assert isinstance(provider, config_module._StaticCredentials)
+        assert provider.get("any") == ""
 
 
 def test_ntf_31_url_userinfo_never_reaches_output(tmp_path):

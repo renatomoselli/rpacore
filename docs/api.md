@@ -359,7 +359,8 @@ record whose exception text reads `HTTP Error <status>`, and one `on_failure`
 call. A receiver that accepts the POST and then answers with a redirect is
 therefore reported as failed. Each send builds its own opener, so an opener
 installed with `urllib.request.install_opener` does not apply to webhooks,
-while proxy variables and `SSL_CERT_FILE` still do.
+while proxy variables and `SSL_CERT_FILE` still apply, except that a loopback
+`http` webhook carrying a credential-backed header bypasses proxies.
 
 With `hmac_secret`, every POST carries `webhook-id`, `webhook-timestamp` and
 `webhook-signature` (Standard Webhooks). The id is the same on each attempt for

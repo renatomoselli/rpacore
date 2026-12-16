@@ -18,11 +18,18 @@ from unittest.mock import MagicMock
 import pytest
 
 from rpacore._notify_transport import CredentialReference, resolve_headers
-from rpacore.credentials import CredentialNotFoundError, EnvCredentialProvider
+from rpacore.credentials import CredentialNotFoundError
 from rpacore.logger import configure_logger
 from rpacore.notify import WebhookNotifier, build_notifiers, dispatch
 from rpacore.report import TransactionReport, render_json, render_text
 from rpacore._notify_transport import open_without_redirects
+from tests.notify_helpers import (
+    _EnvProvider,
+    _MustNotRead,
+    _Provider,
+    _texts,
+    clear_proxy_environment,
+)
 from tests.notify_servers import CannedResponse, HttpRecorder
 from tests.test_notify import _make_report
 
@@ -32,10 +39,7 @@ TOKEN = "tok-7c1e5d93a4b84f2e"
 
 @pytest.fixture(autouse=True)
 def _no_proxy_environment(monkeypatch: pytest.MonkeyPatch) -> None:
-    """Keep every request on the local sockets the test started."""
-    for name in ("http_proxy", "https_proxy", "all_proxy", "no_proxy"):
-        monkeypatch.delenv(name, raising=False)
-        monkeypatch.delenv(name.upper(), raising=False)
+    clear_proxy_environment(monkeypatch)
 
 
 def _report() -> TransactionReport:
@@ -235,38 +239,6 @@ def test_dispatch_reports_redirect_once_without_location(
 # ---------------------------------------------------------------------------
 
 CREDENTIAL = "webhook_token"
-
-
-class _Provider:
-    """In-test provider: answers from a table and records every read."""
-
-    def __init__(self, values: dict[str, Any] | None = None) -> None:
-        self.values: dict[str, Any] = dict(values or {})
-        self.reads: list[str] = []
-
-    def get(self, name: str) -> str:
-        self.reads.append(name)
-        if name not in self.values:
-            raise CredentialNotFoundError(f"Credential {name!r} not found")
-        value: str = self.values[name]
-        return value
-
-
-class _EnvProvider:
-    """The real environment provider, wrapped so reads can be counted."""
-
-    def __init__(self) -> None:
-        self.reads: list[str] = []
-        self._inner = EnvCredentialProvider()
-
-    def get(self, name: str) -> str:
-        self.reads.append(name)
-        return self._inner.get(name)
-
-
-class _MustNotRead:
-    def get(self, name: str) -> str:
-        raise AssertionError("construction must not read a credential")
 
 
 def _reference(name: str = CREDENTIAL, **extra: object) -> dict[str, object]:
@@ -620,7 +592,7 @@ def test_unusable_credential_raises_before_any_connection(
     assert requests == []
     exc = caught.value
     assert CREDENTIAL in str(exc)
-    texts = [str(exc), repr(exc), "".join(traceback.format_exception(exc))]
+    texts = _texts(exc)
     for fragment in fragments:
         for text in texts:
             assert fragment not in text

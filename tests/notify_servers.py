@@ -64,7 +64,53 @@ class CannedResponse:
     raw: bytes | None = None
 
 
-class _RecorderServer(ThreadingHTTPServer):
+class _ThreadedConnectionServer:
+    """Serve each connection on a daemon thread that stop() can still wait for."""
+
+    _connection_thread_name = "recorder-connection"
+    handler_threads: list[threading.Thread]
+
+    def process_request(self, request: Any, client_address: Any) -> None:
+        thread = threading.Thread(
+            target=self.process_request_thread,
+            args=(request, client_address),
+            name=self._connection_thread_name,
+            daemon=True,
+        )
+        self.handler_threads.append(thread)
+        thread.start()
+
+
+class _RecorderLifecycle:
+    """Start/stop/context-manager plumbing shared by the local recorders."""
+
+    _server: Any
+    _thread: threading.Thread
+
+    def start(self):
+        self._thread.start()
+        return self
+
+    def stop(self) -> None:
+        self._server.shutdown()
+        self._server.server_close()
+        self._thread.join(timeout=SERVER_TIMEOUT_SECONDS)
+        for handler in self._server.handler_threads:
+            handler.join(timeout=SERVER_TIMEOUT_SECONDS)
+
+    def __enter__(self):
+        return self.start()
+
+    def __exit__(
+        self,
+        exc_type: type[BaseException] | None,
+        exc: BaseException | None,
+        traceback: TracebackType | None,
+    ) -> None:
+        self.stop()
+
+
+class _RecorderServer(_ThreadedConnectionServer, ThreadingHTTPServer):
     """Threading server that stays quiet when a client abandons a connection.
 
     A client that refuses the certificate resets or closes the connection
@@ -72,21 +118,11 @@ class _RecorderServer(ThreadingHTTPServer):
     refusal tests, so it is not printed; anything else still is.
     """
 
+    _connection_thread_name = "http-recorder-connection"
+
     def __init__(self, *args: Any, **kwargs: Any) -> None:
         super().__init__(*args, **kwargs)
         self.handler_threads: list[threading.Thread] = []
-
-    def process_request(self, request: Any, client_address: Any) -> None:
-        # Daemon threads that stop() can still wait for, so a test reads what the
-        # server received only after every connection has been handled.
-        thread = threading.Thread(
-            target=self.process_request_thread,
-            args=(request, client_address),
-            name="http-recorder-connection",
-            daemon=True,
-        )
-        self.handler_threads.append(thread)
-        thread.start()
 
     def handle_error(self, request: Any, client_address: Any) -> None:
         error = sys.exc_info()[1]
@@ -95,7 +131,7 @@ class _RecorderServer(ThreadingHTTPServer):
         super().handle_error(request, client_address)
 
 
-class HttpRecorder:
+class HttpRecorder(_RecorderLifecycle):
     """HTTP server that records every request and answers from a table.
 
     ``responses`` maps a request path (without query) to its answer; any other
@@ -210,28 +246,6 @@ class HttpRecorder:
         with self._lock:
             return list(self._request_lines)
 
-    def start(self) -> HttpRecorder:
-        self._thread.start()
-        return self
-
-    def stop(self) -> None:
-        self._server.shutdown()
-        self._server.server_close()
-        self._thread.join(timeout=SERVER_TIMEOUT_SECONDS)
-        for handler in self._server.handler_threads:
-            handler.join(timeout=SERVER_TIMEOUT_SECONDS)
-
-    def __enter__(self) -> HttpRecorder:
-        return self.start()
-
-    def __exit__(
-        self,
-        exc_type: type[BaseException] | None,
-        exc: BaseException | None,
-        traceback: TracebackType | None,
-    ) -> None:
-        self.stop()
-
     def _record(self, request: RecordedRequest) -> None:
         with self._lock:
             self._requests.append(request)
@@ -299,25 +313,16 @@ class _LineReader:
         return line
 
 
-class _SmtpServer(socketserver.ThreadingTCPServer):
+class _SmtpServer(_ThreadedConnectionServer, socketserver.ThreadingTCPServer):
     """Threading server that waits for its connection threads and stays quiet."""
 
+    _connection_thread_name = "smtp-recorder-connection"
     allow_reuse_address = True
     daemon_threads = True
 
     def __init__(self, handler: Any) -> None:
         super().__init__(("127.0.0.1", 0), handler)
         self.handler_threads: list[threading.Thread] = []
-
-    def process_request(self, request: Any, client_address: Any) -> None:
-        thread = threading.Thread(
-            target=self.process_request_thread,
-            args=(request, client_address),
-            name="smtp-recorder-connection",
-            daemon=True,
-        )
-        self.handler_threads.append(thread)
-        thread.start()
 
     def handle_error(self, request: Any, client_address: Any) -> None:
         error = sys.exc_info()[1]
@@ -326,7 +331,7 @@ class _SmtpServer(socketserver.ThreadingTCPServer):
         super().handle_error(request, client_address)
 
 
-class SmtpRecorder:
+class SmtpRecorder(_RecorderLifecycle):
     """Small SMTP server that records every command of every session.
 
     ``offer_starttls`` advertises STARTTLS before the upgrade (a server that
@@ -343,8 +348,6 @@ class SmtpRecorder:
     ``sessions`` and ``connections`` after the block: ``stop`` waits for every
     connection to finish.
     """
-
-    host = "127.0.0.1"
 
     def __init__(
         self,
@@ -396,28 +399,6 @@ class SmtpRecorder:
         """How many connections the server accepted, handshake failures included."""
         with self._lock:
             return len(self._sessions)
-
-    def start(self) -> SmtpRecorder:
-        self._thread.start()
-        return self
-
-    def stop(self) -> None:
-        self._server.shutdown()
-        self._server.server_close()
-        self._thread.join(timeout=SERVER_TIMEOUT_SECONDS)
-        for handler in self._server.handler_threads:
-            handler.join(timeout=SERVER_TIMEOUT_SECONDS)
-
-    def __enter__(self) -> SmtpRecorder:
-        return self.start()
-
-    def __exit__(
-        self,
-        exc_type: type[BaseException] | None,
-        exc: BaseException | None,
-        traceback: TracebackType | None,
-    ) -> None:
-        self.stop()
 
     def _open_session(self) -> SmtpSession:
         session = SmtpSession()

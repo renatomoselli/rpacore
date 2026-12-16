@@ -15,7 +15,6 @@ import hashlib
 import hmac
 import json
 import re
-import traceback
 import urllib.request
 from io import StringIO
 from types import SimpleNamespace
@@ -31,13 +30,12 @@ from rpacore.logger import configure_logger
 from rpacore.status import Status
 from rpacore.notify import WebhookNotifier, build_notifiers, dispatch
 from tests.notify_servers import CannedResponse, HttpRecorder, RecordedRequest
+from tests.notify_helpers import _MustNotRead, _Provider, _texts, clear_proxy_environment
 from tests.test_notify_transports import (
     CREDENTIAL,
     TOKEN,
     _config,
     _make_report,
-    _MustNotRead,
-    _Provider,
     _reference,
     _report,
 )
@@ -49,10 +47,7 @@ ID_PATTERN = re.compile(r"msg_[0-9a-f]{32}")
 
 @pytest.fixture(autouse=True)
 def _no_proxy_environment(monkeypatch: pytest.MonkeyPatch) -> None:
-    """Keep every request on the local sockets the test started."""
-    for name in ("http_proxy", "https_proxy", "all_proxy", "no_proxy"):
-        monkeypatch.delenv(name, raising=False)
-        monkeypatch.delenv(name.upper(), raising=False)
+    clear_proxy_environment(monkeypatch)
 
 
 def _key_text(size: int, *, padded: bool = True) -> str:
@@ -100,10 +95,6 @@ def _leakable(secret: str, fragments: list[str]) -> list[str]:
     The bare prefix is public: the error states it as part of the expected form.
     """
     return [piece for piece in [secret, *fragments] if piece and piece != "whsec_"]
-
-
-def _texts(exc: BaseException) -> list[str]:
-    return [str(exc), repr(exc), "".join(traceback.format_exception(exc))]
 
 
 # ---------------------------------------------------------------------------

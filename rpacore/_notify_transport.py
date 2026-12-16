@@ -55,7 +55,7 @@ _REDACTED_ATTRIBUTES = ("msg", "smtp_error", "line", "recipients", "reason")
 
 @dataclass(frozen=True)
 class CredentialReference:
-    """A header value taken from a credential provider at send time."""
+    """A credential name resolved from the provider at send time, plus an optional header prefix."""
 
     name: str
     prefix: str = ""
@@ -90,12 +90,20 @@ def parse_headers(value: object) -> dict[str, str | CredentialReference]:
                 "header names must differ by more than letter case"
             )
         names_by_lowercase[lowercase] = name
-        headers[name] = _parse_header_entry(name, entry)
+        headers[name] = _parse_header_entry(name, entry, setting)
     return headers
 
 
-def _parse_header_entry(name: str, entry: object) -> str | CredentialReference:
-    setting = f"{HEADERS_SETTING}[{name!r}]"
+def _credential_name(entry: dict[str, object], setting: str) -> str:
+    credential = entry["credential"]
+    if not isinstance(credential, str):
+        raise TypeError(f"{setting}.credential must be a string")
+    if not credential:
+        raise ValueError(f"{setting}.credential must not be empty")
+    return credential
+
+
+def _parse_header_entry(name: str, entry: object, setting: str) -> str | CredentialReference:
     if isinstance(entry, str):
         if name.lower() in _REFERENCE_ONLY_NAMES:
             raise ValueError(
@@ -113,11 +121,7 @@ def _parse_header_entry(name: str, entry: object) -> str | CredentialReference:
         raise ValueError(f"{setting} allows only the keys 'credential' and 'prefix'")
     if "credential" not in entry:
         raise ValueError(f"{setting} needs a 'credential' key")
-    credential = entry["credential"]
-    if not isinstance(credential, str):
-        raise TypeError(f"{setting}.credential must be a string")
-    if not credential:
-        raise ValueError(f"{setting}.credential must not be empty")
+    credential = _credential_name(entry, setting)
     prefix = entry.get("prefix", "")
     if not isinstance(prefix, str):
         raise TypeError(f"{setting}.prefix must be a string")
@@ -137,12 +141,7 @@ def parse_secret_reference(value: object, field: str) -> CredentialReference:
         raise ValueError(f"{field} needs a 'credential' key")
     if len(value) != 1:
         raise ValueError(f"{field} allows only the key 'credential'")
-    name = value["credential"]
-    if not isinstance(name, str):
-        raise TypeError(f"{field}.credential must be a string")
-    if not name:
-        raise ValueError(f"{field}.credential must not be empty")
-    return CredentialReference(name=name)
+    return CredentialReference(name=_credential_name(value, field))
 
 
 def _is_printable_ascii(text: str) -> bool:
@@ -248,23 +247,23 @@ def message_id(body: bytes) -> str:
 def signature_headers(
     secret: str,
     credential_name: str,
-    message_id: str,
+    webhook_id: str,
     body: bytes,
     timestamp: int,
 ) -> dict[str, str]:
     """Return the three Standard Webhooks headers for ``body``.
 
     The signature is ``v1,`` and the base64 HMAC-SHA256 of
-    ``<message_id>.<timestamp>.<body>``, keyed with the decoded part of
+    ``<webhook_id>.<timestamp>.<body>``, keyed with the decoded part of
     ``secret`` after ``whsec_``. The caller supplies the id and the clock, so
     the function is pure. Errors name ``credential_name`` and the expected
     form, never the secret.
     """
     key = _signing_key(secret, credential_name)
-    signed = f"{message_id}.{timestamp}.".encode("utf-8") + body
+    signed = f"{webhook_id}.{timestamp}.".encode("utf-8") + body
     digest = hmac.new(key, signed, hashlib.sha256).digest()
     return {
-        "webhook-id": message_id,
+        "webhook-id": webhook_id,
         "webhook-timestamp": str(timestamp),
         "webhook-signature": "v1," + base64.b64encode(digest).decode("ascii"),
     }

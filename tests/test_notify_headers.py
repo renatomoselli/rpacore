@@ -1,8 +1,9 @@
 """Header rules and the no-credential-without-verified-TLS rules for webhooks.
 
 Covers NTF-11, NTF-13, NTF-14 and NTF-30 of P10-175. Each case carries its
-requirement ID, with the hyphen, in the pytest parameter id. Shared helpers come
-from ``tests.test_notify_transports`` so they are not copied.
+requirement ID, with the hyphen, in the pytest parameter id. Shared utilities
+come from ``tests.notify_helpers``; subject builders from
+``tests.test_notify_transports``.
 """
 
 from __future__ import annotations
@@ -10,9 +11,7 @@ from __future__ import annotations
 import json
 import socket
 import ssl
-import traceback
 import urllib.error
-from io import StringIO
 from typing import Any
 from unittest.mock import MagicMock
 
@@ -20,8 +19,16 @@ import pytest
 
 import rpacore._notify_transport as transport
 from rpacore._notify_transport import CredentialReference, resolve_headers
-from rpacore.logger import configure_logger
 from rpacore.notify import WebhookNotifier, dispatch
+from tests.notify_helpers import (
+    _MustNotRead,
+    _Provider,
+    _log_output,
+    _texts,
+    _trust_nothing_extra,
+    _trust_test_ca,
+    clear_proxy_environment,
+)
 from tests.notify_servers import (
     TLS_CA_FILE,
     CannedResponse,
@@ -31,8 +38,6 @@ from tests.test_notify_transports import (
     CREDENTIAL,
     TOKEN,
     _config,
-    _MustNotRead,
-    _Provider,
     _reference,
     _report,
 )
@@ -43,14 +48,7 @@ LEAK = "s3cr3t-4471"
 
 @pytest.fixture(autouse=True)
 def _no_proxy_environment(monkeypatch: pytest.MonkeyPatch) -> None:
-    """Keep every request on the local sockets the test started."""
-    for name in ("http_proxy", "https_proxy", "all_proxy", "no_proxy"):
-        monkeypatch.delenv(name, raising=False)
-        monkeypatch.delenv(name.upper(), raising=False)
-
-
-def _texts(exc: BaseException) -> list[str]:
-    return [str(exc), repr(exc), "".join(traceback.format_exception(exc))]
+    clear_proxy_environment(monkeypatch)
 
 
 def _construct(headers: object, url: str = LOOPBACK_URL) -> WebhookNotifier:
@@ -292,13 +290,6 @@ def test_parse_headers_returns_plain_strings_and_references(_ntf_id: int) -> Non
         "X-Team": "ops",
         "Authorization": CredentialReference(CREDENTIAL, "Bearer "),
     }
-
-
-def _log_output(fmt: str, request: pytest.FixtureRequest) -> tuple[StringIO, Any]:
-    """A logger of this format, named after the test case so none is shared."""
-    stream = StringIO()
-    name = f"rpacore.test.{request.node.nodeid}"
-    return stream, configure_logger(name=name, fmt=fmt, stream=stream)
 
 
 @pytest.mark.parametrize("fmt", ["text", "json"])
@@ -615,16 +606,6 @@ def test_the_proxy_choice_is_made_on_each_send(
 # ---------------------------------------------------------------------------
 # NTF-30: an https server must verify before anything is sent
 # ---------------------------------------------------------------------------
-
-
-def _trust_test_ca(monkeypatch: pytest.MonkeyPatch) -> None:
-    monkeypatch.setenv("SSL_CERT_FILE", str(TLS_CA_FILE))
-    monkeypatch.delenv("SSL_CERT_DIR", raising=False)
-
-
-def _trust_nothing_extra(monkeypatch: pytest.MonkeyPatch) -> None:
-    monkeypatch.delenv("SSL_CERT_FILE", raising=False)
-    monkeypatch.delenv("SSL_CERT_DIR", raising=False)
 
 
 _TLS_HEADERS = [

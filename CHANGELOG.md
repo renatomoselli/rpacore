@@ -102,7 +102,9 @@ All notable user-facing changes are recorded here.
   `urllib.request.install_opener` no longer applies to them, and tests that
   patch `urllib.request.urlopen` no longer intercept webhook requests; patch
   `urllib.request.OpenerDirector.open` or use a local server instead. Proxy
-  variables and `SSL_CERT_FILE` still apply. No schema change and no
+  variables and `SSL_CERT_FILE` still apply, except that a loopback `http`
+  webhook carrying a credential-backed header bypasses proxies. No schema
+  change and no
   examples-repository update is required.
 - Breaking format and message changes for v0.5: transaction schema v11 (a
   v10 database is migrated by a write-capable call before read-only

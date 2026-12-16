@@ -5,6 +5,8 @@ from __future__ import annotations
 import base64
 import json
 import logging
+from collections.abc import Iterator
+from contextlib import contextmanager
 import os
 import smtplib
 import socket
@@ -265,7 +267,7 @@ class EmailNotifier:
                 base64.b64encode(password.encode("ascii")).decode("ascii"),
                 base64.b64encode(plain).decode("ascii"),
             )
-        try:
+        with _redacting_on_error(secrets):
             session: smtplib.SMTP
             if self.security == "ssl":
                 session = smtplib.SMTP_SSL(
@@ -283,11 +285,6 @@ class EmailNotifier:
                 if self.auth:
                     smtp.login(self.username, password)
                 smtp.sendmail(self.from_addr, self.to_addrs, msg.as_string())
-        except MemoryError:
-            raise
-        except Exception as exc:
-            redact_exception(exc, secrets)
-            raise
 
 
 class WebhookNotifier:
@@ -411,13 +408,12 @@ class WebhookNotifier:
         # The signing secret is read before the body is built, so an unusable
         # one stops the send before a connection. It stays apart from the
         # header values: it is never sent, only the signature is.
-        signing_key: tuple[str, str] | None = None
+        signing_name: str | None = None
+        signing_secret = ""
         if self._signing is not None:
             assert self._credentials is not None
-            signing_key = (
-                self._signing.name,
-                read_credential(self._credentials, self._signing.name),
-            )
+            signing_name = self._signing.name
+            signing_secret = read_credential(self._credentials, self._signing.name)
         report_payload = json.loads(render_json(report))
         transaction = report_payload["transaction"]
         assert isinstance(transaction, dict)
@@ -439,21 +435,20 @@ class WebhookNotifier:
         if self.include_report:
             payload["report"] = report_payload
         data = json.dumps(payload).encode("utf-8")
-        if signing_key is not None:
-            credential_name, signing_secret = signing_key
+        if signing_name is not None:
             secrets.append(signing_secret)
             # One clock read per attempt: a retry sends the same id, derived
             # from the same bytes, with a timestamp of its own.
             header_values.update(
                 signature_headers(
                     signing_secret,
-                    credential_name,
+                    signing_name,
                     message_id(data),
                     data,
                     int(time.time()),
                 )
             )
-        try:
+        with _redacting_on_error(tuple(secrets)):
             req = urllib.request.Request(
                 self.url,
                 data=data,
@@ -464,13 +459,22 @@ class WebhookNotifier:
                 req, timeout=self.timeout, bypass_proxy=self._bypass_proxy,
             ) as resp:
                 resp.read()
-        except MemoryError:
-            raise
-        except Exception as exc:
-            # Edits the text in place; the type, the status and the response body
-            # a direct caller can still read stay as they were.
-            redact_exception(exc, tuple(secrets))
-            raise
+
+
+@contextmanager
+def _redacting_on_error(secrets: tuple[str, ...]) -> Iterator[None]:
+    """Redact this attempt's credentials from a send error, then re-raise it.
+
+    The text is edited in place; the type, the status and a readable response
+    body stay as they were. ``MemoryError`` propagates untouched.
+    """
+    try:
+        yield
+    except MemoryError:
+        raise
+    except Exception as exc:
+        redact_exception(exc, secrets)
+        raise
 
 
 def _redact_url_credentials(parsed: urllib.parse.ParseResult) -> str:
