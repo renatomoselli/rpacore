@@ -965,9 +965,9 @@ def _overwrite_stored_class(db_path: str, step_name: str, column: str, stored: o
         ),
         pytest.param(
             "cause_exception_classes",
-            "[" * 5000 + "]" * 5000,
-            "maximum recursion depth exceeded",
-            id="EXC-26-causes-deep-nesting",
+            '[["builtins.OSError"]]',
+            "cause_exception_classes must be a JSON array of strings",
+            id="EXC-26-causes-nested-list",
         ),
         pytest.param(
             "cause_exception_classes",
@@ -998,6 +998,78 @@ def test_EXC_26_corrupt_exception_classes_raise_repair_error(
     assert "exc26-tx" in message
     assert "lookup" in message
     assert wording in message
+
+
+@pytest.mark.parametrize(
+    "decoder_raises",
+    [
+        pytest.param(False, id="EXC-26-causes-deep-nesting"),
+        pytest.param(True, id="EXC-26-causes-recursion-error"),
+    ],
+)
+def test_EXC_26_deeply_nested_causes_raise_repair_error(
+    decoder_raises, tmp_path, monkeypatch
+) -> None:
+    # Whether the JSON decoder raises RecursionError or returns the nested list depends on
+    # the interpreter version and platform, so the second case injects the error at the
+    # decoder boundary and the first accepts either real outcome.
+    nested = "[" * 5000 + "]" * 5000
+    db_path = str(tmp_path / "tx.db")
+    tx = _save_failed_transaction(db_path, "lookup")
+    _overwrite_stored_class(db_path, "lookup", "cause_exception_classes", nested)
+    if decoder_raises:
+        real_loads = json.loads
+
+        def loads_with_recursion_limit(text, *args, **kwargs):
+            if text == nested:
+                raise RecursionError("synthetic recursion limit")
+            return real_loads(text, *args, **kwargs)
+
+        monkeypatch.setattr("rpacore._transaction_read.json.loads", loads_with_recursion_limit)
+
+    with pytest.raises(SystemException) as exc_info:
+        load_transaction(tx.id, db_path, readonly=True)
+
+    assert exc_info.value.action == "repair transaction exceptions in the persistence database"
+    message = str(exc_info.value)
+    assert message.startswith(
+        "Persisted transaction exceptions are invalid for transaction 'exc26-tx' step 'lookup': "
+    )
+    if decoder_raises:
+        assert message.endswith(": synthetic recursion limit")
+        assert isinstance(exc_info.value.__cause__, RecursionError)
+
+
+@pytest.mark.parametrize("_exc_id", [0], ids=["EXC-26-causes-decoded-deep-list"])
+def test_EXC_26_decoder_returning_deep_list_raises_repair_error(
+    _exc_id, tmp_path, monkeypatch
+) -> None:
+    # The decoder answers with the nested list instead of raising, whatever the interpreter's
+    # nesting limit is; the loader must refuse it as not an array of strings.
+    deep: list[object] = []
+    for _ in range(5000):
+        deep = [deep]
+    db_path = str(tmp_path / "tx.db")
+    tx = _save_failed_transaction(db_path, "lookup")
+    _overwrite_stored_class(db_path, "lookup", "cause_exception_classes", "[[]]")
+    real_loads = json.loads
+
+    def loads_returning_deep_list(text, *args, **kwargs):
+        if text == "[[]]":
+            return deep
+        return real_loads(text, *args, **kwargs)
+
+    monkeypatch.setattr("rpacore._transaction_read.json.loads", loads_returning_deep_list)
+
+    with pytest.raises(SystemException) as exc_info:
+        load_transaction(tx.id, db_path, readonly=True)
+
+    assert exc_info.value.action == "repair transaction exceptions in the persistence database"
+    assert str(exc_info.value) == (
+        "Persisted transaction exceptions are invalid for transaction 'exc26-tx' step 'lookup': "
+        "cause_exception_classes must be a JSON array of strings"
+    )
+    assert isinstance(exc_info.value.__cause__, TypeError)
 
 
 @pytest.mark.parametrize("_exc_id", [0], ids=["EXC-26-later-step"])
