@@ -17,7 +17,12 @@ from email.mime.multipart import MIMEMultipart
 from email.mime.text import MIMEText
 from typing import Callable, Protocol, runtime_checkable
 
-from rpacore._notify_transport import open_without_redirects
+from rpacore._notify_transport import (
+    CredentialReference,
+    open_without_redirects,
+    parse_headers,
+    resolve_headers,
+)
 from rpacore._validation import type_error, value_error
 from rpacore.credentials import CredentialProvider
 from rpacore.logger import get_logger
@@ -190,12 +195,21 @@ class WebhookNotifier:
       url                 (str, required)
       include_transaction (bool, default false)
       include_report      (bool, default false)
+      headers             (table, optional): each entry is a plain string or
+                          { credential = "<name>", prefix = "<text>" }
+
+    A header that references a credential reads it from the optional
+    ``credentials`` provider on every send, never at construction.
 
     Only http and https URLs are accepted. Private, loopback, and link-local
     hosts are allowed because webhook URLs are trusted operator configuration.
     """
 
-    def __init__(self, config: dict[str, object]) -> None:
+    def __init__(
+        self,
+        config: dict[str, object],
+        credentials: CredentialProvider | None = None,
+    ) -> None:
         raw = config.get("notification", {})
         if not isinstance(raw, dict):
             raise type_error("notification", "dict", raw)
@@ -243,13 +257,26 @@ class WebhookNotifier:
                 include_report,
             )
 
+        headers = parse_headers(cfg.get("headers", {}))
+
+        if credentials is None and any(
+            isinstance(entry, CredentialReference) for entry in headers.values()
+        ):
+            raise ValueError(
+                "notification.webhook.headers references a credential, "
+                "so WebhookNotifier needs the credentials argument"
+            )
+
         self.url: str = url
         self.timeout: int = timeout
         self.include_transaction: bool = include_transaction
         self.include_report: bool = include_report
+        self._headers: dict[str, str | CredentialReference] = headers
+        self._credentials: CredentialProvider | None = credentials
 
     def send(self, report: TransactionReport) -> None:
         """POST a JSON payload to the configured webhook URL."""
+        header_values, _ = resolve_headers(self._headers, self._credentials)
         report_payload = json.loads(render_json(report))
         transaction = report_payload["transaction"]
         assert isinstance(transaction, dict)
@@ -274,7 +301,7 @@ class WebhookNotifier:
         req = urllib.request.Request(
             self.url,
             data=data,
-            headers={"Content-Type": "application/json"},
+            headers={"Content-Type": "application/json", **header_values},
             method="POST",
         )
         with open_without_redirects(
@@ -390,6 +417,6 @@ def build_notifiers(
     if "email" in notification:
         notifiers.append(EmailNotifier(config, credentials))
     if "webhook" in notification:
-        notifiers.append(WebhookNotifier(config))
+        notifiers.append(WebhookNotifier(config, credentials))
 
     return notifiers

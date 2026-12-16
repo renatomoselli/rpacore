@@ -20,7 +20,7 @@ _CONTEXT_KEYS = {
     "queue": ("db_path", "lease_timeout", "max_retries", "retry_delay", "retry_backoff"),
     "notification": ("email", "webhook"),
     "notification.email": ("host", "port", "from_addr", "to_addrs", "timeout", "attach_screenshots"),
-    "notification.webhook": ("url", "timeout", "include_transaction", "include_report"),
+    "notification.webhook": ("url", "timeout", "include_transaction", "include_report", "headers"),
 }
 
 
