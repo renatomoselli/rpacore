@@ -8,8 +8,10 @@ from difflib import get_close_matches
 from pathlib import Path
 
 from rpacore._doctor_check import NOT_APPLICABLE, PASS, WARNING, DoctorCheck, input_failure
+from rpacore._notify_transport import is_cleartext_remote_url
 from rpacore.config import _DEFAULTS, _load_config
 from rpacore.manifest import ProjectManifest
+from rpacore.notify import EmailNotifier, WebhookNotifier
 
 
 # Advisory vocabulary follows these consumers; this is not a validation schema.
@@ -59,6 +61,49 @@ def _typo_advisories(source: dict[str, object]) -> list[_TypoAdvisory]:
     ]
 
 
+class _NoCredentials:
+    """Credential provider for static checks: any read is a defect, not a lookup."""
+
+    def get(self, name: str) -> str:
+        raise AssertionError("Doctor must not read credentials")
+
+
+def _notification_section(source: dict[str, object], name: str) -> tuple[bool, object]:
+    notification = source.get("notification")
+    if not isinstance(notification, dict) or name not in notification:
+        return False, None
+    return True, notification[name]
+
+
+def _cleartext_advisories(source: dict[str, object]) -> list[str]:
+    settings: list[str] = []
+    present, email = _notification_section(source, "email")
+    if present and isinstance(email, dict) and email.get("security") == "none":
+        settings.append("notification.email.security")
+    present, webhook = _notification_section(source, "webhook")
+    if present and isinstance(webhook, dict):
+        url = webhook.get("url")
+        if isinstance(url, str) and is_cleartext_remote_url(url):
+            settings.append("notification.webhook.url")
+    return settings
+
+
+def _invalid_sections(source: dict[str, object]) -> list[str]:
+    """Name each present section that build_notifiers would reject, without its message."""
+    invalid: list[str] = []
+    for name, build in (("email", EmailNotifier), ("webhook", WebhookNotifier)):
+        if not _notification_section(source, name)[0]:
+            continue
+        try:
+            # Constructors open no connection and read no credential; the raising
+            # provider makes any read a test-visible defect and lets valid references pass.
+            build(source, _NoCredentials())
+        except (TypeError, ValueError):
+            # The message is dropped on purpose: it can hold a configured value.
+            invalid.append(f"notification.{name}")
+    return invalid
+
+
 def discover_config(
     *,
     config_path: str | None,
@@ -98,6 +143,12 @@ def discover_config(
                 "Explicit config transaction path differs from the manifest; generated/CLI-managed projects use "
                 "manifest storage, while library applications choose their storage explicitly"
             )
+    for setting in _cleartext_advisories(source):
+        advisories.append({"code": "notification_cleartext_transport", "setting": setting})
+        explanations.append(f"{setting} sends notification content without encryption")
+    for setting in _invalid_sections(source):
+        advisories.append({"code": "notification_section_invalid", "setting": setting})
+        explanations.append(f"{setting} would be rejected when notifiers are built")
     if not advisories:
         return config, [DoctorCheck("project.config", PASS, "Configuration file is valid")]
     return config, [DoctorCheck(
