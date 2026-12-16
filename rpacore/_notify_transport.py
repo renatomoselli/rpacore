@@ -6,12 +6,13 @@ import base64
 import hashlib
 import hmac
 import ipaddress
+import re
 import string
 import urllib.parse
 import urllib.request
 from dataclasses import dataclass
 from email.message import Message
-from typing import IO
+from typing import IO, Any
 
 from rpacore.credentials import CredentialProvider
 
@@ -45,6 +46,11 @@ _LOOPBACK_NETWORKS = (
     ipaddress.ip_network("127.0.0.0/8"),
     ipaddress.ip_network("::1/128"),
 )
+_REDACTED = "<redacted>"
+# The attributes that build the text of HTTPError (msg), SMTPResponseException
+# (smtp_error), BadStatusLine (line), SMTPRecipientsRefused (recipients) and
+# URLError (reason).
+_REDACTED_ATTRIBUTES = ("msg", "smtp_error", "line", "recipients", "reason")
 
 
 @dataclass(frozen=True)
@@ -293,6 +299,86 @@ def _signing_key(secret: object, credential_name: str) -> bytes:
     if key is None or not _SECRET_MIN_BYTES <= len(key) <= _SECRET_MAX_BYTES:
         raise ValueError(form)
     return key
+
+
+def redact_exception(exc: Exception, secrets: tuple[str, ...]) -> None:
+    """Replace each secret in ``exc`` with ``<redacted>``, in place.
+
+    The text of an exception raised while a credential was in use can repeat
+    it: ``HTTPError`` prints the server's reason phrase, ``BadStatusLine`` the
+    status line, ``SMTPResponseException`` the reply and ``SMTPRecipientsRefused``
+    a dictionary of replies. This edits ``args`` and the attributes ``msg``,
+    ``smtp_error``, ``line``, ``recipients`` and ``reason`` of ``exc`` and of
+    every exception on its ``__cause__`` and ``__context__`` chain or held in
+    those values (``URLError`` wraps one). It replaces
+    inside ``str`` and ``bytes`` and goes into tuples, lists and dictionaries
+    (keys too), keeping their shape and leaving numbers alone, so ``HTTPError.code``
+    and ``smtp_code`` and the retry decision do not change. The longest secret
+    goes first and one pass is made, so a secret that is part of another, or of
+    the marker, cannot damage it. Type, traceback, chain objects and a readable
+    response body stay. An empty secret is ignored.
+    """
+    wanted = sorted({secret for secret in secrets if secret}, key=len, reverse=True)
+    if not wanted:
+        return
+    text_pattern = re.compile("|".join(re.escape(secret) for secret in wanted))
+    forms: set[bytes] = set()
+    for secret in wanted:
+        for encoding in ("utf-8", "latin-1"):
+            try:
+                forms.add(secret.encode(encoding))
+            except UnicodeEncodeError:
+                continue
+    # An empty alternation would match everywhere, so no form means never match.
+    bytes_pattern = re.compile(
+        b"|".join(re.escape(form) for form in sorted(forms, key=len, reverse=True))
+        or b"(?!)"
+    )
+    marker = _REDACTED.encode("ascii")
+
+    def scrub(value: Any) -> Any:
+        """Return ``value`` itself when nothing in it changes."""
+        if isinstance(value, BaseException):
+            pending.append(value)
+            return value
+        if isinstance(value, str):
+            text, count = text_pattern.subn(_REDACTED, value)
+            return text if count else value
+        if isinstance(value, bytes):
+            blob, count = bytes_pattern.subn(marker, value)
+            return blob if count else value
+        if type(value) is tuple or type(value) is list:
+            items = [scrub(item) for item in value]
+            if all(new is old for new, old in zip(items, value)):
+                return value
+            return tuple(items) if type(value) is tuple else items
+        if type(value) is dict:
+            pairs = [(scrub(key), scrub(item)) for key, item in value.items()]
+            if all(
+                new_key is key and new_item is item
+                for (new_key, new_item), (key, item) in zip(pairs, value.items())
+            ):
+                return value
+            return dict(pairs)
+        return value
+
+    seen: set[int] = set()
+    pending: list[BaseException] = [exc]
+    while pending:
+        current = pending.pop()
+        if id(current) in seen:
+            continue
+        seen.add(id(current))
+        args = scrub(current.args)
+        if args is not current.args:
+            current.args = args
+        attributes = vars(current)
+        for name in _REDACTED_ATTRIBUTES:
+            if name in attributes:
+                attributes[name] = scrub(attributes[name])
+        for link in (current.__cause__, current.__context__):
+            if link is not None:
+                pending.append(link)
 
 
 class _NoRedirectHandler(urllib.request.HTTPRedirectHandler):

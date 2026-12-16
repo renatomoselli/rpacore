@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import base64
 import json
 import logging
 import os
@@ -26,6 +27,7 @@ from rpacore._notify_transport import (
     parse_headers,
     parse_secret_reference,
     read_credential,
+    redact_exception,
     resolve_headers,
     signature_headers,
 )
@@ -202,7 +204,13 @@ class EmailNotifier:
 
     def send(self, report: TransactionReport) -> None:
         """Build and send an HTML email with optional screenshot attachments."""
-        password = self._credentials.get("smtp_password") if self.auth else ""
+        password = ""
+        if self.auth:
+            # Checked before any connection: smtplib cannot send a non-ASCII
+            # password, and its own error would print the character.
+            password = read_credential(self._credentials, "smtp_password")
+            if not password.isascii():
+                raise ValueError("credential 'smtp_password' must be ASCII")
         report_payload = json.loads(render_json(report))
         transaction = report_payload["transaction"]
         assert isinstance(transaction, dict)
@@ -246,23 +254,40 @@ class EmailNotifier:
                         except OSError:
                             pass
 
-        session: smtplib.SMTP
-        if self.security == "ssl":
-            session = smtplib.SMTP_SSL(
-                self.host,
-                self.port,
-                timeout=self.timeout,
-                context=ssl.create_default_context(),
+        # What login sends: the password (LOGIN) and base64 of it, alone (LOGIN)
+        # or inside \0user\0password (PLAIN). A server reply that repeats one of
+        # them is redacted in the error, never in the delivery.
+        secrets: tuple[str, ...] = ()
+        if self.auth:
+            plain = f"\0{self.username}\0{password}".encode("utf-8")
+            secrets = (
+                password,
+                base64.b64encode(password.encode("ascii")).decode("ascii"),
+                base64.b64encode(plain).decode("ascii"),
             )
-        else:
-            session = smtplib.SMTP(self.host, self.port, timeout=self.timeout)
-        with session as smtp:
-            if self.security == "starttls":
-                # Raises SMTPNotSupportedError when the server does not offer it.
-                smtp.starttls(context=ssl.create_default_context())
-            if self.auth:
-                smtp.login(self.username, password)
-            smtp.sendmail(self.from_addr, self.to_addrs, msg.as_string())
+        try:
+            session: smtplib.SMTP
+            if self.security == "ssl":
+                session = smtplib.SMTP_SSL(
+                    self.host,
+                    self.port,
+                    timeout=self.timeout,
+                    context=ssl.create_default_context(),
+                )
+            else:
+                session = smtplib.SMTP(self.host, self.port, timeout=self.timeout)
+            with session as smtp:
+                if self.security == "starttls":
+                    # Raises SMTPNotSupportedError when the server does not offer it.
+                    smtp.starttls(context=ssl.create_default_context())
+                if self.auth:
+                    smtp.login(self.username, password)
+                smtp.sendmail(self.from_addr, self.to_addrs, msg.as_string())
+        except MemoryError:
+            raise
+        except Exception as exc:
+            redact_exception(exc, secrets)
+            raise
 
 
 class WebhookNotifier:
@@ -375,7 +400,14 @@ class WebhookNotifier:
 
     def send(self, report: TransactionReport) -> None:
         """POST a JSON payload to the configured webhook URL."""
-        header_values, _ = resolve_headers(self._headers, self._credentials)
+        header_values, header_credentials = resolve_headers(self._headers, self._credentials)
+        # The credential values and the whole header values built from them: a
+        # server may repeat either in an error.
+        secrets = list(header_credentials) + [
+            header_values[name]
+            for name, entry in self._headers.items()
+            if isinstance(entry, CredentialReference)
+        ]
         # The signing secret is read before the body is built, so an unusable
         # one stops the send before a connection. It stays apart from the
         # header values: it is never sent, only the signature is.
@@ -409,6 +441,7 @@ class WebhookNotifier:
         data = json.dumps(payload).encode("utf-8")
         if signing_key is not None:
             credential_name, signing_secret = signing_key
+            secrets.append(signing_secret)
             # One clock read per attempt: a retry sends the same id, derived
             # from the same bytes, with a timestamp of its own.
             header_values.update(
@@ -420,16 +453,24 @@ class WebhookNotifier:
                     int(time.time()),
                 )
             )
-        req = urllib.request.Request(
-            self.url,
-            data=data,
-            headers={"Content-Type": "application/json", **header_values},
-            method="POST",
-        )
-        with open_without_redirects(
-            req, timeout=self.timeout, bypass_proxy=self._bypass_proxy,
-        ) as resp:
-            resp.read()
+        try:
+            req = urllib.request.Request(
+                self.url,
+                data=data,
+                headers={"Content-Type": "application/json", **header_values},
+                method="POST",
+            )
+            with open_without_redirects(
+                req, timeout=self.timeout, bypass_proxy=self._bypass_proxy,
+            ) as resp:
+                resp.read()
+        except MemoryError:
+            raise
+        except Exception as exc:
+            # Edits the text in place; the type, the status and the response body
+            # a direct caller can still read stay as they were.
+            redact_exception(exc, tuple(secrets))
+            raise
 
 
 def _redact_url_credentials(parsed: urllib.parse.ParseResult) -> str:

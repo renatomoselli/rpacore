@@ -50,11 +50,18 @@ class RecordedRequest:
 
 @dataclass(frozen=True)
 class CannedResponse:
-    """What the server answers for a path."""
+    """What the server answers for a path.
+
+    ``reason`` replaces the standard reason phrase of the status line. ``raw``
+    is written to the socket as is, with no status line added, and the
+    connection is closed: it is how a test sends a malformed status line.
+    """
 
     status: int = 200
     headers: tuple[tuple[str, str], ...] = ()
     body: bytes = b""
+    reason: str | None = None
+    raw: bytes | None = None
 
 
 class _RecorderServer(ThreadingHTTPServer):
@@ -152,7 +159,11 @@ class HttpRecorder:
                     body=body,
                 ))
                 answer = recorder._answer_for(self.path)
-                self.send_response(answer.status)
+                if answer.raw is not None:
+                    self.wfile.write(answer.raw)
+                    self.close_connection = True
+                    return
+                self.send_response(answer.status, answer.reason)
                 for name, value in answer.headers:
                     self.send_header(name, value)
                 bodyless = answer.status in {204, 304} or answer.status < 200
@@ -323,7 +334,11 @@ class SmtpRecorder:
     first byte. ``offer_auth`` advertises ``AUTH`` with ``auth_mechanisms`` in
     every EHLO answer, before TLS too, so a client that logs in without TLS has a
     chance to do it. ``require_auth`` answers ``MAIL`` with 530 until a login
-    succeeded; any login is accepted. TLS uses the test certificate, which names
+    succeeded; any login is accepted. ``replies`` maps a command word to the
+    reply line sent instead of the usual answer; ``{line}`` in it stands for the
+    command line received, and for ``AUTH``, which answers after the credentials
+    arrived, ``{payload}`` stands for the last base64 payload received (the PLAIN
+    blob or the LOGIN password) and the login does not succeed. TLS uses the test certificate, which names
     only ``IP:127.0.0.1``. Use as a context manager so the thread stops, and read
     ``sessions`` and ``connections`` after the block: ``stop`` waits for every
     connection to finish.
@@ -339,12 +354,14 @@ class SmtpRecorder:
         offer_auth: bool = True,
         auth_mechanisms: tuple[str, ...] = ("PLAIN", "LOGIN"),
         require_auth: bool = False,
+        replies: dict[str, str] | None = None,
     ) -> None:
         self._offer_starttls = offer_starttls
         self._implicit_tls = implicit_tls
         self._offer_auth = offer_auth
         self._auth_mechanisms = auth_mechanisms
         self._require_auth = require_auth
+        self._replies = {verb.upper(): reply for verb, reply in (replies or {}).items()}
         self._lock = threading.Lock()
         self._sessions: list[SmtpSession] = []
         self._tls_context = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
@@ -448,7 +465,9 @@ class SmtpRecorder:
             verb = parts[0].upper()
             if verb == "AUTH":
                 session.auth_payloads.extend(parts[2:])
-            if verb in {"EHLO", "HELO"}:
+            if verb in self._replies and verb != "AUTH":
+                connection.sendall(self._replies[verb].replace("{line}", line).encode("latin-1") + b"\r\n")
+            elif verb in {"EHLO", "HELO"}:
                 connection.sendall(self._ehlo_answer(session))
             elif verb == "STARTTLS":
                 if self._offer_starttls and not session.tls:
@@ -479,6 +498,10 @@ class SmtpRecorder:
                     read_command(answer=True)
                 else:
                     connection.sendall(b"504 5.5.4 Unrecognized mechanism\r\n")
+                    continue
+                if "AUTH" in self._replies:
+                    reply = self._replies["AUTH"].replace("{payload}", session.auth_payloads[-1])
+                    connection.sendall(reply.encode("latin-1") + b"\r\n")
                     continue
                 authenticated = True
                 connection.sendall(b"235 2.7.0 Authentication successful\r\n")
