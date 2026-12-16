@@ -568,17 +568,17 @@ def test_auth_false_still_refuses_an_unverified_tls_session(
 
 
 @pytest.mark.parametrize(
-    "auth",
-    [
-        pytest.param({}, id="NTF-06-auth-absent"),
-        pytest.param({"auth": True}, id="NTF-06-auth-true"),
-    ],
-)
-@pytest.mark.parametrize(
     "extra",
     [
         pytest.param({}, id="default-port"),
         pytest.param({"port": 25, "username": "apikey"}, id="port-and-username"),
+    ],
+)
+@pytest.mark.parametrize(
+    "auth",
+    [
+        pytest.param({}, id="NTF-06-auth-absent"),
+        pytest.param({"auth": True}, id="NTF-06-auth-true"),
     ],
 )
 def test_none_mode_without_auth_false_is_refused_at_construction(
