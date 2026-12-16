@@ -121,17 +121,17 @@ def _server_for(security: str, **options: Any) -> SmtpRecorder:
 
 
 @pytest.mark.parametrize(
-    "security",
-    [
-        pytest.param("starttls", id="NTF-02-starttls"),
-        pytest.param("ssl", id="NTF-02-ssl"),
-    ],
-)
-@pytest.mark.parametrize(
     "mechanisms",
     [
         pytest.param(("PLAIN",), id="plain"),
         pytest.param(("LOGIN",), id="login"),
+    ],
+)
+@pytest.mark.parametrize(
+    "security",
+    [
+        pytest.param("starttls", id="NTF-02-starttls"),
+        pytest.param("ssl", id="NTF-02-ssl"),
     ],
 )
 def test_username_is_the_login_identity_and_from_addr_stays_the_sender(
