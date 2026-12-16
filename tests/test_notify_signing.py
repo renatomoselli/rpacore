@@ -425,6 +425,8 @@ _REFUSED_SECRETS = [
     ),
     _refused("whsec_" + _GOOD_TEXT + "A", [_GOOD_TEXT], "impossible-length"),
     _refused(_secret(64) + "=", [_key_text(64)], "excess-padding"),
+    _refused(_secret(24) + "=", [_key_text(24)], "excess-padding-24"),
+    _refused(_secret(24) + "==", [_key_text(24)], "excess-padding-24-twice"),
     _refused(_secret(64)[:-1], [_key_text(64)[:-1]], "short-padding"),
     _refused(_secret(23), [_key_text(23)], "23-bytes-padded"),
     _refused(_secret(23, padded=False), [_key_text(23, padded=False)], "23-bytes-unpadded"),

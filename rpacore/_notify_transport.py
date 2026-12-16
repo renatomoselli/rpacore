@@ -286,16 +286,20 @@ def _signing_key(secret: object, credential_name: str) -> bytes:
     if not secret.startswith(_SECRET_PREFIX):
         raise ValueError(form)
     encoded = secret[len(_SECRET_PREFIX):]
-    if "=" not in encoded:
-        encoded += "=" * (-len(encoded) % 4)
+    padded = encoded if "=" in encoded else encoded + "=" * (-len(encoded) % 4)
     key: bytes | None
     try:
-        key = base64.b64decode(encoded, validate=True)
+        key = base64.b64decode(padded, validate=True)
     except ValueError:
         key = None
     # Raised outside the handler, so the decoder's error, which can hold the value, is
-    # neither the cause nor the context.
+    # neither the cause nor the context. The decoder alone ignores excess pads after a
+    # complete quantum, so the encoded form must also be canonical: its padding fully
+    # present or fully stripped.
     if key is None or not _SECRET_MIN_BYTES <= len(key) <= _SECRET_MAX_BYTES:
+        raise ValueError(form)
+    canonical = base64.b64encode(key).decode("ascii")
+    if encoded not in (canonical, canonical.rstrip("=")):
         raise ValueError(form)
     return key
 
