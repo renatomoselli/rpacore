@@ -41,8 +41,8 @@ from rpacore.report import (
 )
 
 
-_SECURITY_MODES = ("starttls", "ssl")
-_DEFAULT_SMTP_PORTS = {"starttls": 587, "ssl": 465}
+_SECURITY_MODES = ("starttls", "ssl", "none")
+_DEFAULT_SMTP_PORTS = {"starttls": 587, "ssl": 465, "none": 25}
 
 # Tells an absent ``hmac_secret`` from one set to an unusable value such as None.
 _NOT_CONFIGURED: object = object()
@@ -65,18 +65,23 @@ class EmailNotifier:
 
     Config section: [notification.email]
       host      (str, required)
-      port      (int, default 587; 465 when security = "ssl")
+      port      (int, default 587; 465 when security = "ssl"; 25 when
+                 security = "none")
       from_addr (str, required)
       to_addrs  (list[str] or comma-separated str, required)
       attach_screenshots (bool, default true)
-      security  (str, "starttls" (default) or "ssl": TLS from the first byte)
-      auth      (bool, default true: log in with the smtp_password credential)
+      security  (str, "starttls" (default), "ssl" (TLS from the first byte) or
+                 "none" (no TLS))
+      auth      (bool, default true: log in with the smtp_password credential;
+                 false sends no login and never reads the credential)
       username  (str, default from_addr: the SMTP login identity; the sender
-                 address and the From header stay from_addr)
+                 address and the From header stay from_addr; not allowed when
+                 auth is false)
 
     Both TLS modes verify the server certificate and host name before any
     credential or message is sent; ``starttls`` raises when the server does
-    not offer STARTTLS.
+    not offer STARTTLS. ``security = "none"`` never encrypts and so requires
+    ``auth = false``: a login is never sent without TLS.
 
     Screenshots referenced in the report are attached as files if they
     exist on disk and attach_screenshots is true. Missing or unreadable
@@ -107,7 +112,7 @@ class EmailNotifier:
             raise type_error("notification.email.security", "str", security)
         if security not in _SECURITY_MODES:
             raise value_error(
-                "notification.email.security", "'starttls' or 'ssl'", security
+                "notification.email.security", "'starttls', 'ssl' or 'none'", security
             )
 
         port = cfg.get("port", _DEFAULT_SMTP_PORTS[security])
@@ -153,7 +158,8 @@ class EmailNotifier:
         # A defaulted username is not checked: a from_addr that smtplib cannot encode
         # fails at login, as in v0.4.1, instead of blaming a key nobody wrote.
         username = cfg.get("username", from_addr)
-        if "username" in cfg:
+        username_configured = "username" in cfg
+        if username_configured:
             if not isinstance(username, str):
                 raise type_error("notification.email.username", "str", username)
             if not username or not username.isascii():
@@ -167,6 +173,20 @@ class EmailNotifier:
                 "notification.email.attach_screenshots",
                 "bool",
                 attach_screenshots,
+            )
+
+        # Combinations come after every type and value check. Fixed text: the
+        # message names the keys and never a configured value.
+        if security == "none" and auth:
+            raise ValueError(
+                "notification.email.auth must be false when "
+                "notification.email.security is 'none': a login is never sent "
+                "without TLS"
+            )
+        if not auth and username_configured:
+            raise ValueError(
+                "notification.email.username must not be set when "
+                "notification.email.auth is false: no login is sent"
             )
 
         self.host: str = host

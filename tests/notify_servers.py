@@ -246,44 +246,29 @@ class HttpRecorder:
 class SmtpSession:
     """One SMTP connection as the server saw it.
 
-    ``commands`` holds every line the client sent, in order, including the lines
-    that follow ``AUTH`` (a base64 payload, or the LOGIN user name and password)
-    and excluding the message text. Decode AUTH payloads in the test.
+    ``commands`` holds every command line the client sent, in order, excluding the
+    message text and the lines that answer an ``AUTH`` challenge. ``auth_payloads``
+    holds the base64 text of every AUTH payload: the inline initial response (which
+    also stays in ``commands`` as part of its ``AUTH`` line) and each challenge answer
+    (the LOGIN user name and password), so a payload can never be mistaken for a verb.
     ``first_bytes`` is what the client sent before the server wrote anything; it
     is filled only for an implicit-TLS server, where the client must speak first.
     """
 
     commands: list[str] = field(default_factory=list)
+    auth_payloads: list[str] = field(default_factory=list)
     first_bytes: bytes = b""
     message: bytes = b""
     tls: bool = False
 
     @property
     def verbs(self) -> list[str]:
-        """The upper-case command words, in order, without the AUTH payload lines."""
+        """The upper-case command words, in order; AUTH payloads are not included."""
         return [line.split(" ", 1)[0].upper() for line in self.commands if line]
 
     def decoded_auth(self) -> list[str]:
         """The AUTH payloads, base64-decoded: PLAIN gives ``\\0user\\0password``."""
-        payloads: list[str] = []
-        capture = False
-        for line in self.commands:
-            parts = line.split(" ")
-            if parts[0].upper() == "AUTH":
-                capture = True
-                payloads.extend(
-                    base64.b64decode(part).decode("utf-8") for part in parts[2:]
-                )
-            elif capture and parts[0].upper() not in _SMTP_VERBS:
-                payloads.append(base64.b64decode(line).decode("utf-8"))
-            else:
-                capture = False
-        return payloads
-
-
-_SMTP_VERBS = frozenset({
-    "EHLO", "HELO", "STARTTLS", "AUTH", "MAIL", "RCPT", "DATA", "RSET", "NOOP", "QUIT",
-})
+        return [base64.b64decode(part).decode("utf-8") for part in self.auth_payloads]
 
 
 class _LineReader:
@@ -450,17 +435,19 @@ class SmtpRecorder:
         authenticated = False
         connection.sendall(b"220 rpacore-test-smtp ESMTP\r\n")
 
-        def read_command() -> str | None:
+        def read_command(*, answer: bool = False) -> str | None:
             raw = reader.readline()
             if raw is None:
                 return None
             line = raw.decode("iso-8859-1")
-            session.commands.append(line)
+            (session.auth_payloads if answer else session.commands).append(line)
             return line
 
         while (line := read_command()) is not None:
             parts = line.split(" ")
             verb = parts[0].upper()
+            if verb == "AUTH":
+                session.auth_payloads.extend(parts[2:])
             if verb in {"EHLO", "HELO"}:
                 connection.sendall(self._ehlo_answer(session))
             elif verb == "STARTTLS":
@@ -479,17 +466,17 @@ class SmtpRecorder:
                 if mechanism == "PLAIN":
                     if not inline:
                         connection.sendall(b"334 \r\n")
-                        read_command()
+                        read_command(answer=True)
                 elif mechanism == "LOGIN":
                     if not inline:
                         connection.sendall(
                             b"334 " + base64.b64encode(b"Username:") + b"\r\n"
                         )
-                        read_command()
+                        read_command(answer=True)
                     connection.sendall(
                         b"334 " + base64.b64encode(b"Password:") + b"\r\n"
                     )
-                    read_command()
+                    read_command(answer=True)
                 else:
                     connection.sendall(b"504 5.5.4 Unrecognized mechanism\r\n")
                     continue
