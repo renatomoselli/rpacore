@@ -19,6 +19,7 @@ from typing import Callable, Protocol, runtime_checkable
 
 from rpacore._notify_transport import (
     CredentialReference,
+    is_cleartext_remote_url,
     open_without_redirects,
     parse_headers,
     resolve_headers,
@@ -259,9 +260,16 @@ class WebhookNotifier:
 
         headers = parse_headers(cfg.get("headers", {}))
 
-        if credentials is None and any(
+        references_credential = any(
             isinstance(entry, CredentialReference) for entry in headers.values()
-        ):
+        )
+        if references_credential and is_cleartext_remote_url(url):
+            raise ValueError(
+                "notification.webhook.url must use https when "
+                "notification.webhook.headers references a credential, "
+                "unless the host is localhost or a loopback address"
+            )
+        if references_credential and credentials is None:
             raise ValueError(
                 "notification.webhook.headers references a credential, "
                 "so WebhookNotifier needs the credentials argument"
@@ -272,6 +280,8 @@ class WebhookNotifier:
         self.include_transaction: bool = include_transaction
         self.include_report: bool = include_report
         self._headers: dict[str, str | CredentialReference] = headers
+        # Only reachable for loopback: the https rule above refuses the rest.
+        self._bypass_proxy: bool = references_credential and parsed.scheme == "http"
         self._credentials: CredentialProvider | None = credentials
 
     def send(self, report: TransactionReport) -> None:
@@ -305,7 +315,7 @@ class WebhookNotifier:
             method="POST",
         )
         with open_without_redirects(
-            req, timeout=self.timeout, bypass_proxy=False,
+            req, timeout=self.timeout, bypass_proxy=self._bypass_proxy,
         ) as resp:
             resp.read()
 

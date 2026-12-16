@@ -2,6 +2,9 @@
 
 from __future__ import annotations
 
+import ipaddress
+import string
+import urllib.parse
 import urllib.request
 from dataclasses import dataclass
 from email.message import Message
@@ -11,6 +14,30 @@ from rpacore.credentials import CredentialProvider
 
 HEADERS_SETTING = "notification.webhook.headers"
 _REFERENCE_KEYS = frozenset({"credential", "prefix"})
+# RFC 9110 token characters. http.client accepts "X Y" as a name, so the
+# standard library does not enforce this.
+_TOKEN_CHARACTERS = frozenset(string.ascii_letters + string.digits + "!#$%&'*+-.^_`|~")
+# Names rpacore or the HTTP transport sets. The webhook-* names stay reserved
+# even without a signing secret, so an unsigned request cannot look signed.
+_RESERVED_NAMES = frozenset(
+    {
+        "connection",
+        "content-length",
+        "content-type",
+        "host",
+        "proxy-authorization",
+        "transfer-encoding",
+        "webhook-id",
+        "webhook-timestamp",
+        "webhook-signature",
+    }
+)
+# Secrets travel only as credential references, never as plain text.
+_REFERENCE_ONLY_NAMES = frozenset({"authorization", "cookie"})
+_LOOPBACK_NETWORKS = (
+    ipaddress.ip_network("127.0.0.0/8"),
+    ipaddress.ip_network("::1/128"),
+)
 
 
 @dataclass(frozen=True)
@@ -25,14 +52,31 @@ def parse_headers(value: object) -> dict[str, str | CredentialReference]:
     """Parse ``[notification.webhook].headers`` without reading any credential.
 
     An entry is a plain string or a ``{ credential = "<name>", prefix = "<text>" }``
-    table. Messages name the setting and the header, never a configured value.
+    table. Messages name the setting and the header, never a configured value,
+    a prefix, or an unknown key inside a reference.
     """
     if not isinstance(value, dict):
         raise TypeError(f"{HEADERS_SETTING} must be a table")
     headers: dict[str, str | CredentialReference] = {}
+    names_by_lowercase: dict[str, str] = {}
     for name, entry in value.items():
         if not isinstance(name, str):
             raise TypeError(f"{HEADERS_SETTING} names must be strings")
+        setting = f"{HEADERS_SETTING}[{name!r}]"
+        if not name or not set(name) <= _TOKEN_CHARACTERS:
+            raise ValueError(f"{setting} is not a valid HTTP header name")
+        lowercase = name.lower()
+        if lowercase in _RESERVED_NAMES:
+            raise ValueError(
+                f"{setting} is a reserved header name that rpacore or the "
+                "HTTP transport sets"
+            )
+        if lowercase in names_by_lowercase:
+            raise ValueError(
+                f"{setting} repeats {names_by_lowercase[lowercase]!r}; "
+                "header names must differ by more than letter case"
+            )
+        names_by_lowercase[lowercase] = name
         headers[name] = _parse_header_entry(name, entry)
     return headers
 
@@ -40,6 +84,13 @@ def parse_headers(value: object) -> dict[str, str | CredentialReference]:
 def _parse_header_entry(name: str, entry: object) -> str | CredentialReference:
     setting = f"{HEADERS_SETTING}[{name!r}]"
     if isinstance(entry, str):
+        if name.lower() in _REFERENCE_ONLY_NAMES:
+            raise ValueError(
+                f"{setting} must be a credential reference, not plain text: "
+                'use { credential = "<name>" } so the secret stays out of the '
+                "configuration file"
+            )
+        _check_header_text(setting, entry, trailing_space_allowed=False)
         return entry
     if not isinstance(entry, dict):
         raise TypeError(
@@ -57,7 +108,50 @@ def _parse_header_entry(name: str, entry: object) -> str | CredentialReference:
     prefix = entry.get("prefix", "")
     if not isinstance(prefix, str):
         raise TypeError(f"{setting}.prefix must be a string")
+    _check_header_text(f"{setting}.prefix", prefix, trailing_space_allowed=True)
     return CredentialReference(name=credential, prefix=prefix)
+
+
+def _is_printable_ascii(text: str) -> bool:
+    return all(" " <= char <= "~" for char in text)
+
+
+def _check_header_text(setting: str, text: str, *, trailing_space_allowed: bool) -> None:
+    """Refuse text that ``http.client`` would reject or that ends up ambiguous.
+
+    A ``prefix`` may end in spaces, because ``Bearer `` precedes the value. The
+    message names ``setting`` and never ``text``: the standard library would
+    print a rejected value, and with a credential appended that is the secret.
+    """
+    if not _is_printable_ascii(text):
+        raise ValueError(f"{setting} must be printable ASCII")
+    if text.startswith(" "):
+        raise ValueError(f"{setting} must not start with a space")
+    if not trailing_space_allowed and text.endswith(" "):
+        raise ValueError(f"{setting} must not end with a space")
+
+
+def is_cleartext_remote_url(url: str) -> bool:
+    """Say whether ``url`` is ``http`` to a host other than this machine.
+
+    Loopback means ``localhost`` or an IP literal in ``127.0.0.0/8`` or
+    ``::1/128``. The ranges are named instead of using ``is_loopback``, which
+    answers differently for IPv4-mapped addresses on Python 3.11 and 3.12, so
+    ``::ffff:127.0.0.1`` is remote everywhere. No name is resolved. A URL that
+    does not parse, or has no host, is not reported as cleartext.
+    """
+    try:
+        parsed = urllib.parse.urlparse(url)
+    except ValueError:
+        return False
+    host = parsed.hostname
+    if parsed.scheme != "http" or not host or host == "localhost":
+        return False
+    try:
+        address = ipaddress.ip_address(host)
+    except ValueError:
+        return True
+    return not any(address in network for network in _LOOPBACK_NETWORKS)
 
 
 def read_credential(credentials: CredentialProvider, name: str) -> str:
@@ -89,6 +183,13 @@ def resolve_headers(
                 f"{HEADERS_SETTING} references credential '{entry.name}' "
                 "but no credentials provider was given"
             )
+        # Checked before the read: http.client prints a rejected value, and
+        # with a prefix in front that value is the credential.
+        _check_header_text(
+            f"{HEADERS_SETTING}[{name!r}].prefix",
+            entry.prefix,
+            trailing_space_allowed=True,
+        )
         value = read_credential(credentials, entry.name)
         _check_header_credential(entry.name, value)
         resolved[name] = entry.prefix + value
@@ -99,7 +200,7 @@ def resolve_headers(
 def _check_header_credential(name: str, value: str) -> None:
     if not value:
         raise ValueError(f"credential '{name}' must not be empty")
-    if not all(" " <= char <= "~" for char in value) or value[0] == " " or value[-1] == " ":
+    if not _is_printable_ascii(value) or value[0] == " " or value[-1] == " ":
         raise ValueError(
             f"credential '{name}' must be printable ASCII "
             "without leading or trailing whitespace"
