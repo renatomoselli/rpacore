@@ -18,11 +18,16 @@ from email.mime.text import MIMEText
 from typing import Callable, Protocol, runtime_checkable
 
 from rpacore._notify_transport import (
+    HMAC_SETTING,
     CredentialReference,
     is_cleartext_remote_url,
+    message_id,
     open_without_redirects,
     parse_headers,
+    parse_secret_reference,
+    read_credential,
     resolve_headers,
+    signature_headers,
 )
 from rpacore._validation import type_error, value_error
 from rpacore.credentials import CredentialProvider
@@ -34,6 +39,10 @@ from rpacore.report import (
     render_json,
     render_text,
 )
+
+
+# Tells an absent ``hmac_secret`` from one set to an unusable value such as None.
+_NOT_CONFIGURED: object = object()
 
 
 @runtime_checkable
@@ -198,9 +207,12 @@ class WebhookNotifier:
       include_report      (bool, default false)
       headers             (table, optional): each entry is a plain string or
                           { credential = "<name>", prefix = "<text>" }
+      hmac_secret         (table, optional): { credential = "<name>" }; the
+                          credential is ``whsec_`` plus base64 of 24 to 64
+                          bytes, and each POST is signed as Standard Webhooks
 
-    A header that references a credential reads it from the optional
-    ``credentials`` provider on every send, never at construction.
+    A header or signing secret that references a credential reads it from the
+    optional ``credentials`` provider on every send, never at construction.
 
     Only http and https URLs are accepted. Private, loopback, and link-local
     hosts are allowed because webhook URLs are trusted operator configuration.
@@ -260,6 +272,11 @@ class WebhookNotifier:
 
         headers = parse_headers(cfg.get("headers", {}))
 
+        signing_raw = cfg.get("hmac_secret", _NOT_CONFIGURED)
+        signing: CredentialReference | None = None
+        if signing_raw is not _NOT_CONFIGURED:
+            signing = parse_secret_reference(signing_raw, HMAC_SETTING)
+
         references_credential = any(
             isinstance(entry, CredentialReference) for entry in headers.values()
         )
@@ -269,10 +286,11 @@ class WebhookNotifier:
                 "notification.webhook.headers references a credential, "
                 "unless the host is localhost or a loopback address"
             )
-        if references_credential and credentials is None:
+        if (references_credential or signing is not None) and credentials is None:
             raise ValueError(
-                "notification.webhook.headers references a credential, "
-                "so WebhookNotifier needs the credentials argument"
+                "notification.webhook.headers or notification.webhook.hmac_secret "
+                "references a credential, so WebhookNotifier needs the "
+                "credentials argument"
             )
 
         self.url: str = url
@@ -280,6 +298,7 @@ class WebhookNotifier:
         self.include_transaction: bool = include_transaction
         self.include_report: bool = include_report
         self._headers: dict[str, str | CredentialReference] = headers
+        self._signing: CredentialReference | None = signing
         # Only reachable for loopback: the https rule above refuses the rest.
         self._bypass_proxy: bool = references_credential and parsed.scheme == "http"
         self._credentials: CredentialProvider | None = credentials
@@ -287,6 +306,16 @@ class WebhookNotifier:
     def send(self, report: TransactionReport) -> None:
         """POST a JSON payload to the configured webhook URL."""
         header_values, _ = resolve_headers(self._headers, self._credentials)
+        # The signing secret is read before the body is built, so an unusable
+        # one stops the send before a connection. It stays apart from the
+        # header values: it is never sent, only the signature is.
+        signing_key: tuple[str, str] | None = None
+        if self._signing is not None:
+            assert self._credentials is not None
+            signing_key = (
+                self._signing.name,
+                read_credential(self._credentials, self._signing.name),
+            )
         report_payload = json.loads(render_json(report))
         transaction = report_payload["transaction"]
         assert isinstance(transaction, dict)
@@ -308,6 +337,19 @@ class WebhookNotifier:
         if self.include_report:
             payload["report"] = report_payload
         data = json.dumps(payload).encode("utf-8")
+        if signing_key is not None:
+            credential_name, signing_secret = signing_key
+            # One clock read per attempt: a retry sends the same id, derived
+            # from the same bytes, with a timestamp of its own.
+            header_values.update(
+                signature_headers(
+                    signing_secret,
+                    credential_name,
+                    message_id(data),
+                    data,
+                    int(time.time()),
+                )
+            )
         req = urllib.request.Request(
             self.url,
             data=data,

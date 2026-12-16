@@ -2,6 +2,9 @@
 
 from __future__ import annotations
 
+import base64
+import hashlib
+import hmac
 import ipaddress
 import string
 import urllib.parse
@@ -13,6 +16,10 @@ from typing import IO
 from rpacore.credentials import CredentialProvider
 
 HEADERS_SETTING = "notification.webhook.headers"
+HMAC_SETTING = "notification.webhook.hmac_secret"
+_SECRET_PREFIX = "whsec_"
+_SECRET_MIN_BYTES = 24
+_SECRET_MAX_BYTES = 64
 _REFERENCE_KEYS = frozenset({"credential", "prefix"})
 # RFC 9110 token characters. http.client accepts "X Y" as a name, so the
 # standard library does not enforce this.
@@ -112,6 +119,26 @@ def _parse_header_entry(name: str, entry: object) -> str | CredentialReference:
     return CredentialReference(name=credential, prefix=prefix)
 
 
+def parse_secret_reference(value: object, field: str) -> CredentialReference:
+    """Parse ``{ credential = "<name>" }``, the form of ``hmac_secret``.
+
+    The table holds exactly one key. Messages name ``field`` and never a
+    configured value or an unknown key.
+    """
+    if not isinstance(value, dict):
+        raise TypeError(f"{field} must be a table with a 'credential' key")
+    if "credential" not in value:
+        raise ValueError(f"{field} needs a 'credential' key")
+    if len(value) != 1:
+        raise ValueError(f"{field} allows only the key 'credential'")
+    name = value["credential"]
+    if not isinstance(name, str):
+        raise TypeError(f"{field}.credential must be a string")
+    if not name:
+        raise ValueError(f"{field}.credential must not be empty")
+    return CredentialReference(name=name)
+
+
 def _is_printable_ascii(text: str) -> bool:
     return all(" " <= char <= "~" for char in text)
 
@@ -205,6 +232,67 @@ def _check_header_credential(name: str, value: str) -> None:
             f"credential '{name}' must be printable ASCII "
             "without leading or trailing whitespace"
         )
+
+
+def message_id(body: bytes) -> str:
+    """Return the ``webhook-id`` for ``body``: the same bytes give the same id."""
+    return "msg_" + hashlib.sha256(body).hexdigest()[:32]
+
+
+def signature_headers(
+    secret: str,
+    credential_name: str,
+    message_id: str,
+    body: bytes,
+    timestamp: int,
+) -> dict[str, str]:
+    """Return the three Standard Webhooks headers for ``body``.
+
+    The signature is ``v1,`` and the base64 HMAC-SHA256 of
+    ``<message_id>.<timestamp>.<body>``, keyed with the decoded part of
+    ``secret`` after ``whsec_``. The caller supplies the id and the clock, so
+    the function is pure. Errors name ``credential_name`` and the expected
+    form, never the secret.
+    """
+    key = _signing_key(secret, credential_name)
+    signed = f"{message_id}.{timestamp}.".encode("utf-8") + body
+    digest = hmac.new(key, signed, hashlib.sha256).digest()
+    return {
+        "webhook-id": message_id,
+        "webhook-timestamp": str(timestamp),
+        "webhook-signature": "v1," + base64.b64encode(digest).decode("ascii"),
+    }
+
+
+def _signing_key(secret: object, credential_name: str) -> bytes:
+    """Decode ``whsec_`` plus base64 of 24 to 64 bytes, refusing anything else.
+
+    The alphabet is strict, so a stray newline or other character is refused
+    instead of dropped. Padding may be left out, but a padded value must be
+    padded correctly. The decoder's own error is dropped, not chained: it could carry
+    the value.
+    """
+    if not isinstance(secret, str):
+        raise TypeError(f"credential '{credential_name}' must be a string")
+    form = (
+        f"credential '{credential_name}' must be '{_SECRET_PREFIX}' followed by "
+        f"base64 of {_SECRET_MIN_BYTES} to {_SECRET_MAX_BYTES} bytes"
+    )
+    if not secret.startswith(_SECRET_PREFIX):
+        raise ValueError(form)
+    encoded = secret[len(_SECRET_PREFIX):]
+    if "=" not in encoded:
+        encoded += "=" * (-len(encoded) % 4)
+    key: bytes | None
+    try:
+        key = base64.b64decode(encoded, validate=True)
+    except ValueError:
+        key = None
+    # Raised outside the handler, so the decoder's error, which can hold the value, is
+    # neither the cause nor the context.
+    if key is None or not _SECRET_MIN_BYTES <= len(key) <= _SECRET_MAX_BYTES:
+        raise ValueError(form)
+    return key
 
 
 class _NoRedirectHandler(urllib.request.HTTPRedirectHandler):
