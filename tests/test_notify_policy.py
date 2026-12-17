@@ -85,7 +85,7 @@ def test_dispatch_filters_a_mixed_policy_list_by_report_status(
 ) -> None:
     always = _RecordingNotifier("always")
     failure = _RecordingNotifier("failure")
-    never = _RecordingNotifier("never")
+    never = _RecordingNotifier("never", summary=True)
 
     dispatch([always, failure, never], _make_report(status=status))
 
@@ -108,6 +108,8 @@ def test_dispatch_uses_policy_from_real_notifier_config(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     settings: dict[str, object] = {"notify_on": notify_on}
+    if notify_on == "never":
+        settings["summary"] = True
     if section == "email":
         settings.update(
             {
@@ -123,6 +125,10 @@ def test_dispatch_uses_policy_from_real_notifier_config(
     )
     reports: list[TransactionReport] = []
     monkeypatch.setattr(notifier, "send", reports.append)
+    if section == "email" and notify_on == "never":
+        monkeypatch.setattr(
+            notifier, "send_summary", lambda summary: None, raising=False
+        )
 
     dispatch([notifier], _make_report(status=Status.FAILED))
     dispatch([notifier], _make_report(status=Status.SUCCESSFUL))
@@ -197,3 +203,286 @@ def test_notification_policy_rejects_invalid_notify_on(
         NotificationPolicy(notify_on=value)
 
     assert str(caught.value).startswith("notify_on ")
+
+
+def _policy_config(
+    section: str, settings: dict[str, object]
+) -> dict[str, object]:
+    values = dict(settings)
+    if section == "email":
+        values.setdefault("host", "smtp.invalid")
+        values.setdefault("from_addr", "from@invalid")
+        values.setdefault("to_addrs", ["to@invalid"])
+    else:
+        values.setdefault("url", "https://hooks.invalid/notify")
+    return {"notification": {section: values}}
+
+
+_INVALID_SUMMARY_VALUES = [
+    ("summary", "true", TypeError, "string"),
+    ("summary", 1, TypeError, "integer"),
+    ("summary_interval", 0, ValueError, "zero"),
+    ("summary_interval", -1, ValueError, "negative"),
+    ("summary_interval", float("inf"), ValueError, "infinite"),
+    ("summary_interval", float("nan"), ValueError, "nan"),
+    ("summary_interval", True, TypeError, "bool"),
+    ("summary_interval", "60", TypeError, "string"),
+    ("summary_every_items", 0, ValueError, "zero"),
+    ("summary_every_items", 1.5, TypeError, "float"),
+    ("summary_every_items", True, TypeError, "bool"),
+]
+
+
+@pytest.mark.parametrize(
+    ("section", "field", "value", "error_type"),
+    [
+        pytest.param(
+            section,
+            field,
+            value,
+            error_type,
+            id=f"NPL-21-{section}-{field}-{label}",
+        )
+        for section in ("email", "webhook")
+        for field, value, error_type, label in _INVALID_SUMMARY_VALUES
+    ],
+)
+def test_build_notifiers_rejects_invalid_summary_values(
+    section: str,
+    field: str,
+    value: object,
+    error_type: type[Exception],
+) -> None:
+    settings = {field: value}
+    if field != "summary":
+        settings["summary"] = True
+
+    with pytest.raises(error_type) as caught:
+        build_notifiers(
+            _policy_config(section, settings), EnvCredentialProvider()
+        )
+
+    assert str(caught.value).startswith(f"notification.{section}.{field} ")
+
+
+@pytest.mark.parametrize(
+    ("field", "value", "error_type"),
+    [
+        pytest.param(
+            field,
+            value,
+            error_type,
+            id=f"NPL-22-direct-{field}-{label}",
+        )
+        for field, value, error_type, label in _INVALID_SUMMARY_VALUES
+    ],
+)
+def test_notification_policy_rejects_invalid_summary_values(
+    field: str,
+    value: object,
+    error_type: type[Exception],
+) -> None:
+    settings = {field: value}
+    if field != "summary":
+        settings["summary"] = True
+
+    with pytest.raises(error_type) as caught:
+        NotificationPolicy(**settings)
+
+    assert str(caught.value).startswith(f"{field} ")
+
+
+_INVALID_POLICY_COMBINATIONS = [
+    ({"summary_interval": 60}, "summary_interval", "interval-without-summary"),
+    (
+        {"summary_every_items": 5},
+        "summary_every_items",
+        "count-without-summary",
+    ),
+    ({"notify_on": "never"}, "notify_on", "never-without-summary"),
+]
+
+
+@pytest.mark.parametrize(
+    ("section", "settings", "key"),
+    [
+        pytest.param(
+            section,
+            settings,
+            key,
+            id=f"NPL-21-{section}-{label}",
+        )
+        for section in ("email", "webhook")
+        for settings, key, label in _INVALID_POLICY_COMBINATIONS
+    ],
+)
+def test_build_notifiers_rejects_invalid_policy_combinations(
+    section: str, settings: dict[str, object], key: str
+) -> None:
+    with pytest.raises(ValueError) as caught:
+        build_notifiers(
+            _policy_config(section, settings), EnvCredentialProvider()
+        )
+
+    assert str(caught.value).startswith(f"notification.{section}.{key} ")
+
+
+@pytest.mark.parametrize(
+    ("settings", "key"),
+    [
+        pytest.param(settings, key, id=f"NPL-22-direct-{label}")
+        for settings, key, label in _INVALID_POLICY_COMBINATIONS
+    ],
+)
+def test_notification_policy_rejects_invalid_combinations(
+    settings: dict[str, object], key: str
+) -> None:
+    with pytest.raises(ValueError) as caught:
+        NotificationPolicy(**settings)
+
+    assert str(caught.value).startswith(f"{key} ")
+
+
+@pytest.mark.parametrize(
+    "section",
+    [
+        pytest.param("email", id="NPL-21-email-never-with-summary"),
+        pytest.param("webhook", id="NPL-21-webhook-never-with-summary"),
+    ],
+)
+def test_build_notifiers_accepts_never_with_summary(section: str) -> None:
+    notifier, = build_notifiers(
+        _policy_config(section, {"notify_on": "never", "summary": True}),
+        EnvCredentialProvider(),
+    )
+
+    assert notifier.policy.notify_on == "never"
+    assert notifier.policy.summary is True
+
+
+@pytest.mark.parametrize(
+    ("section", "full"),
+    [
+        pytest.param(section, full, id=f"NPL-22-{section}-{label}")
+        for section in ("email", "webhook")
+        for full, label in ((False, "defaults"), (True, "full"))
+    ],
+)
+def test_build_notifiers_carries_every_policy_field_and_default(
+    section: str, full: bool
+) -> None:
+    settings: dict[str, object] = {}
+    expected = NotificationPolicy()
+    if full:
+        settings = {
+            "notify_on": "never",
+            "summary": True,
+            "summary_interval": 12.5,
+            "summary_every_items": 4,
+        }
+        expected = NotificationPolicy(**settings)
+
+    notifier, = build_notifiers(
+        _policy_config(section, settings), EnvCredentialProvider()
+    )
+
+    assert isinstance(notifier.policy, NotificationPolicy)
+    assert notifier.policy == expected
+
+
+@pytest.mark.parametrize(
+    "full",
+    [
+        pytest.param(False, id="NPL-22-direct-defaults"),
+        pytest.param(True, id="NPL-22-direct-full"),
+    ],
+)
+def test_notification_policy_carries_valid_fields_and_defaults(full: bool) -> None:
+    policy = (
+        NotificationPolicy(
+            notify_on="never",
+            summary=True,
+            summary_interval=0.25,
+            summary_every_items=1,
+        )
+        if full
+        else NotificationPolicy()
+    )
+    expected = (
+        ("never", True, 0.25, 1)
+        if full
+        else ("always", False, None, None)
+    )
+
+    assert (
+        policy.notify_on,
+        policy.summary,
+        policy.summary_interval,
+        policy.summary_every_items,
+    ) == expected
+
+
+class _DefaultNotifier:
+    def __init__(self) -> None:
+        self.reports: list[TransactionReport] = []
+
+    def send(self, report: TransactionReport) -> None:
+        self.reports.append(report)
+
+
+@pytest.mark.parametrize(
+    "status",
+    [
+        pytest.param(Status.SUCCESSFUL, id="NPL-23-default-successful"),
+        pytest.param(Status.FAILED, id="NPL-23-default-failed"),
+    ],
+)
+def test_dispatch_defaults_a_custom_notifier_without_policy(status: Status) -> None:
+    notifier = _DefaultNotifier()
+
+    dispatch([notifier], _make_report(status=status))
+
+    assert [report.status for report in notifier.reports] == [status]
+
+
+class _NoSummaryNotifier:
+    def __init__(self, policy: object) -> None:
+        self.policy = policy
+        self.reports: list[TransactionReport] = []
+
+    def send(self, report: TransactionReport) -> None:
+        self.reports.append(report)
+
+
+@pytest.mark.parametrize(
+    "invalid_kind",
+    [
+        pytest.param("wrong-policy", id="NPL-23-dispatch-wrong-policy"),
+        pytest.param("missing-summary", id="NPL-23-dispatch-missing-send-summary"),
+        pytest.param("noncallable-summary", id="NPL-23-dispatch-noncallable-send-summary"),
+    ],
+)
+def test_dispatch_validates_every_policy_before_any_send(
+    invalid_kind: str,
+) -> None:
+    valid = _RecordingNotifier("always")
+    policy: object = (
+        "failure"
+        if invalid_kind == "wrong-policy"
+        else NotificationPolicy(summary=True)
+    )
+    invalid = _NoSummaryNotifier(policy)
+    if invalid_kind == "noncallable-summary":
+        invalid.send_summary = None
+
+    with pytest.raises(TypeError) as caught:
+        dispatch(
+            [valid, invalid],
+            _make_report(status=Status.FAILED),
+        )
+
+    assert type(invalid).__name__ in str(caught.value)
+    expected = "policy must be" if invalid_kind == "wrong-policy" else "send_summary"
+    assert expected in str(caught.value)
+    assert valid.reports == []
+    assert invalid.reports == []

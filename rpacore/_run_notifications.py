@@ -96,6 +96,7 @@ class _RunNotifications:
         run_summary: QueueRunSummary,
         now_utc: Callable[[], datetime],
     ) -> None:
+        policies = [(notifier, _notifier_policy(notifier)) for notifier in notifiers]
         self._always: list[Notifier] = []
         self._failure: list[Notifier] = []
         self._windows: list[_Window] = []
@@ -104,8 +105,7 @@ class _RunNotifications:
         self._log = log
         self._run_summary = run_summary
         self.settled_any = False
-        for notifier in notifiers:
-            policy = _notifier_policy(notifier)
+        for notifier, policy in policies:
             if policy.notify_on == "always":
                 self._always.append(notifier)
             elif policy.notify_on == "failure":

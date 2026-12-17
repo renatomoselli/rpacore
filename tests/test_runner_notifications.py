@@ -11,7 +11,7 @@ from rpacore.context import ProcessContext
 from rpacore.credentials import EnvCredentialProvider
 from rpacore.engine import Engine
 from rpacore.exceptions import BusinessException, SystemException
-from rpacore.notify import build_notifiers
+from rpacore.notify import NotificationPolicy, build_notifiers
 from rpacore.queue import (
     QueueAttemptOutcome,
     QueueItem,
@@ -46,8 +46,6 @@ def _runners(requirement: str):
 
 
 def _policy(notify_on: str):
-    from rpacore.notify import NotificationPolicy
-
     return NotificationPolicy(notify_on=notify_on)
 
 
@@ -178,6 +176,7 @@ def _run(
     notifiers,
     after_item=None,
     transition_sink=None,
+    transaction_db_path=None,
 ):
     if runner_name == "worker":
         return run_queue_worker(
@@ -190,6 +189,7 @@ def _run(
             notifiers=notifiers,
             after_item=after_item,
             transition_sink=transition_sink,
+            transaction_db_path=transaction_db_path,
             max_items=expected_claims,
             poll_interval=0.01,
             max_poll_interval=0.02,
@@ -204,6 +204,7 @@ def _run(
         notifiers=notifiers,
         after_item=after_item,
         transition_sink=transition_sink,
+        transaction_db_path=transaction_db_path,
     )
 
 
@@ -580,3 +581,53 @@ def test_failure_notification_fatal_signal_preserves_settled_item(
     assert [attempt.outcome for attempt in queue.list_attempts("failed")] == [
         QueueAttemptOutcome.FAILED
     ]
+
+
+@pytest.mark.parametrize(
+    ("runner_name", "invalid_kind"),
+    [
+        pytest.param(
+            runner,
+            invalid_kind,
+            id=f"NPL-23-{runner}-{label}",
+        )
+        for runner in ("loop", "worker")
+        for invalid_kind, label in (
+            ("wrong-policy", "wrong-policy"),
+            ("missing-summary", "missing-send-summary"),
+            ("noncallable-summary", "noncallable-send-summary"),
+        )
+    ],
+)
+def test_runner_rejects_invalid_notifier_policy_before_storage_or_claim(
+    tmp_path: Path, runner_name: str, invalid_kind: str
+) -> None:
+    queue = FakeRemoteQueue([_item("not-claimed")])
+    valid = _RecordingNotifier()
+    invalid = _RecordingNotifier()
+    invalid.policy = (
+        "failure"
+        if invalid_kind == "wrong-policy"
+        else NotificationPolicy(summary=True)
+    )
+    if invalid_kind == "noncallable-summary":
+        invalid.send_summary = None
+    transaction_db = tmp_path / "transactions.db"
+
+    with pytest.raises(TypeError) as caught:
+        _run(
+            runner_name,
+            queue,
+            _build(_SuccessStep),
+            expected_claims=1,
+            notifiers=[valid, invalid],
+            transaction_db_path=str(transaction_db),
+        )
+
+    assert type(invalid).__name__ in str(caught.value)
+    expected = "policy must be" if invalid_kind == "wrong-policy" else "send_summary"
+    assert expected in str(caught.value)
+    assert not transaction_db.exists()
+    assert queue.call_count("next_item") == 0
+    assert valid.reports == []
+    assert invalid.reports == []

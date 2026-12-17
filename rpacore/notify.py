@@ -5,6 +5,7 @@ from __future__ import annotations
 import base64
 import json
 import logging
+import math
 import os
 import smtplib
 import socket
@@ -70,30 +71,86 @@ def _validate_notify_on(notify_on: object, key: str) -> None:
         raise value_error(key, "'always', 'failure' or 'never'", notify_on)
 
 
+def _validate_policy(
+    notify_on: object,
+    summary: object,
+    summary_interval: object,
+    summary_every_items: object,
+    prefix: str,
+) -> None:
+    _validate_notify_on(notify_on, f"{prefix}notify_on")
+    if not isinstance(summary, bool):
+        raise type_error(f"{prefix}summary", "bool", summary)
+    if summary_interval is not None:
+        if isinstance(summary_interval, bool) or not isinstance(
+            summary_interval, (int, float)
+        ):
+            raise type_error(f"{prefix}summary_interval", "int | float", summary_interval)
+        if not math.isfinite(summary_interval) or summary_interval <= 0:
+            raise value_error(
+                f"{prefix}summary_interval", "finite number > 0", summary_interval
+            )
+    if summary_every_items is not None:
+        if isinstance(summary_every_items, bool) or not isinstance(
+            summary_every_items, int
+        ):
+            raise type_error(f"{prefix}summary_every_items", "int", summary_every_items)
+        if summary_every_items < 1:
+            raise value_error(
+                f"{prefix}summary_every_items", "int >= 1", summary_every_items
+            )
+    if summary_interval is not None and not summary:
+        raise ValueError(
+            f"{prefix}summary_interval requires {prefix}summary to be true"
+        )
+    if summary_every_items is not None and not summary:
+        raise ValueError(
+            f"{prefix}summary_every_items requires {prefix}summary to be true"
+        )
+    if notify_on == "never" and not summary:
+        raise ValueError(
+            f"{prefix}notify_on = 'never' requires {prefix}summary to be true"
+        )
+
+
 @dataclass(frozen=True)
 class NotificationPolicy:
     """Which item reports a notifier receives and whether it sends summaries."""
 
     notify_on: Literal["always", "failure", "never"] = "always"
     summary: bool = False
+    summary_interval: float | None = None
+    summary_every_items: int | None = None
 
     def __post_init__(self) -> None:
-        _validate_notify_on(self.notify_on, "notify_on")
-        if not isinstance(self.summary, bool):
-            raise type_error("summary", "bool", self.summary)
+        _validate_policy(
+            self.notify_on,
+            self.summary,
+            self.summary_interval,
+            self.summary_every_items,
+            "",
+        )
 
 
 def _policy_from_section(
     cfg: dict[str, object], section: str
 ) -> NotificationPolicy:
     notify_on = cfg.get("notify_on", "always")
-    _validate_notify_on(notify_on, f"notification.{section}.notify_on")
     summary = cfg.get("summary", False)
-    if not isinstance(summary, bool):
-        raise type_error(f"notification.{section}.summary", "bool", summary)
+    summary_interval = cfg.get("summary_interval")
+    summary_every_items = cfg.get("summary_every_items")
+    _validate_policy(
+        notify_on,
+        summary,
+        summary_interval,
+        summary_every_items,
+        f"notification.{section}.",
+    )
     return NotificationPolicy(
         notify_on=cast(Literal["always", "failure", "never"], notify_on),
-        summary=summary,
+        summary=cast(bool, summary),
+        summary_interval=cast("float | None", summary_interval),
+        summary_every_items=cast("int | None", summary_every_items),
     )
 
 
@@ -107,6 +164,11 @@ def _notifier_policy(notifier: Notifier) -> NotificationPolicy:
     if not isinstance(policy, NotificationPolicy):
         raise TypeError(
             f"{type(notifier).__name__}.policy must be a NotificationPolicy"
+        )
+    if policy.summary and not callable(getattr(notifier, "send_summary", None)):
+        raise TypeError(
+            f"{type(notifier).__name__}.send_summary must be callable "
+            "when policy.summary is true"
         )
     return policy
 
@@ -649,8 +711,8 @@ def dispatch(
     The transaction outcome is never affected by notification failures.
     """
     log = logger if logger is not None else get_logger()
-    for notifier in notifiers:
-        policy = _notifier_policy(notifier)
+    policies = [(notifier, _notifier_policy(notifier)) for notifier in notifiers]
+    for notifier, policy in policies:
         if policy.notify_on == "never":
             continue
         if policy.notify_on == "failure" and report.status is not Status.FAILED:
