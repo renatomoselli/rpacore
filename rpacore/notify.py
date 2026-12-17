@@ -42,6 +42,7 @@ from rpacore.report import (
     render_json,
     render_text,
 )
+from rpacore.status import Status
 
 
 # The valid ``notification.email.security`` modes and the port each one defaults to.
@@ -57,17 +58,28 @@ class Notifier(Protocol):
         ...
 
 
+def _validate_notify_on(notify_on: object, key: str) -> None:
+    if not isinstance(notify_on, str):
+        raise type_error(key, "str", notify_on)
+    if notify_on not in {"always", "failure", "never"}:
+        raise value_error(key, "'always', 'failure' or 'never'", notify_on)
+
+
 @dataclass(frozen=True)
 class NotificationPolicy:
     """Which item reports a notifier receives."""
 
     notify_on: Literal["always", "failure", "never"] = "always"
 
+    def __post_init__(self) -> None:
+        _validate_notify_on(self.notify_on, "notify_on")
+
 
 def _policy_from_section(
     cfg: dict[str, object], section: str
 ) -> NotificationPolicy:
     notify_on = cfg.get("notify_on", "always")
+    _validate_notify_on(notify_on, f"notification.{section}.notify_on")
     return NotificationPolicy(
         notify_on=cast(Literal["always", "failure", "never"], notify_on)
     )
@@ -586,7 +598,7 @@ def dispatch(
     logger: logging.Logger | None = None,
     on_failure: Callable[[str], None] | None = None,
 ) -> None:
-    """Send a report through all configured notifiers.
+    """Send a report through notifiers whose policy selects its status.
 
     Temporary transport failures get at most three attempts, with waits of
     1 then 2 seconds. Every attempt receives an isolated snapshot. Delivery
@@ -597,7 +609,13 @@ def dispatch(
     The transaction outcome is never affected by notification failures.
     """
     log = logger if logger is not None else get_logger()
-    _dispatch_item(notifiers, report, log=log, on_failure=on_failure)
+    for notifier in notifiers:
+        policy = _notifier_policy(notifier)
+        if policy.notify_on == "never":
+            continue
+        if policy.notify_on == "failure" and report.status is not Status.FAILED:
+            continue
+        _dispatch_item([notifier], report, log=log, on_failure=on_failure)
 
 
 def build_notifiers(

@@ -26,7 +26,7 @@ from rpacore.manifest import (
     load_project_manifest,
     resolve_project_entrypoint,
 )
-from rpacore.notify import EmailNotifier, Notifier, WebhookNotifier, build_notifiers, dispatch
+from rpacore.notify import EmailNotifier, NotificationPolicy, Notifier, WebhookNotifier, build_notifiers, dispatch
 from rpacore.outcome import OutcomeCategory, RetryDisposition
 from rpacore.paths import atomic_output_path, resolve_config_path, resolve_config_paths
 from rpacore.persistence import (
@@ -82,6 +82,7 @@ __all__ = [
     "HistoryEntry",
     "HistoryEvent",
     "KeyringCredentialProvider",
+    "NotificationPolicy",
     "Notifier",
     "OutcomeCategory",
     "OutcomeReport",

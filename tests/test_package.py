@@ -162,6 +162,7 @@ class TestPackageVersion:
             "HistoryEntry",
             "HistoryEvent",
             "KeyringCredentialProvider",
+            "NotificationPolicy",
             "Notifier",
             "OutcomeCategory",
             "OutcomeReport",

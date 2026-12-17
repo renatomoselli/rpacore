@@ -31,7 +31,7 @@ _FROZEN_PUBLIC_EXPORTS = (
     "EmailNotifier", "Engine",
     "EnvCredentialProvider", "ExecutionTransition", "ExecutionValidationError",
     "HistoryEntry", "HistoryEvent",
-    "KeyringCredentialProvider", "Notifier", "OutcomeCategory", "OutcomeReport",
+    "KeyringCredentialProvider", "NotificationPolicy", "Notifier", "OutcomeCategory", "OutcomeReport",
     "ProcessContext", "ProjectManifest", "QueueAdminEvent", "QueueAttempt",
     "QueueAttemptOutcome", "QueueItem", "QueueLeaseLostError", "QueuePage",
     "QueuePoisonEvent",
