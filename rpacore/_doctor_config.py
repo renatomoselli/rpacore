@@ -21,8 +21,8 @@ _CONTEXT_KEYS = {
     "": (*_DEFAULTS, "queue", "notification"),
     "queue": ("db_path", "lease_timeout", "max_retries", "retry_delay", "retry_backoff"),
     "notification": ("email", "webhook"),
-    "notification.email": ("host", "port", "from_addr", "to_addrs", "timeout", "attach_screenshots", "security", "auth", "username"),
-    "notification.webhook": ("url", "timeout", "include_transaction", "include_report", "headers", "hmac_secret"),
+    "notification.email": ("host", "port", "from_addr", "to_addrs", "timeout", "attach_screenshots", "security", "auth", "username", "notify_on"),
+    "notification.webhook": ("url", "timeout", "include_transaction", "include_report", "headers", "hmac_secret", "notify_on"),
 }
 
 

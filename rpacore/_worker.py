@@ -17,6 +17,7 @@ from typing import Callable
 
 from rpacore._clock import _Clock, _SYSTEM_CLOCK, _is_aware_datetime
 from rpacore._kernel import _TransitionSinkError
+from rpacore._run_notifications import _RunNotifications
 from rpacore._sqlite_retry import is_transient_sqlite_lock
 from rpacore._validation import type_error, value_error
 from rpacore.credentials import CredentialProvider
@@ -627,6 +628,13 @@ def run_queue_worker(
     run_error: BaseException | None = None
 
     try:
+        notifications = _RunNotifications(
+            _notifiers,
+            worker_id=worker_id,
+            log=log,
+            run_summary=summary,
+            now_utc=_clock_for_queue(queue).now_utc,
+        )
         limits = _validated_limits(
             poll_interval=poll_interval,
             max_poll_interval=max_poll_interval,
@@ -708,7 +716,7 @@ def run_queue_worker(
                     credentials,
                     item,
                     worker_id=worker_id,
-                    notifiers=_notifiers,
+                    notifiers=notifications,
                     log=log,
                     after_item=after_item,
                     retry_business_failures=retry_business_failures,

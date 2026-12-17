@@ -34,6 +34,7 @@ from rpacore._queue_checkpoint import (
     _save_local_transaction_fenced,
     _save_queue_transaction_fenced,
 )
+from rpacore._run_notifications import _ItemDisposition, _RunNotifications
 from rpacore._sqlite_retry import (
     _PreparationStopped,
     _run_preparation_with_retries,
@@ -46,7 +47,7 @@ from rpacore.credentials import CredentialProvider
 from rpacore.exceptions import BusinessException, ExecutionValidationError, SystemException
 from rpacore.engine import Engine
 from rpacore.logger import bind_log_context, get_logger
-from rpacore.notify import Notifier, dispatch
+from rpacore.notify import Notifier
 from rpacore.persistence import (
     TransactionFenceError,
     _load_transaction_with_revision,
@@ -61,7 +62,7 @@ from rpacore.queue import (
     SqliteQueue,
 )
 from rpacore.recovery import _prepare_resumed_transaction
-from rpacore.report import generate_report
+from rpacore.report import TransactionReport, generate_report
 from rpacore.status import Status
 from rpacore.transaction import HistoryEvent, Transaction
 from rpacore.transition import ExecutionTransition
@@ -153,7 +154,9 @@ def run_queue_loop(
     - Builds a ProcessContext with the item's payload in transaction.state.
     - Runs engine.run(ctx).
         - Supplies a strict transaction checkpoint when transaction_db_path is set.
-        - Generates a report and dispatches notifiers after engine.run(ctx).
+        - Generates a report after engine.run(ctx). ``always`` notifiers receive it
+          before after_item and the final transition; ``failure`` notifiers receive
+          it only after a successful terminal or unattested fail() transition.
     - Calls queue.complete() if transaction.status is SUCCESSFUL.
     - Calls queue.fail() with retry=False for business-only transaction failures
       unless retry_business_failures=True.
@@ -245,6 +248,13 @@ def run_queue_loop(
     run_error: BaseException | None = None
 
     try:
+        notifications = _RunNotifications(
+            _notifiers,
+            worker_id=worker_id,
+            log=log,
+            run_summary=summary,
+            now_utc=_clock_for_queue(queue).now_utc,
+        )
         try:
             fields_tuple = _prepare_queue_run(
                 queue,
@@ -266,7 +276,7 @@ def run_queue_loop(
                     config,
                     credentials,
                     worker_id=worker_id,
-                    notifiers=_notifiers,
+                    notifiers=notifications,
                     log=log,
                     after_item=after_item,
                     stop_event=stop_event,
@@ -293,7 +303,7 @@ def run_queue_loop(
                     config,
                     credentials,
                     worker_id=worker_id,
-                    notifiers=_notifiers,
+                    notifiers=notifications,
                     log=log,
                     after_item=after_item,
                     stop_event=stop_event,
@@ -469,7 +479,7 @@ def _run_items(
     credentials: CredentialProvider,
     *,
     worker_id: str,
-    notifiers: list[Notifier],
+    notifiers: _RunNotifications,
     log: logging.Logger,
     after_item: Callable[[QueueItem, Transaction | None, Exception | None], None] | None,
     stop_event: threading.Event | None,
@@ -576,7 +586,7 @@ def _run_one_claimed_item(
     item: QueueItem,
     *,
     worker_id: str,
-    notifiers: list[Notifier],
+    notifiers: _RunNotifications,
     log: logging.Logger,
     after_item: Callable[[QueueItem, Transaction | None, Exception | None], None] | None,
     retry_business_failures: bool,
@@ -683,7 +693,7 @@ def _run_claimed_item(
     item: QueueItem,
     *,
     worker_id: str,
-    notifiers: list[Notifier],
+    notifiers: _RunNotifications,
     log: logging.Logger,
     after_item: Callable[[QueueItem, Transaction | None, Exception | None], None] | None,
     retry_business_failures: bool,
@@ -709,7 +719,7 @@ def _run_claimed_item(
             credentials,
             item,
             worker_id=worker_id,
-            notifiers=notifiers,
+            notifications=notifiers,
             log=log,
             after_item=after_item,
             retry_business_failures=retry_business_failures,
@@ -732,7 +742,7 @@ def _run_claimed_item_with_context(
     item: QueueItem,
     *,
     worker_id: str,
-    notifiers: list[Notifier],
+    notifications: _RunNotifications,
     log: logging.Logger,
     after_item: Callable[[QueueItem, Transaction | None, Exception | None], None] | None,
     retry_business_failures: bool,
@@ -747,6 +757,7 @@ def _run_claimed_item_with_context(
     """Process one claimed item with queue correlation bound."""
     transaction: Transaction | None = None
     ctx: ProcessContext | None = None
+    report: TransactionReport | None = None
     error: Exception | None = None
     outcome_error: Exception | None = None
     originally_intended_complete = False
@@ -837,15 +848,7 @@ def _run_claimed_item_with_context(
                 extra={"event": "queue_item_postprocess_error", "queue_item_id": item.id, "queue_reference": item.reference, "worker_id": worker_id},
             )
         else:
-            def count_notification_error(notifier: str) -> None:
-                summary.notification_errors += 1
-
-            dispatch(
-                notifiers,
-                report,
-                logger=log,
-                on_failure=count_notification_error,
-            )
+            notifications.item_reported(report)
 
     if after_item is not None and not lease_lost:
         try:
@@ -875,10 +878,12 @@ def _run_claimed_item_with_context(
                 outcome_error = exc
 
     should_continue: bool
+    disposition: _ItemDisposition | None = None
     if lease_lost:
         should_continue = _record_lease_loss(
             log, item, worker_id, error, summary, stopping=lease_loss_stops
         )
+        disposition = _ItemDisposition.LEASE_LOST
     elif originally_intended_complete:
         with heartbeat.operation_lock:
             transition_error = _complete_queue_item_with_retries(
@@ -891,6 +896,7 @@ def _run_claimed_item_with_context(
             should_continue = _record_lease_loss(
                 log, item, worker_id, transition_error, summary, stopping=lease_loss_stops
             )
+            disposition = _ItemDisposition.LEASE_LOST
         elif transition_error is not None:
             raise transition_error
         else:
@@ -902,8 +908,9 @@ def _run_claimed_item_with_context(
                 extra={"event": "queue_item_complete", "queue_item_id": item.id, "queue_reference": item.reference, "worker_id": worker_id},
             )
             should_continue = True
+            disposition = _ItemDisposition.COMPLETED
     else:
-        should_continue = _fail_claimed_item(
+        should_continue, disposition = _fail_claimed_item(
             queue,
             item,
             worker_id=worker_id,
@@ -919,6 +926,8 @@ def _run_claimed_item_with_context(
             retry_business_failures=retry_business_failures,
             lease_loss_stops=lease_loss_stops,
         )
+    if disposition is not None:
+        notifications.item_settled(item, disposition, report, transaction, error)
     if sink_error is not None:
         # The item is settled (or its lease is lost); now stop the worker.
         raise _TransitionSinkError(sink_error)
@@ -942,8 +951,8 @@ def _fail_claimed_item(
     retry_business_failures: bool,
     lease_loss_stops: bool = True,
     force_retry: bool = False,
-) -> bool:
-    """Fail the claimed item for retry or terminally; return whether to continue."""
+) -> tuple[bool, _ItemDisposition | None]:
+    """Fail the item; return its continue flag and attested disposition."""
     if force_retry or sink_error is not None:
         retry = True
     elif isinstance(outcome_error, _CheckpointError):
@@ -969,8 +978,11 @@ def _fail_claimed_item(
             log=log,
         )
     if isinstance(transition_error, QueueLeaseLostError):
-        return _record_lease_loss(
-            log, item, worker_id, transition_error, summary, stopping=lease_loss_stops
+        return (
+            _record_lease_loss(
+                log, item, worker_id, transition_error, summary, stopping=lease_loss_stops
+            ),
+            _ItemDisposition.LEASE_LOST,
         )
     if transition_error is not None:
         if sink_error is not None:
@@ -980,22 +992,25 @@ def _fail_claimed_item(
                 exc_info=(type(transition_error), transition_error, transition_error.__traceback__),
             )
             _add_cleanup_failure_note(sink_error, "queue.fail", transition_error)
-            return False
+            return False, None
         raise transition_error
     summary.failed += 1
     if transition_outcome is QueueAttemptOutcome.RETRY_SCHEDULED:
         summary.retry_scheduled += 1
+        disposition = _ItemDisposition.RETRY_SCHEDULED
     elif transition_outcome is QueueAttemptOutcome.FAILED:
         summary.terminal_failed += 1
+        disposition = _ItemDisposition.FAILED
     else:
         summary.transition_unknown += 1
+        disposition = _ItemDisposition.UNKNOWN
     if not error and not callback_failed and ctx is not None:
         log.warning(
             "Queue item failed (transaction status: %s)",
             ctx.transaction.status,
             extra={"event": "queue_item_fail", "queue_item_id": item.id, "queue_reference": item.reference, "worker_id": worker_id},
         )
-    return True
+    return True, disposition
 
 
 def _claimed_item_checkpoint(

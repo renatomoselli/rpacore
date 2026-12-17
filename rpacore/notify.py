@@ -13,10 +13,11 @@ import time
 import urllib.error
 import urllib.parse
 import urllib.request
+from dataclasses import dataclass
 from email.mime.application import MIMEApplication
 from email.mime.multipart import MIMEMultipart
 from email.mime.text import MIMEText
-from typing import Callable, Protocol, runtime_checkable
+from typing import Callable, Literal, Protocol, cast, runtime_checkable
 
 from rpacore._notify_transport import (
     HMAC_SETTING,
@@ -54,6 +55,36 @@ class Notifier(Protocol):
     def send(self, report: TransactionReport) -> None:
         """Send a notification for the given report."""
         ...
+
+
+@dataclass(frozen=True)
+class NotificationPolicy:
+    """Which item reports a notifier receives."""
+
+    notify_on: Literal["always", "failure", "never"] = "always"
+
+
+def _policy_from_section(
+    cfg: dict[str, object], section: str
+) -> NotificationPolicy:
+    notify_on = cfg.get("notify_on", "always")
+    return NotificationPolicy(
+        notify_on=cast(Literal["always", "failure", "never"], notify_on)
+    )
+
+
+_NO_POLICY = object()
+
+
+def _notifier_policy(notifier: Notifier) -> NotificationPolicy:
+    policy = getattr(notifier, "policy", _NO_POLICY)
+    if policy is _NO_POLICY:
+        return NotificationPolicy()
+    if not isinstance(policy, NotificationPolicy):
+        raise TypeError(
+            f"{type(notifier).__name__}.policy must be a NotificationPolicy"
+        )
+    return policy
 
 
 class EmailNotifier:
@@ -197,6 +228,7 @@ class EmailNotifier:
         self.username: str = username
         self.to_addrs: list[str] = to_addrs
         self.attach_screenshots: bool = attach_screenshots
+        self.policy = _policy_from_section(cfg, "email")
         self._credentials: CredentialProvider = credentials
 
     def send(self, report: TransactionReport) -> None:
@@ -398,6 +430,7 @@ class WebhookNotifier:
         self._signing: CredentialReference | None = signing
         # Only reachable for loopback: the https rule above refuses the rest.
         self._bypass_proxy: bool = references_credential and parsed.scheme == "http"
+        self.policy = _policy_from_section(cfg, "webhook")
         self._credentials: CredentialProvider | None = credentials
 
     def send(self, report: TransactionReport) -> None:
@@ -475,6 +508,77 @@ def _retryable_notification_error(error: Exception) -> bool:
     )
 
 
+def _send_with_retries(
+    notifier: Notifier,
+    send: Callable[[], None],
+    *,
+    log: logging.Logger,
+    on_failure: Callable[[str], None] | None,
+) -> None:
+    notifier_name = type(notifier).__name__
+    attempt = 1
+    try:
+        for attempt in range(1, 4):
+            try:
+                send()
+            except MemoryError:
+                raise
+            except Exception as exc:
+                if isinstance(exc, urllib.error.HTTPError):
+                    exc.close()
+                if attempt == 3 or not _retryable_notification_error(exc):
+                    raise
+                log.warning(
+                    "Notifier %s failed on attempt %s/3; retrying in %s seconds",
+                    notifier_name, attempt, attempt,
+                    extra={
+                        "event": "notifier_retry", "notifier": notifier_name,
+                        "attempt": attempt, "max_attempts": 3,
+                        "wait_seconds": attempt,
+                    },
+                )
+                time.sleep(attempt)
+            else:
+                break
+    except MemoryError:
+        raise
+    except Exception:
+        log.exception(
+            "Notifier %s failed; swallowing to protect transaction outcome",
+            notifier_name,
+            extra={
+                "event": "notifier_error", "notifier": notifier_name,
+                "attempt": attempt, "max_attempts": 3,
+            },
+        )
+        if on_failure is not None:
+            try:
+                on_failure(notifier_name)
+            except MemoryError:
+                raise
+            except Exception:
+                log.exception(
+                    "Notification failure callback raised; swallowing to protect transaction outcome",
+                    extra={"event": "notifier_failure_callback_error", "notifier": notifier_name},
+                )
+
+
+def _dispatch_item(
+    targets: list[Notifier],
+    report: TransactionReport,
+    *,
+    log: logging.Logger,
+    on_failure: Callable[[str], None] | None,
+) -> None:
+    for notifier in targets:
+        _send_with_retries(
+            notifier,
+            lambda: notifier.send(_snapshot_report(report)),
+            log=log,
+            on_failure=on_failure,
+        )
+
+
 def dispatch(
     notifiers: list[Notifier],
     report: TransactionReport,
@@ -493,53 +597,7 @@ def dispatch(
     The transaction outcome is never affected by notification failures.
     """
     log = logger if logger is not None else get_logger()
-    for notifier in notifiers:
-        notifier_name = type(notifier).__name__
-        attempt = 1
-        try:
-            for attempt in range(1, 4):
-                try:
-                    notifier.send(_snapshot_report(report))
-                except MemoryError:
-                    raise
-                except Exception as exc:
-                    if isinstance(exc, urllib.error.HTTPError):
-                        exc.close()
-                    if attempt == 3 or not _retryable_notification_error(exc):
-                        raise
-                    log.warning(
-                        "Notifier %s failed on attempt %s/3; retrying in %s seconds",
-                        notifier_name, attempt, attempt,
-                        extra={
-                            "event": "notifier_retry", "notifier": notifier_name,
-                            "attempt": attempt, "max_attempts": 3,
-                            "wait_seconds": attempt,
-                        },
-                    )
-                    time.sleep(attempt)
-                else:
-                    break
-        except MemoryError:
-            raise
-        except Exception:
-            log.exception(
-                "Notifier %s failed; swallowing to protect transaction outcome",
-                notifier_name,
-                extra={
-                    "event": "notifier_error", "notifier": notifier_name,
-                    "attempt": attempt, "max_attempts": 3,
-                },
-            )
-            if on_failure is not None:
-                try:
-                    on_failure(notifier_name)
-                except MemoryError:
-                    raise
-                except Exception:
-                    log.exception(
-                        "Notification failure callback raised; swallowing to protect transaction outcome",
-                        extra={"event": "notifier_failure_callback_error", "notifier": notifier_name},
-                    )
+    _dispatch_item(notifiers, report, log=log, on_failure=on_failure)
 
 
 def build_notifiers(

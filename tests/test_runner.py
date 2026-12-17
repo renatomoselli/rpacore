@@ -16,6 +16,7 @@ from typing import Any, Callable
 import pytest
 
 from rpacore._json_state import JsonStateError
+from rpacore._run_notifications import _RunNotifications
 from rpacore.context import ProcessContext
 from rpacore.credentials import EnvCredentialProvider
 from rpacore.engine import Engine
@@ -3324,7 +3325,13 @@ class TestQueueLeaseHeartbeat:
             _CREDS,
             item,
             worker_id="worker",
-            notifiers=[],
+            notifications=_RunNotifications(
+                [],
+                worker_id="worker",
+                log=logging.getLogger("test.runner.final-transition"),
+                run_summary=summary,
+                now_utc=runner_module._clock_for_queue(queue).now_utc,
+            ),
             log=logging.getLogger("test.runner.final-transition"),
             after_item=None,
             retry_business_failures=False,
