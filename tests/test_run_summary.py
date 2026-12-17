@@ -58,6 +58,11 @@ class _SummaryNotifier:
             self.events.append("summary")
 
 
+class BrokenStrError(Exception):
+    def __str__(self) -> str:
+        raise RuntimeError("broken exception __str__")
+
+
 class _AdvanceClockStep(Step):
     def __init__(self, clock: FakeClock) -> None:
         super().__init__("step", 1)

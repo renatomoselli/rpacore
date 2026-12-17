@@ -610,6 +610,7 @@ def _send_with_retries(
     notifier: Notifier,
     send: Callable[[], None],
     *,
+    kind: str,
     log: logging.Logger,
     on_failure: Callable[[str], None] | None,
 ) -> None:
@@ -631,6 +632,7 @@ def _send_with_retries(
                     notifier_name, attempt, attempt,
                     extra={
                         "event": "notifier_retry", "notifier": notifier_name,
+                        "notification_kind": kind,
                         "attempt": attempt, "max_attempts": 3,
                         "wait_seconds": attempt,
                     },
@@ -646,6 +648,7 @@ def _send_with_retries(
             notifier_name,
             extra={
                 "event": "notifier_error", "notifier": notifier_name,
+                "notification_kind": kind,
                 "attempt": attempt, "max_attempts": 3,
             },
         )
@@ -672,6 +675,7 @@ def _dispatch_item(
         _send_with_retries(
             notifier,
             lambda: notifier.send(_snapshot_report(report)),
+            kind="item",
             log=log,
             on_failure=on_failure,
         )
@@ -688,6 +692,7 @@ def _send_summary(
     _send_with_retries(
         notifier,
         lambda: getattr(notifier, "send_summary")(summary),
+        kind="summary",
         log=log,
         on_failure=on_failure,
     )

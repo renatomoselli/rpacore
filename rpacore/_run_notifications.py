@@ -4,12 +4,13 @@ from __future__ import annotations
 
 import logging
 from collections.abc import Callable
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from datetime import datetime, timezone
 from enum import StrEnum
 from typing import TYPE_CHECKING
 
-from rpacore._run_summary import RunSummaryReport
+from rpacore._run_summary import RunSummaryFailure, RunSummaryReport
+from rpacore.exceptions import _exception_text
 from rpacore.notify import Notifier, _dispatch_item, _notifier_policy, _send_summary
 from rpacore.queue import QueueItem
 from rpacore.report import TransactionReport
@@ -38,8 +39,14 @@ class _Window:
     terminal_failed: int = 0
     transition_unknown: int = 0
     lease_lost: int = 0
+    failures: list[RunSummaryFailure] = field(default_factory=list)
+    failures_omitted: int = 0
 
-    def record(self, disposition: _ItemDisposition) -> None:
+    def record(
+        self,
+        disposition: _ItemDisposition,
+        failure: RunSummaryFailure | None = None,
+    ) -> None:
         if disposition is _ItemDisposition.COMPLETED:
             self.completed += 1
         elif disposition is _ItemDisposition.RETRY_SCHEDULED:
@@ -50,6 +57,11 @@ class _Window:
             self.transition_unknown += 1
         elif disposition is _ItemDisposition.LEASE_LOST:
             self.lease_lost += 1
+        if failure is not None:
+            if len(self.failures) < 50:
+                self.failures.append(failure)
+            else:
+                self.failures_omitted += 1
 
     def final_report(
         self,
@@ -79,9 +91,41 @@ class _Window:
             terminal_failed=self.terminal_failed,
             transition_unknown=self.transition_unknown,
             lease_lost=self.lease_lost,
-            failures=(),
-            failures_omitted=0,
+            failures=tuple(self.failures),
+            failures_omitted=self.failures_omitted,
         )
+
+
+def _clip(text: str) -> str:
+    return text if len(text) <= 500 else text[:499] + "…"
+
+
+def _failure_entry(
+    item: QueueItem,
+    disposition: _ItemDisposition,
+    transaction: Transaction | None,
+    error: Exception | None,
+) -> RunSummaryFailure:
+    cause = error
+    if cause is None and transaction is not None:
+        failed_steps = transaction.failed_steps()
+        failed_steps.sort(key=lambda step: step.execution_order)
+        if failed_steps and failed_steps[-1].exceptions:
+            cause = failed_steps[-1].exceptions[-1]
+    error_text = (
+        "" if cause is None else f"{type(cause).__name__}: {_exception_text(cause)}"
+    )
+    return RunSummaryFailure(
+        queue_item_id=item.id,
+        reference=item.reference,
+        transaction_id="" if transaction is None else transaction.id,
+        disposition=disposition.value,
+        outcome_category=(
+            "unknown" if transaction is None else transaction.outcome_category.value
+        ),
+        failure_code="" if transaction is None else transaction.failure_code,
+        error=_clip(error_text),
+    )
 
 
 class _RunNotifications:
@@ -146,8 +190,14 @@ class _RunNotifications:
                 on_failure=self._notification_failed,
             )
         self.settled_any = True
+        failure = (
+            _failure_entry(item, disposition, transaction, error)
+            if self._windows
+            and disposition in {_ItemDisposition.FAILED, _ItemDisposition.UNKNOWN}
+            else None
+        )
         for window in self._windows:
-            window.record(disposition)
+            window.record(disposition, failure)
 
     def finish(
         self,
@@ -156,10 +206,14 @@ class _RunNotifications:
         stop_reason: str | None,
     ) -> None:
         """Send each summary notifier its one final run summary."""
+        if isinstance(run_error, (MemoryError, KeyboardInterrupt, SystemExit)):
+            return
         if not self.settled_any and run_error is None:
             return
-        error_text = (
-            "" if run_error is None else f"{type(run_error).__name__}: {run_error}"
+        error_text = _clip(
+            ""
+            if run_error is None
+            else f"{type(run_error).__name__}: {_exception_text(run_error)}"
         )
         for window in self._windows:
             ended_utc = self._now_utc().astimezone(timezone.utc)

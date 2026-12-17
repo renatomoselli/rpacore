@@ -6,13 +6,17 @@ import json
 import urllib.error
 from dataclasses import FrozenInstanceError
 from datetime import datetime, timedelta, timezone
+from pathlib import Path
 from typing import Any
 
 import pytest
 
-from rpacore import RunSummaryFailure, RunSummaryReport
+from rpacore import RunSummaryFailure, RunSummaryReport, run_queue_loop
 from rpacore._notify_transport import open_without_redirects
+from rpacore.credentials import EnvCredentialProvider
+from rpacore.engine import Engine
 from rpacore.notify import WebhookNotifier
+from rpacore.queue import QueueStatus
 from tests.notify_helpers import (
     CLIENT_TIMEOUT_SECONDS,
     CREDENTIAL,
@@ -22,6 +26,7 @@ from tests.notify_helpers import (
     clear_proxy_environment,
     credential_reference,
     exception_texts,
+    log_output,
     signed_webhook_config,
     signing_secret_text,
     trust_test_ca,
@@ -29,6 +34,8 @@ from tests.notify_helpers import (
 )
 from tests.notify_servers import CannedResponse, HttpRecorder
 from tests.test_notify_signing import _assert_signed_correctly
+from tests.test_runner_notifications import _build, _item, _SuccessStep
+from tests.worker_helpers import sqlite_queue
 
 
 @pytest.fixture(autouse=True)
@@ -226,3 +233,142 @@ def test_signed_summary_keeps_the_configured_proxy(
     assert json.loads(request.body)["type"] == "run_summary"
     _assert_signed_correctly(request, secret)
     assert target_requests == []
+
+
+@pytest.mark.parametrize("case", [0], ids=["NPL-13-summary-503-503-200"])
+def test_summary_retries_two_503_responses_without_changing_run_result(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    request: pytest.FixtureRequest,
+    case: int,
+) -> None:
+    queue = sqlite_queue(tmp_path)
+    queue.add(_item("done"))
+    sleeps: list[float] = []
+    monkeypatch.setattr("time.sleep", sleeps.append)
+    stream, logger = log_output("json", request)
+    finished: list[object] = []
+    credentials = EnvCredentialProvider()
+
+    with HttpRecorder() as server:
+        answers = iter(
+            [CannedResponse(status=503), CannedResponse(status=503), CannedResponse(status=200)]
+        )
+        monkeypatch.setattr(server, "_answer_for", lambda path: next(answers))
+        notifier = WebhookNotifier(
+            webhook_config(
+                server.url("/hook"), notify_on="never", summary=True
+            ),
+            credentials,
+        )
+        result = run_queue_loop(
+            queue,
+            Engine(),
+            _build(_SuccessStep),
+            {},
+            credentials,
+            worker_id="summary-retry-test",
+            notifiers=[notifier],
+            logger=logger,
+            on_finish=finished.append,
+        )
+        requests = server.requests
+
+    assert len(requests) == 3
+    assert len({recorded.body for recorded in requests}) == 1
+    assert all(
+        json.loads(recorded.body)["type"] == "run_summary"
+        for recorded in requests
+    )
+    assert sleeps == [1, 2]
+    assert finished == [result]
+    assert result.processed == result.completed == 1
+    assert result.terminal_failed == 0
+    assert result.notification_errors == 0
+    records = [json.loads(line) for line in stream.getvalue().splitlines()]
+    retries = [
+        record for record in records
+        if record["event"] == "rpacore.notifier.retry"
+    ]
+    assert [record["attributes"]["attempt"] for record in retries] == [1, 2]
+    assert [record["attributes"]["wait_seconds"] for record in retries] == [1, 2]
+    assert [record["attributes"]["notification_kind"] for record in retries] == [
+        "summary",
+        "summary",
+    ]
+    assert not any(
+        record["event"] == "rpacore.notifier.error" for record in records
+    )
+
+
+@pytest.mark.parametrize("case", [0], ids=["NPL-13-summary-503-503-503"])
+def test_summary_retry_exhaustion_is_contained_without_changing_run_result(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    request: pytest.FixtureRequest,
+    case: int,
+) -> None:
+    queue = sqlite_queue(tmp_path)
+    queue.add(_item("done"))
+    sleeps: list[float] = []
+    monkeypatch.setattr("time.sleep", sleeps.append)
+    stream, logger = log_output("json", request)
+    finished: list[object] = []
+    credentials = EnvCredentialProvider()
+
+    with HttpRecorder() as server:
+        answers = iter([CannedResponse(status=503) for _ in range(3)])
+        monkeypatch.setattr(server, "_answer_for", lambda path: next(answers))
+        notifier = WebhookNotifier(
+            webhook_config(
+                server.url("/hook"), notify_on="never", summary=True
+            ),
+            credentials,
+        )
+        result = run_queue_loop(
+            queue,
+            Engine(),
+            _build(_SuccessStep),
+            {},
+            credentials,
+            worker_id="summary-retry-exhaustion-test",
+            notifiers=[notifier],
+            logger=logger,
+            on_finish=finished.append,
+        )
+        requests = server.requests
+
+    assert len(requests) == 3
+    assert len({recorded.body for recorded in requests}) == 1
+    assert all(
+        json.loads(recorded.body)["type"] == "run_summary"
+        for recorded in requests
+    )
+    assert sleeps == [1, 2]
+    assert finished == [result]
+    assert queue.get_item("done").status is QueueStatus.SUCCESSFUL
+    assert result.processed == result.completed == 1
+    assert result.terminal_failed == 0
+    assert result.retry_scheduled == 0
+    assert result.notification_errors == 1
+    records = [json.loads(line) for line in stream.getvalue().splitlines()]
+    notification_records = [
+        record for record in records
+        if record["event"] in {"rpacore.notifier.retry", "rpacore.notifier.error"}
+    ]
+    assert [record["event"] for record in notification_records] == [
+        "rpacore.notifier.retry",
+        "rpacore.notifier.retry",
+        "rpacore.notifier.error",
+    ]
+    assert [record["attributes"]["attempt"] for record in notification_records] == [
+        1,
+        2,
+        3,
+    ]
+    assert [
+        record["attributes"]["notification_kind"]
+        for record in notification_records
+    ] == ["summary", "summary", "summary"]
+    retries = notification_records[:2]
+    assert [record["attributes"]["wait_seconds"] for record in retries] == [1, 2]

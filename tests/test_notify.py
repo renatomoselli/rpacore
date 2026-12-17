@@ -961,12 +961,40 @@ class TestDispatch:
         assert [r["attributes"]["attempt"] for r in retries] == list(range(1, attempts))
         assert [r["attributes"]["wait_seconds"] for r in retries] == list(range(1, attempts))
         assert all(r["attributes"]["max_attempts"] == 3 for r in records)
+        assert all(r["attributes"]["notification_kind"] == "item" for r in records)
         assert all(r["severity"] == "warning" and "exception" not in r for r in retries)
         terminal = [r for r in records if r["event"] == "rpacore.notifier.error"]
         assert len(terminal) == (0 if successful_attempt else 1)
         if terminal:
             assert terminal[0]["attributes"]["attempt"] == 3
             assert terminal[0]["exception"]["type"] == "TimeoutError"
+
+    @pytest.mark.parametrize("case", [0], ids=["NPL-13-item-log-kind"])
+    def test_item_retry_and_error_records_carry_item_kind(self, case, monkeypatch):
+        sleep = MagicMock()
+        monkeypatch.setattr("time.sleep", sleep)
+        notifier = MagicMock(spec=Notifier)
+        notifier.send.side_effect = [TimeoutError("temporary"), RuntimeError("permanent")]
+        failed = []
+        stream = StringIO()
+        logger = configure_logger(
+            name="rpacore.test.npl-13.item-kind", fmt="json", stream=stream
+        )
+
+        dispatch([notifier], _make_report(), logger=logger, on_failure=failed.append)
+
+        sleep.assert_called_once_with(1)
+        assert failed == ["MagicMock"]
+        records = [json.loads(line) for line in stream.getvalue().splitlines()]
+        assert [record["event"] for record in records] == [
+            "rpacore.notifier.retry",
+            "rpacore.notifier.error",
+        ]
+        assert [record["attributes"]["notification_kind"] for record in records] == [
+            "item",
+            "item",
+        ]
+        assert [record["attributes"]["attempt"] for record in records] == [1, 2]
 
     def test_permanent_failure_after_retry_stops_early(self, monkeypatch):
         sleep = MagicMock()
@@ -1125,7 +1153,12 @@ class TestDispatch:
         records = [json.loads(line) for line in stream.getvalue().splitlines()]
         assert len(records) == 1
         assert records[0]["event"] == "rpacore.notifier.error"
-        assert records[0]["attributes"] == {"notifier": name, "attempt": 1, "max_attempts": 3}
+        assert records[0]["attributes"] == {
+            "notifier": name,
+            "notification_kind": "item",
+            "attempt": 1,
+            "max_attempts": 3,
+        }
 
     def test_all_notifiers_called(self):
         n1, n2 = MagicMock(spec=Notifier), MagicMock(spec=Notifier)
