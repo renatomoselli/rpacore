@@ -6,7 +6,7 @@ from pathlib import Path
 
 import pytest
 
-from rpacore import NotificationPolicy
+from rpacore import NotificationPolicy, RunSummaryReport
 from rpacore.credentials import EnvCredentialProvider
 from rpacore.notify import build_notifiers, dispatch
 from rpacore.report import TransactionReport
@@ -22,12 +22,16 @@ from tests.test_runner_notifications import (
 
 
 class _RecordingNotifier:
-    def __init__(self, notify_on: str) -> None:
-        self.policy = NotificationPolicy(notify_on=notify_on)
+    def __init__(self, notify_on: str, *, summary: bool = False) -> None:
+        self.policy = NotificationPolicy(notify_on=notify_on, summary=summary)
         self.reports: list[TransactionReport] = []
+        self.summaries: list[RunSummaryReport] = []
 
     def send(self, report: TransactionReport) -> None:
         self.reports.append(report)
+
+    def send_summary(self, summary: RunSummaryReport) -> None:
+        self.summaries.append(summary)
 
 
 @pytest.mark.parametrize(
@@ -39,7 +43,7 @@ class _RecordingNotifier:
     ],
 )
 def test_never_policy_sends_no_item_reports(tmp_path: Path, route: str) -> None:
-    notifier = _RecordingNotifier("never")
+    notifier = _RecordingNotifier("never", summary=True)
 
     if route == "dispatch":
         dispatch([notifier], _make_report(status=Status.FAILED))
@@ -50,16 +54,26 @@ def test_never_policy_sends_no_item_reports(tmp_path: Path, route: str) -> None:
             step = _BusinessFailStep if item.reference == "failed" else _SuccessStep
             return _build(step)(item)
 
-        summary = _run(
+        run_summary = _run(
             route,
             queue,
             build,
             expected_claims=2,
             notifiers=[notifier],
         )
-        assert (summary.completed, summary.terminal_failed) == (1, 1)
+        assert (run_summary.completed, run_summary.terminal_failed) == (1, 1)
 
     assert notifier.reports == []
+    if route == "dispatch":
+        assert notifier.summaries == []
+    else:
+        (report,) = notifier.summaries
+        assert report.final is True
+        assert report.stop_reason == ("max_items" if route == "worker" else None)
+        assert report.run_error == ""
+        assert report.processed == 2
+        assert report.completed == 1
+        assert report.terminal_failed == 1
 
 
 @pytest.mark.parametrize(

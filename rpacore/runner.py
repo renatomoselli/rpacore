@@ -246,6 +246,7 @@ def run_queue_loop(
     _notifiers: list[Notifier] = notifiers if notifiers is not None else []
     summary = QueueRunSummary()
     run_error: BaseException | None = None
+    notifications: _RunNotifications | None = None
 
     try:
         notifications = _RunNotifications(
@@ -361,6 +362,8 @@ def run_queue_loop(
             on_finish=on_finish,
             summary=summary,
             run_error=run_error,
+            notifications=notifications,
+            stop_reason=None,
             log=log,
             worker_id=worker_id,
         )
@@ -407,26 +410,32 @@ def _finish_queue_run(
     on_finish: Callable[[_SummaryT], None] | None,
     summary: _SummaryT,
     run_error: BaseException | None,
+    notifications: _RunNotifications | None,
+    stop_reason: str | None,
     log: logging.Logger,
     worker_id: str,
     extra: dict[str, object] | None = None,
 ) -> None:
-    """Call ``on_finish`` once, then log the run as completed or aborted."""
+    """Send final summaries, call ``on_finish`` once, then log the run."""
     try:
-        if on_finish is not None:
-            try:
-                on_finish(summary)
-            except _FATAL_SIGNALS as cleanup_error:
-                if isinstance(run_error, _FATAL_SIGNALS):
-                    _add_cleanup_failure_note(run_error, "on_finish", cleanup_error)
-                else:
-                    raise
-            except Exception:
-                summary.lifecycle_errors += 1
-                log.exception(
-                    "on_finish callback raised during lifecycle cleanup",
-                    extra={"event": "on_finish_error", "worker_id": worker_id},
-                )
+        try:
+            if notifications is not None:
+                notifications.finish(run_error=run_error, stop_reason=stop_reason)
+        finally:
+            if on_finish is not None:
+                try:
+                    on_finish(summary)
+                except _FATAL_SIGNALS as cleanup_error:
+                    if isinstance(run_error, _FATAL_SIGNALS):
+                        _add_cleanup_failure_note(run_error, "on_finish", cleanup_error)
+                    else:
+                        raise
+                except Exception:
+                    summary.lifecycle_errors += 1
+                    log.exception(
+                        "on_finish callback raised during lifecycle cleanup",
+                        extra={"event": "on_finish_error", "worker_id": worker_id},
+                    )
     except BaseException as error:
         run_error = error
         raise

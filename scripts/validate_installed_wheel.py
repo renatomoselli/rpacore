@@ -37,7 +37,7 @@ _FROZEN_PUBLIC_EXPORTS = (
     "QueuePoisonEvent",
     "QueueProvider", "QueueRunSummary", "QueueStatus", "QueueWorkerStopReason",
     "QueueWorkerSummary", "ReportRecord",
-    "RetryDisposition", "SqliteQueue", "Status", "Step", "StepReport",
+    "RetryDisposition", "RunSummaryFailure", "RunSummaryReport", "SqliteQueue", "Status", "Step", "StepReport",
     "SystemException", "TRANSACTION_FORMAT_VERSION", "Transaction", "TransactionFenceError",
     "TransactionPage", "TransactionReport", "TransactionSummary", "WebhookNotifier",
     "atomic_output_path", "bind_log_context", "build_credential_provider", "build_notifiers",

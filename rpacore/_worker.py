@@ -626,6 +626,7 @@ def run_queue_worker(
     _notifiers: list[Notifier] = notifiers if notifiers is not None else []
     summary = QueueWorkerSummary()
     run_error: BaseException | None = None
+    notifications: _RunNotifications | None = None
 
     try:
         notifications = _RunNotifications(
@@ -747,6 +748,12 @@ def run_queue_worker(
             on_finish=on_finish,
             summary=summary,
             run_error=run_error,
+            notifications=notifications,
+            stop_reason=(
+                summary.stop_reason.value
+                if summary.stop_reason is not None
+                else None
+            ),
             log=log,
             worker_id=worker_id,
             extra={

@@ -182,6 +182,8 @@ class TestPackageVersion:
             "QueueWorkerSummary",
             "ReportRecord",
             "RetryDisposition",
+            "RunSummaryFailure",
+            "RunSummaryReport",
             "Step",
             "StepReport",
             "SqliteQueue",

@@ -32,6 +32,11 @@ from rpacore._notify_transport import (
     resolve_headers,
     signature_headers,
 )
+from rpacore._run_summary import (
+    RunSummaryReport,
+    _render_summary_text,
+    _summary_payload,
+)
 from rpacore._validation import type_error, value_error
 from rpacore.credentials import CredentialProvider
 from rpacore.logger import get_logger
@@ -67,12 +72,15 @@ def _validate_notify_on(notify_on: object, key: str) -> None:
 
 @dataclass(frozen=True)
 class NotificationPolicy:
-    """Which item reports a notifier receives."""
+    """Which item reports a notifier receives and whether it sends summaries."""
 
     notify_on: Literal["always", "failure", "never"] = "always"
+    summary: bool = False
 
     def __post_init__(self) -> None:
         _validate_notify_on(self.notify_on, "notify_on")
+        if not isinstance(self.summary, bool):
+            raise type_error("summary", "bool", self.summary)
 
 
 def _policy_from_section(
@@ -80,8 +88,12 @@ def _policy_from_section(
 ) -> NotificationPolicy:
     notify_on = cfg.get("notify_on", "always")
     _validate_notify_on(notify_on, f"notification.{section}.notify_on")
+    summary = cfg.get("summary", False)
+    if not isinstance(summary, bool):
+        raise type_error(f"notification.{section}.summary", "bool", summary)
     return NotificationPolicy(
-        notify_on=cast(Literal["always", "failure", "never"], notify_on)
+        notify_on=cast(Literal["always", "failure", "never"], notify_on),
+        summary=summary,
     )
 
 
@@ -447,8 +459,20 @@ class WebhookNotifier:
 
     def send(self, report: TransactionReport) -> None:
         """POST a JSON payload to the configured webhook URL."""
+        self._post(self._build_body(report))
+
+    def send_summary(self, summary: RunSummaryReport) -> None:
+        """POST one immutable run summary through the item request path."""
+        payload = {
+            "type": "run_summary",
+            "summary": _summary_payload(summary),
+            "text": _render_summary_text(summary),
+        }
+        data = json.dumps(payload, separators=(",", ":")).encode("utf-8")
+        self._post(data)
+
+    def _post(self, data: bytes) -> None:
         headers, secrets = resolve_headers(self._headers, self._credentials)
-        data = self._build_body(report)
         if self._signing is not None:
             assert self._credentials is not None  # checked by the constructor
             signing_secret = read_credential(self._credentials, self._signing.name)
@@ -589,6 +613,22 @@ def _dispatch_item(
             log=log,
             on_failure=on_failure,
         )
+
+
+def _send_summary(
+    notifier: Notifier,
+    summary: RunSummaryReport,
+    *,
+    log: logging.Logger,
+    on_failure: Callable[[str], None] | None,
+) -> None:
+    """Send a summary only to the notifier that owns its window."""
+    _send_with_retries(
+        notifier,
+        lambda: getattr(notifier, "send_summary")(summary),
+        log=log,
+        on_failure=on_failure,
+    )
 
 
 def dispatch(

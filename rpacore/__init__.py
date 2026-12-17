@@ -59,6 +59,7 @@ from rpacore.queue import (
 )
 from rpacore.recovery import resume_transaction
 from rpacore.report import ArtifactReport, OutcomeReport, ReportRecord, StepReport, TransactionReport, generate_report, render_html, render_json, render_text
+from rpacore._run_summary import RunSummaryFailure, RunSummaryReport
 from rpacore.runner import QueueRunSummary, run_queue_loop
 from rpacore.serialization import TRANSACTION_FORMAT_VERSION, serialize_transaction
 from rpacore.step import Step
@@ -102,6 +103,8 @@ __all__ = [
     "QueueWorkerSummary",
     "ReportRecord",
     "RetryDisposition",
+    "RunSummaryFailure",
+    "RunSummaryReport",
     "SqliteQueue",
     "Status",
     "Step",
