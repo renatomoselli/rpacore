@@ -311,3 +311,43 @@ def test_empty_rollover_aligns_to_earlier_periodic_end_without_heartbeats(
     assert final.processed == 0
     assert final.window_started_at == residual_periodic.window_ended_at
     assert final.window_ended_at == T0 + timedelta(seconds=315)
+
+
+@pytest.mark.parametrize("case", [0], ids=["NPL-17-zero-wait-means-due"])
+def test_idle_wait_is_zero_only_when_the_interval_summary_is_due(
+    monkeypatch: pytest.MonkeyPatch,
+    case: int,
+) -> None:
+    # 0.1 + 4.0 rounds to 4.1, yet 4.1 - 0.1 is just below 4.0. The idle wait
+    # and the due check must agree there: a zero wait for a summary that is not
+    # yet due makes an idle worker poll without waiting.
+    now = {"mono": 0.1}
+    monkeypatch.setattr(
+        "rpacore._run_notifications._monotonic", lambda: now["mono"]
+    )
+    notifier = _notifier(interval=4.0)
+    notifications = _RunNotifications(
+        [notifier],
+        worker_id=_WORKER_ID,
+        log=logging.getLogger("test.run-summary.zero-wait-means-due"),
+        run_summary=QueueRunSummary(),
+        now_utc=lambda: T0,
+    )
+    now["mono"] = 0.2
+    notifications.item_settled(
+        _item("first"), _ItemDisposition.COMPLETED, None, None, None
+    )
+
+    now["mono"] = 0.1 + 4.0
+    wait = notifications.seconds_until_due()
+    notifications.send_due()
+    assert wait is not None
+    assert (wait == 0) is bool(notifier.summaries)
+
+    now["mono"] = 4.2
+    assert notifications.seconds_until_due() == 0
+    notifications.send_due()
+    (report,) = notifier.summaries
+    assert report.final is False
+    assert report.processed == 1
+    assert notifications.seconds_until_due() is None

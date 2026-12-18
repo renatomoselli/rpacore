@@ -191,9 +191,10 @@ def run_queue_loop(
         config:            Framework config dict (passed to ProcessContext).
         credentials:       Credential provider (passed to ProcessContext).
         worker_id:         Worker identifier passed to queue.next_item(). Defaults to hostname.
-        notifiers:         Optional list of notifiers to call after each transaction. Defaults to [].
-                           Notification failures are logged and counted but never change
-                           transaction or queue outcomes.
+        notifiers:         Optional list of notifiers. Each one's ``policy`` selects its item
+                           reports and run summaries. Defaults to []. Notification failures
+                           are logged and counted but never change transaction or queue
+                           outcomes.
         logger:            Optional logger. Defaults to the rpacore logger.
         after_item:        Optional callback fired after each item. Receives (item, transaction, error).
         stop_event:        Optional threading.Event. When set, the loop stops before claiming
@@ -243,14 +244,13 @@ def run_queue_loop(
     log = logger if logger is not None else get_logger()
     if not worker_id:
         worker_id = socket.gethostname()
-    _notifiers: list[Notifier] = notifiers if notifiers is not None else []
     summary = QueueRunSummary()
     run_error: BaseException | None = None
     notifications: _RunNotifications | None = None
 
     try:
         notifications = _RunNotifications(
-            _notifiers,
+            notifiers if notifiers is not None else [],
             worker_id=worker_id,
             log=log,
             run_summary=summary,
@@ -277,7 +277,7 @@ def run_queue_loop(
                     config,
                     credentials,
                     worker_id=worker_id,
-                    notifiers=notifications,
+                    notifications=notifications,
                     log=log,
                     after_item=after_item,
                     stop_event=stop_event,
@@ -304,7 +304,7 @@ def run_queue_loop(
                     config,
                     credentials,
                     worker_id=worker_id,
-                    notifiers=notifications,
+                    notifications=notifications,
                     log=log,
                     after_item=after_item,
                     stop_event=stop_event,
@@ -488,7 +488,7 @@ def _run_items(
     credentials: CredentialProvider,
     *,
     worker_id: str,
-    notifiers: _RunNotifications,
+    notifications: _RunNotifications,
     log: logging.Logger,
     after_item: Callable[[QueueItem, Transaction | None, Exception | None], None] | None,
     stop_event: threading.Event | None,
@@ -513,7 +513,7 @@ def _run_items(
             credentials,
             item,
             worker_id=worker_id,
-            notifiers=notifiers,
+            notifications=notifications,
             log=log,
             after_item=after_item,
             retry_business_failures=retry_business_failures,
@@ -612,7 +612,7 @@ def _run_one_claimed_item(
     item: QueueItem,
     *,
     worker_id: str,
-    notifiers: _RunNotifications,
+    notifications: _RunNotifications,
     log: logging.Logger,
     after_item: Callable[[QueueItem, Transaction | None, Exception | None], None] | None,
     retry_business_failures: bool,
@@ -647,7 +647,7 @@ def _run_one_claimed_item(
                 worker_id=worker_id,
                 log=log,
                 summary=summary,
-                notifications=notifiers,
+                notifications=notifications,
                 heartbeat=heartbeat,
                 error=error,
                 retry_business_failures=retry_business_failures,
@@ -662,7 +662,7 @@ def _run_one_claimed_item(
             credentials=credentials,
             item=item,
             worker_id=worker_id,
-            notifiers=notifiers,
+            notifications=notifications,
             log=log,
             after_item=after_item,
             retry_business_failures=retry_business_failures,
@@ -720,7 +720,7 @@ def _run_claimed_item(
     item: QueueItem,
     *,
     worker_id: str,
-    notifiers: _RunNotifications,
+    notifications: _RunNotifications,
     log: logging.Logger,
     after_item: Callable[[QueueItem, Transaction | None, Exception | None], None] | None,
     retry_business_failures: bool,
@@ -746,7 +746,7 @@ def _run_claimed_item(
             credentials,
             item,
             worker_id=worker_id,
-            notifications=notifiers,
+            notifications=notifications,
             log=log,
             after_item=after_item,
             retry_business_failures=retry_business_failures,

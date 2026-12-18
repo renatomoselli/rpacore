@@ -66,11 +66,7 @@ class Notifier(Protocol):
         ...
 
 
-def _validate_notify_on(notify_on: object, key: str) -> None:
-    if not isinstance(notify_on, str):
-        raise type_error(key, "str", notify_on)
-    if notify_on not in {"always", "failure", "never"}:
-        raise value_error(key, "'always', 'failure' or 'never'", notify_on)
+_NOTIFY_ON_VALUES = frozenset({"always", "failure", "never"})
 
 
 def _validate_policy(
@@ -80,7 +76,13 @@ def _validate_policy(
     summary_every_items: object,
     prefix: str,
 ) -> None:
-    _validate_notify_on(notify_on, f"{prefix}notify_on")
+    """Check one policy; ``prefix`` makes errors name the config key or field."""
+    if not isinstance(notify_on, str):
+        raise type_error(f"{prefix}notify_on", "str", notify_on)
+    if notify_on not in _NOTIFY_ON_VALUES:
+        raise value_error(
+            f"{prefix}notify_on", "'always', 'failure' or 'never'", notify_on
+        )
     if not isinstance(summary, bool):
         raise type_error(f"{prefix}summary", "bool", summary)
     if summary_interval is not None:
@@ -89,12 +91,10 @@ def _validate_policy(
         ):
             raise type_error(f"{prefix}summary_interval", "int | float", summary_interval)
         try:
-            finite_interval = math.isfinite(summary_interval)
-        except OverflowError:
-            raise value_error(
-                f"{prefix}summary_interval", "finite number > 0", summary_interval
-            ) from None
-        if not finite_interval or summary_interval <= 0:
+            valid_interval = math.isfinite(summary_interval) and summary_interval > 0
+        except OverflowError:  # an int too large for a float
+            valid_interval = False
+        if not valid_interval:
             raise value_error(
                 f"{prefix}summary_interval", "finite number > 0", summary_interval
             )
@@ -107,15 +107,15 @@ def _validate_policy(
             raise value_error(
                 f"{prefix}summary_every_items", "int >= 1", summary_every_items
             )
-    if summary_interval is not None and not summary:
-        raise ValueError(
-            f"{prefix}summary_interval requires {prefix}summary to be true"
-        )
-    if summary_every_items is not None and not summary:
-        raise ValueError(
-            f"{prefix}summary_every_items requires {prefix}summary to be true"
-        )
-    if notify_on == "never" and not summary:
+    if summary:
+        return
+    for key, value in (
+        ("summary_interval", summary_interval),
+        ("summary_every_items", summary_every_items),
+    ):
+        if value is not None:
+            raise ValueError(f"{prefix}{key} requires {prefix}summary to be true")
+    if notify_on == "never":
         raise ValueError(
             f"{prefix}notify_on = 'never' requires {prefix}summary to be true"
         )
@@ -737,13 +737,11 @@ def dispatch(
     The transaction outcome is never affected by notification failures.
     """
     log = logger if logger is not None else get_logger()
+    # Every policy is checked before any notifier sends (NPL-23).
     policies = [(notifier, _notifier_policy(notifier)) for notifier in notifiers]
-    for notifier, policy in policies:
-        if policy.notify_on == "never":
-            continue
-        if policy.notify_on == "failure" and report.status is not Status.FAILED:
-            continue
-        _dispatch_item([notifier], report, log=log, on_failure=on_failure)
+    wanted = {"always", "failure"} if report.status is Status.FAILED else {"always"}
+    targets = [notifier for notifier, policy in policies if policy.notify_on in wanted]
+    _dispatch_item(targets, report, log=log, on_failure=on_failure)
 
 
 def build_notifiers(

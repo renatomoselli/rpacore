@@ -623,14 +623,13 @@ def run_queue_worker(
     log = logger if logger is not None else get_logger()
     if not worker_id:
         worker_id = socket.gethostname()
-    _notifiers: list[Notifier] = notifiers if notifiers is not None else []
     summary = QueueWorkerSummary()
     run_error: BaseException | None = None
     notifications: _RunNotifications | None = None
 
     try:
         notifications = _RunNotifications(
-            _notifiers,
+            notifiers if notifiers is not None else [],
             worker_id=worker_id,
             log=log,
             run_summary=summary,
@@ -721,7 +720,7 @@ def run_queue_worker(
                     credentials,
                     item,
                     worker_id=worker_id,
-                    notifiers=notifications,
+                    notifications=notifications,
                     log=log,
                     after_item=after_item,
                     retry_business_failures=retry_business_failures,
