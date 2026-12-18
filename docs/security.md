@@ -34,7 +34,8 @@ content:
 - SQLite transaction and queue databases
 - artifact names, paths, kinds, and metadata
 - screenshots captured on exception
-- webhook payloads and email messages
+- webhook payloads and email messages, including run summaries with references,
+  queue item and transaction IDs, and error text
 
 Queue inspection library functions return full records: item payloads and
 item/attempt claim tokens remain sensitive. Do not log or forward them wholesale.
@@ -166,6 +167,16 @@ hosts are allowed because webhook endpoints are trusted operator configuration.
 Treat webhook URLs as sensitive: outbound requests can reach internal services,
 and DNS resolution may involve infrastructure outside RPA Core's control.
 
+Run summaries include worker IDs, queue item IDs, references, transaction IDs,
+outcome categories, failure codes, failure error text and any final run error.
+These values can contain application or business-sensitive data even when
+`include_transaction` and `include_report` are false. Apply the same endpoint
+access control and retention policy to summaries as to item reports. Summary
+delivery uses the same SMTP or webhook transport and preserves its TLS
+verification, redirect refusal, credential redaction, configured headers and
+optional signature; cleartext SMTP or HTTP exposes summary content just as it
+exposes an item report.
+
 A webhook never follows a redirect. Any 3xx answer, including 301, 302 and 303,
 is a delivery failure: nothing is sent to the `Location` target, so a report, a
 credential header or a signature cannot reach a host that the operator did not
@@ -182,8 +193,9 @@ bypasses proxy settings from the environment; the `https` certificate and host
 name are verified before the request is sent, and RPA Core has no switch to
 disable verification. SMTP login runs only after a verified STARTTLS or TLS
 session. `security = "none"` is the exception to encryption in general: it
-sends the report, which can hold exception messages, metadata and artifact
-paths, in clear text, so anyone on the network path can read or alter it. RPA
+sends item reports and summaries in clear text, so anyone on the network path
+can read or alter them. Item reports can hold exception messages, metadata and
+artifact paths; summaries carry the identifiers and error text described above. RPA
 Core accepts it only with `auth = false`, so no password is sent, and
 `rpacore doctor` reports it as `notification_cleartext_transport`, as it does
 an `http` webhook URL for a host that is not loopback. Use `security = "none"`

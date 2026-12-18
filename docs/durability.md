@@ -421,9 +421,20 @@ so an expired lease it has just reclaimed is retried when its delay ends.
 
 `after_item` is a per-item observer for ordinary item outcomes. It receives
 `(QueueItem, Transaction | None, Exception | None)` after execution,
-checkpointing, report generation, and notification dispatch, immediately before
-the intended final queue transition. It never receives `ProcessContext` or
-resources. Ordinary `after_item` exceptions are logged as `after_item_error`; on
+checkpointing, report generation, and any `notify_on = "always"` item reports,
+immediately before the intended final queue transition. Those `always` reports
+keep their pre-callback, pre-transition point even when the queue later
+schedules a retry. `after_item` never receives `ProcessContext` or resources.
+
+An item report for `notify_on = "failure"` is sent later, after `after_item`
+and after `fail()` returns `QueueAttemptOutcome.FAILED` or `None`. It is not
+sent for a completed item, a `RETRY_SCHEDULED` outcome, confirmed lease loss,
+or a `fail()` call that raises. Thus an `always` notifier can observe every
+attempt while a `failure` notifier observes only terminal or unattested queue
+outcomes. `notify_on = "never"` sends no item report. Ordinary item-report
+failures are logged and contained without changing the intended queue outcome.
+
+Ordinary `after_item` exceptions are logged as `after_item_error`; on
 successful item paths they increment `QueueRunSummary.callback_errors`; on
 failure paths they are logged but do not increment that counter. Ordinary
 callback failures do not change the intended `complete()` or `fail()`
@@ -441,9 +452,10 @@ A raising `transition_sink` is not classified as a business or system step
 failure by its exception type: validation, JSON-state, lease-loss and fence
 errors raised by a sink take the same disposition as any other sink
 exception. While the worker's lease holds, the item still produces its
-report and notifications and its `after_item` call (with the sink's
-exception as the error), and the item is failed with retry; the queue item
-is never completed. When the lease is confirmed lost, the item gets no queue
+report, any `always` item reports and its `after_item` call (with the sink's
+exception as the error), and the item is failed with retry; any `failure`
+item report then follows the actual `fail()` result as described above. The
+queue item is never completed. When the lease is confirmed lost, the item gets no queue
 transition — the usual lease-loss disposition — and counts as lease lost. Either way both runners claim no
 further item and stop, and the sink's exception is raised after `on_finish`
 runs once — for `run_queue_loop` even when `resource_scope.__exit__` returns
@@ -456,6 +468,20 @@ existing fatal-signal policy and propagate unwrapped, with no queue transition.
 `QueueRunSummary`, or `QueueWorkerSummary` from `run_queue_worker` — exactly
 once from the runner's finalization path, including empty-queue runs and
 `resource_scope` setup failures that happen before the item loop starts.
+Configured final `RunSummaryReport` notifications are sent before `on_finish`;
+periodic summaries are sent after items settle and before another claim, or
+when an idle worker's nonempty interval window falls due.
+
+Run-summary windows and their bounded failure lists belong to one notifier in
+one runner invocation and exist only in memory. They are not written to the
+transaction database, queue database or a notification journal. A crash loses
+the open window and any unsent final summary; transport exhaustion can lose an
+item report or summary, and an ambiguous acknowledgement can duplicate either.
+There is no durable outbox, replay or cross-worker aggregation. Ordinary
+summary-send failures increment `notification_errors` but do not change an
+item outcome, the run's other counts, its return value or its raised
+exception, and `on_finish` still runs once.
+
 Ordinary `on_finish` exceptions are logged as `on_finish_error`, increment
 `QueueRunSummary.lifecycle_errors`, and are swallowed so cleanup callbacks do
 not change the run outcome. Fatal process signals from `on_finish` propagate.
@@ -486,10 +512,12 @@ Runner failure dispositions:
 | engine system failure | queue failure with retry | propagates |
 | engine business-only failure | terminal queue failure unless `retry_business_failures=True` | propagates |
 | transaction checkpoint | queue retry only before successful/skipped/terminal business work is durably at risk | propagates |
-| `transition_sink` raises | report, notifications and `after_item` still run unless lease loss was already confirmed before post-processing; item failed with retry, or no queue transition when the lease is confirmed lost; worker stops and the sink's exception is raised even if `resource_scope.__exit__` returns truthy | propagates unwrapped, with no queue transition |
-| reporting or notification | logged; intended queue outcome preserved | propagates |
+| `transition_sink` raises | report, `always` item reports and `after_item` still run unless lease loss was already confirmed before post-processing; any `failure` report follows the actual `fail()` result; item failed with retry, or no queue transition when the lease is confirmed lost; worker stops and the sink's exception is raised even if `resource_scope.__exit__` returns truthy | propagates unwrapped, with no queue transition |
+| reporting or `always` item notification | sent before `after_item` and the final transition; ordinary errors are logged and the intended queue outcome is preserved | propagates |
+| `failure` item notification | sent only after `after_item` and a `fail()` result of `FAILED` or `None`; none for completion, retry, confirmed lease loss or a raising `fail()`; ordinary send errors are logged and contained | propagates |
+| run-summary notification | final summaries precede `on_finish`; ordinary send errors increment `notification_errors`, preserve item/run outcomes and exceptions, and do not skip `on_finish`; windows are in-memory and volatile | propagates; a fatal run signal suppresses the final summary |
 | `after_item` | logged; intended queue outcome preserved; skipped after confirmed lease loss | propagates |
-| final `complete()`/`fail()` transition | transient SQLite lock/busy is retried; non-transient errors propagate | propagates |
+| final `complete()`/`fail()` transition | transient SQLite lock/busy is retried; non-transient errors propagate; an `always` report may already have been sent, but a raising `fail()` sends no `failure` report | propagates |
 | lease loss (`run_queue_loop`) | increments `failed` and `lease_lost`, logs `queue_item_lease_lost`, skips final transition, stops claiming work | propagates if heartbeat failure is fatal |
 | lease loss (`run_queue_worker`) | increments `failed` and `lease_lost`, logs `queue_item_lease_lost` with a message that the worker continues, makes no `complete()` or `fail()` call for the lost item, and continues claiming | propagates if heartbeat failure is fatal |
 | resource scope exit and release (`run_queue_worker`) | a failing `__exit__` is not called again; the worker claims no further item and the exception propagates after `on_finish`, leaving settled queue outcomes unchanged; when the scope is exited because of an error, that error propagates and the `__exit__` failure is added to it as a note | propagates, replacing an ordinary error |
@@ -633,11 +661,15 @@ The extension surface stays explicit:
 
 - persisted transaction history records the durable execution timeline
 - structured logs expose operational events for observers and log pipelines
-- `after_item` observes per-item outcomes after reporting and notification
-- `on_finish` observes the final runner summary exactly once
+- `after_item` observes per-item outcomes after reporting and any `always`
+  item reports, before the final transition and any `failure` item report
+- `on_finish` observes the final runner summary exactly once, after any final
+  run-summary notifications
 - `resource_scope` owns paired setup and cleanup for shared runtime resources
-- reports, notification payloads, and canonical transaction serialization expose
-  completed transaction records without reading artifact contents
+- reports, item-notification payloads, and canonical transaction serialization
+  expose completed transaction records without reading artifact contents;
+  run-summary notifications expose volatile per-notifier windows, not durable
+  audit records
 
 `generate_report()` snapshots nested JSON-safe metadata, artifact metadata,
 exceptions, history, and the canonical transaction record. Its `outcome` view

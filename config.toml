@@ -21,11 +21,19 @@ max_retries = 3
 # security = "starttls"  # "starttls", "ssl" or "none"
 # auth = true            # false sends no login (required with "none")
 # username = "apikey"    # login name; defaults to from_addr
+# notify_on = "always"   # "always", "failure" or "never"
+# summary = true
+# summary_interval = 3600
+# summary_every_items = 100
 
 # [notification.webhook]
 # url = "https://hooks.example.com/rpacore"
 # include_transaction = false
 # hmac_secret = { credential = "webhook_signing_secret" }
+# notify_on = "always"   # "always", "failure" or "never"
+# summary = true
+# summary_interval = 3600
+# summary_every_items = 100
 
 # [notification.webhook.headers]
 # Authorization = { credential = "webhook_token", prefix = "Bearer " }

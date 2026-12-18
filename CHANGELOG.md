@@ -6,6 +6,17 @@ All notable user-facing changes are recorded here.
 
 ### Added
 
+- `[notification.email]` and `[notification.webhook]` accept `notify_on =
+  "always" | "failure" | "never"` (default `"always"`), `summary` (default
+  `false`), and the optional `summary_interval` and `summary_every_items`
+  schedules. Queue runners can now send final and periodic run summaries, with
+  per-notifier windows, disposition counts and a bounded failure list. A
+  configuration without these keys keeps the existing item reports and sends
+  no summaries.
+- Added the public `NotificationPolicy`, `RunSummaryReport` and
+  `RunSummaryFailure` types and `send_summary` on the shipped email and webhook
+  notifiers. Summaries use the existing transport protections and bounded
+  delivery retries.
 - `[notification.email]` accepts `security` (`"starttls"` by default, `"ssl"`
   for TLS from the first byte on port 465, or `"none"` for no encryption on port
   25), `auth` (default `true`; `false` sends no login and never reads the
@@ -90,6 +101,13 @@ All notable user-facing changes are recorded here.
 
 ### Changed
 
+- Item reports for `notify_on = "failure"` are sent after `after_item` and the
+  final `fail()` queue transition, only for a terminal (`FAILED`) or unattested
+  (`None`) outcome; completed and retry-scheduled items send none. Reports for
+  `notify_on = "always"` keep their earlier point before `after_item` and the
+  final queue transition. Notification retry and terminal-error log records
+  now carry `notification_kind = "item"` or `"summary"`. No schema change or
+  migration is required, and no examples-repository update is required.
 - A webhook that answers with a 301, 302 or 303 is now a delivery failure:
   `WebhookNotifier.send` raises `urllib.error.HTTPError` with that status,
   sends nothing to the `Location` target, and `dispatch` logs one failure and

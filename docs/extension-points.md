@@ -214,14 +214,29 @@ and
 
 ## `Notifier`
 
-A `Notifier` implements `send(report)`. `run_queue_loop` sends each item's
-report through the configured notifiers after the transaction runs, and an
-application can also call `send` or `dispatch` directly. Use the shipped
-notifiers, or your own, to forward a report to your mail, webhook, or other
-notification backend.
+A `Notifier` implements `send(report)`. Both queue runners send item reports
+through the configured notifiers, and an application can also call `send` or
+`dispatch` directly. Use the shipped notifiers, or your own, to forward a
+report to your mail, webhook, or other notification backend.
 
-A direct `send` caller owns errors that `send` raises. Through `dispatch` or
-`run_queue_loop`, ordinary notifier failures are contained as documented in
+A custom notifier may expose a `policy` attribute holding a
+`NotificationPolicy`. Without that attribute it keeps the default policy:
+`notify_on = "always"`, no summaries and no periodic schedule. A present
+policy must be a `NotificationPolicy`. When `policy.summary` is true, the
+notifier must also implement `send_summary(summary)`, accepting a
+`RunSummaryReport`; this is required even for a direct `dispatch` call, which
+validates policies but sends only item reports. Queue runners use
+`send_summary` for final and periodic summaries.
+
+`dispatch` validates every policy and required `send_summary` before any
+notifier sends. Both runners do so before preparing transaction storage or
+claiming an item, and raise `TypeError` naming the notifier class for an
+invalid combination. The shipped email and webhook notifiers validate their
+configuration and construct their policy when they are built.
+
+A direct `send` or `send_summary` caller owns errors that method raises.
+Through `dispatch` or either queue runner, ordinary notifier failures are
+contained as documented in
 [Credentials, Logging, Reports, and Notifications](api.md#credentials-logging-reports-and-notifications)
 and the [Runner Failure Policy](durability.md#runner-failure-policy).
 
@@ -280,9 +295,10 @@ outcome documented in the
 ### `after_item`
 
 The runner calls `after_item(item, transaction, error)` once per ordinary item
-outcome, after execution, checkpointing, reporting, and notification dispatch,
-and before the final queue transition. Use it to observe or record that
-item's outcome in your own systems.
+outcome, after execution, checkpointing, reporting, and any `always` item
+reports, and before the final queue transition. A `failure` item report is
+sent later, after `after_item` and a terminal or unattested `fail()` result.
+Use the callback to observe or record that item's outcome in your own systems.
 
 Your callback owns its side effects and ordinary errors, which the runner
 contains without changing the intended queue transition. See the

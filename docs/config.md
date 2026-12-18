@@ -189,12 +189,20 @@ port = 587
 from_addr = "rpacore@example.com"
 to_addrs = ["admin@example.com"]
 attach_screenshots = true
+notify_on = "always"
+summary = true
+summary_interval = 3600
+summary_every_items = 100
 
 [notification.webhook]
 url = "https://hooks.example.com/rpacore"
 include_transaction = false
 include_report = false
 timeout = 10
+notify_on = "always"
+summary = true
+summary_interval = 3600
+summary_every_items = 100
 ```
 
 Email delivery verifies the server certificate and host name, in both TLS
@@ -202,6 +210,81 @@ modes below, before any SMTP credential or message is sent. Servers using a
 private or self-signed certificate authority must install that CA in the trust
 store used by the Python runtime. RPA Core does not provide a switch to disable
 TLS verification.
+
+#### Item report policies and run summaries
+
+Both notification sections accept four policy keys. With none of them set, the
+notifier keeps the earlier behavior: one report for every claimed item that
+produces a report, and no run summaries.
+
+| Key | Values and default | Validation |
+| --- | --- | --- |
+| `notify_on` | `"always"` (default), `"failure"`, or `"never"` | Must be a string with exact, lowercase spelling. `"never"` requires `summary = true`. |
+| `summary` | `true` or `false` (default) | Must be a TOML boolean. |
+| `summary_interval` | Seconds between periodic summaries; unset by default | Must be a finite integer or float greater than 0, not a boolean, and requires `summary = true`. |
+| `summary_every_items` | Settled items per periodic summary; unset by default | Must be an integer of at least 1, not a boolean, and requires `summary = true`. |
+
+Invalid values and combinations raise `TypeError` or `ValueError` when the
+notifier is constructed, with an error naming
+`notification.<section>.<key>`. A section with `notify_on = "never"` and
+`summary = true` sends summaries but no item reports.
+
+For `notify_on = "always"`, both queue runners send the item report after
+report generation, before `after_item` and before the final queue transition.
+For `notify_on = "failure"`, they wait until after `after_item` and after
+`fail()` returns. They send only when `fail()` returns
+`QueueAttemptOutcome.FAILED`, or `None` from a custom provider that cannot
+attest the outcome. Thus "failure" means a terminal or unattested queue
+outcome, not every failed attempt: completed items and attempts with
+`QueueAttemptOutcome.RETRY_SCHEDULED` send no failure-only report. Confirmed
+lease loss and a `fail()` call that raises also send none. An application
+calling `dispatch` directly has no queue outcome, so its failure-only rule is
+instead `report.status is Status.FAILED`.
+
+With `summary = true`, each notifier owns a separate in-memory summary window
+for each runner invocation. A final summary is sent before `on_finish` when
+the run settles at least one item, even if a periodic summary just emptied the
+current window; that final report can therefore have `processed = 0`. A normal
+run that settles no items sends none. When a run raises an ordinary `Exception`,
+its final summary is sent even with an empty window and carries `run_error`.
+If `MemoryError`, `KeyboardInterrupt` or `SystemExit` is already propagating
+when final delivery would begin, no final summary is sent. A fatal signal raised
+during summary delivery or `on_finish` propagates without retracting summaries
+already sent. An invalid notifier policy sends no final summary.
+
+Both `run_queue_loop` and `run_queue_worker` honor both periodic schedules.
+No periodic summary is sent for an empty window:
+
+- `summary_interval = S` sends a nonempty window once an item settles at least
+  S seconds after the window opened, before another item is claimed.
+- `summary_every_items = N` sends when the Nth item in the window settles,
+  before another item is claimed. If the count and interval are due together,
+  only one summary is sent.
+- An idle `run_queue_worker` also wakes at the interval deadline for a
+  nonempty window and sends it without waiting for another item. An interval
+  that elapses with no settled items sends no heartbeat or empty periodic
+  summary.
+
+A periodic summary's next window opens at its `window_ended_at`. If an
+interval window stays empty past one or more deadlines, its start advances by whole
+intervals to the latest aligned start not after its next item's settlement.
+Schedules are measured from run start and previous window bounds, not fixed
+wall-clock times. Different notifiers can use different policies and
+schedules; each receives only its own windows. There is no aggregation across
+workers or processes.
+
+Summaries count completed, retry-scheduled, terminally failed,
+transition-unknown and lease-lost items. They list at most the first 50
+terminal or unattested failures in settle order and report the number omitted;
+the runner retains no more than 50 failure entries per notifier window. Each
+listed failure's error text and a final summary's `run_error` are clipped to
+500 characters, with an ellipsis when truncated. Counts still include every
+settled item.
+
+Summary windows and their failure lists exist only in memory. A crash or
+restart loses an open window and any final summary that was not sent; there is
+no durable summary store, outbox, recovery or replay. Delivery uses the same
+best-effort transport retry and containment rules as item reports.
 
 #### Email connection and login
 

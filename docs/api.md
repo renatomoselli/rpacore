@@ -244,11 +244,33 @@ and the [existing-project edit](config.md#credential-selection-in-existing-proje
 | `CredentialProvider`, `EnvCredentialProvider`, `KeyringCredentialProvider`, `CredentialNotFoundError`, `build_credential_provider` | Resolve credentials from documented providers. | Environment/keyring reads depending on provider. Credentials are not persisted by RPA Core. |
 | `configure_logger`, `get_logger`, `bind_log_context` | Configure stdlib logging and scoped correlation. | Successful configuration atomically replaces RPA Core-owned handlers while preserving application handlers. Invalid configuration leaves the logger unchanged. Context is restored when a binding scope exits. |
 | `ArtifactReport`, `OutcomeReport`, `ReportRecord`, `StepReport`, `TransactionReport`, `generate_report`, `render_json`, `render_html`, `render_text` | Build and render transaction reports. | `TransactionReport.outcome` directly projects captured terminal category, retry disposition, and optional failure code; it does not infer them from status, history, or queue attempts. `TransactionReport.record` is an immutable, JSON-safe report format v4 record; `render_json()` returns its canonical JSON. Report generation snapshots JSON-safe nested data and exceptions; rendering has no file I/O. |
-| `Notifier`, `EmailNotifier`, `WebhookNotifier`, `build_notifiers`, `dispatch` | Send notifications. | Dispatch gives each notifier an isolated report snapshot. SMTP or HTTP requests occur when configured. Payloads can contain sensitive transaction data. |
+| `NotificationPolicy`, `RunSummaryReport`, `RunSummaryFailure` | Frozen notification-policy and run-summary data types. | Construction of a policy validates its fields and performs no I/O. Summary reports carry window counts and selected failures; creating one performs no I/O. |
+| `Notifier`, `EmailNotifier`, `WebhookNotifier`, `build_notifiers`, `dispatch` | Send item reports and run summaries. | Dispatch gives each notifier an isolated item-report snapshot. SMTP or HTTP requests occur when configured. Payloads can contain sensitive transaction data. |
 
-`dispatch(notifiers, report, *, logger=None, on_failure=None)` makes at most
-three attempts per notifier, waiting 1 then 2 seconds after retryable failures.
-Every attempt receives a fresh isolated report snapshot. It retries HTTP
+`NotificationPolicy(notify_on="always", summary=False, summary_interval=None,
+summary_every_items=None)` selects item reports and summary schedules.
+`notify_on` is `"always"`, `"failure"` or `"never"`; `summary` must be a
+boolean; an interval must be a finite number greater than zero; and an item
+count must be an integer of at least one. Booleans are not accepted as either
+numeric value. Either schedule requires `summary=True`, as does
+`notify_on="never"`. Invalid values raise `TypeError` or `ValueError` naming
+the field. `build_notifiers` applies the same rules with the full
+`notification.<section>.<key>` names and stores the result on the notifier's
+`policy` attribute. See [Notification settings](config.md#notification-settings)
+for scheduling and window behavior.
+
+`dispatch(notifiers, report, *, logger=None, on_failure=None)` honors every
+notifier's policy before sending anything: `"always"` receives every report,
+`"failure"` receives only a report whose `status` is `Status.FAILED`, and
+`"never"` receives none. A notifier without a `policy` attribute uses the
+default `NotificationPolicy()`. A policy of the wrong type, or `summary=True`
+without a callable `send_summary`, raises `TypeError` naming the notifier
+class before any notifier sends. `dispatch` itself sends item reports only;
+the queue runners send configured summaries.
+
+Dispatch makes at most three attempts per selected notifier, waiting 1 then 2
+seconds after retryable failures. Every item attempt receives a fresh isolated
+report snapshot. It retries HTTP
 408/429/500/502/503/504; SMTP response errors in 400-499, unexpected SMTP
 disconnects, or all-recipient refusal with only 400-499 codes; socket timeouts,
 connection errors and temporary DNS failures (`EAI_AGAIN`). For `URLError`, only
@@ -261,9 +283,10 @@ caller should close it when finished. Dispatch consumes and closes HTTP error
 responses before retrying or swallowing terminal failure.
 
 Retry warnings use `rpacore.notifier.retry` in JSON logs, with `notifier`,
-`attempt`, `max_attempts` and `wait_seconds` attributes. Terminal errors use
-`rpacore.notifier.error`, retaining exception evidence and actual attempt/max
-attributes. `on_failure` receives the notifier class name once for a terminal
+`notification_kind`, `attempt`, `max_attempts` and `wait_seconds` attributes.
+Terminal errors use `rpacore.notifier.error`, retaining exception evidence,
+`notification_kind`, and actual attempt/max attributes. The kind is `"item"`
+for item reports and `"summary"` for run summaries. `on_failure` receives the notifier class name once for a terminal
 failure; successful retries do not call it. Ordinary notification, backoff and
 callback failures are contained so later notifiers and queue processing can
 continue. `MemoryError`, `KeyboardInterrupt` and `SystemExit` propagate.
@@ -280,6 +303,28 @@ delivery history or replay is provided. Use receiver-side deduplication with
 transaction identity, or own delivery directly through `send` when single-call
 control is needed. This retry behavior requires no schema migration or
 examples-project update.
+
+`RunSummaryReport` is a frozen report of one notifier's window in one
+`run_queue_loop` or `run_queue_worker` invocation. Its fields are `worker_id`,
+aware UTC `window_started_at` and `window_ended_at`, `final`, `stop_reason`,
+`run_error`, `processed`, `completed`, `retry_scheduled`, `terminal_failed`,
+`transition_unknown`, `lease_lost`, `failures` and `failures_omitted`.
+`processed` is the sum of the five disposition counts. `stop_reason` is the
+worker's `QueueWorkerStopReason` value on its final summary and is otherwise
+`None`. Each `RunSummaryFailure` carries `queue_item_id`, `reference`,
+`transaction_id`, `disposition`, `outcome_category`, `failure_code` and
+`error`. Runner-built reports list at most 50 terminal or unattested failures
+in settle order and clip failure error text and `run_error` to 500 characters.
+
+Both shipped notifiers implement `send_summary(summary)`. Email sends a
+plain-text and HTML message without attachments. Webhook posts a JSON object
+with `type: "run_summary"`, a `summary` object with `format_version: 1`, and a
+`text` rendering. The configured SMTP or webhook session, TLS verification,
+redirect refusal, credential redaction, headers and signatures apply exactly
+as they do to item reports. Queue runners send summaries through the same
+bounded retry and terminal-failure handling as item reports. Direct
+`send_summary` calls are single-attempt and propagate their errors, like
+direct `send` calls.
 
 `ReportRecord` is report format v4: a frozen JSON-safe record formed once by
 `generate_report()`. `render_json()`, `render_text()`, and `render_html()` all
