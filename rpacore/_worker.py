@@ -677,7 +677,11 @@ def run_queue_worker(
                 seconds = min(seconds, release_left)
             if deadline is not None:
                 seconds = min(seconds, deadline - _monotonic())
+            summary_due = notifications.seconds_until_due()
+            if summary_due is not None:
+                seconds = min(seconds, summary_due)
             _idle_wait(clock, wait_event, seconds)
+            notifications.send_due()
 
         try:
             fields_tuple = _prepare_queue_run(
