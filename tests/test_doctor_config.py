@@ -534,3 +534,67 @@ def test_ntf_31_absent_sections_are_not_checked(tmp_path):
         assert check.status == "pass" and check.details == {}
     only_email = discover(tmp_path, '[notification.email]\nhost=5\n')
     assert advisories_of(only_email) == [invalid("notification.email")]
+
+
+# P10-176 notification policies: key typo hints and invalid policy sections.
+
+
+@pytest.mark.parametrize("section", ["email", "webhook"])
+@pytest.mark.parametrize("unknown,value,suggested", [
+    ("notfy_on", '"failure"', "notify_on"),
+    ("sumary", "true", "summary"),
+    ("summary_intervall", "60", "summary_interval"),
+    ("summary_every_item", "1", "summary_every_items"),
+], ids=[
+    "NPL-27-notify_on", "NPL-27-summary", "NPL-27-summary_interval", "NPL-27-summary_every_items",
+])
+def test_notification_policy_key_typos_are_suggested(tmp_path, section, unknown, value, suggested):
+    project = project_files(tmp_path)
+    base = EMAIL_SECTION if section == "email" else WEBHOOK_SECTION
+    (project / "config.toml").write_text(
+        f"[notification.{section}]\n{base}{unknown}={value}\n", encoding="utf-8",
+    )
+    result = run_cli("doctor", "--json", cwd=project)
+    assert result.returncode == 0
+    check = config_check(result)
+    assert check["status"] == "warning"
+    assert check["details"] == {"advisories": [{
+        "code": "possible_framework_key_typo",
+        "suggested_key": f"notification.{section}.{suggested}",
+        "count": 1,
+    }]}
+
+
+@pytest.mark.parametrize("section", ["email", "webhook"])
+@pytest.mark.parametrize("policy", [
+    'notify_on="failures"\n',
+    "summary_interval=60\n",
+], ids=["NPL-28-notify_on", "NPL-28-summary_interval-without-summary"])
+def test_invalid_notification_policies_are_nonfatal_doctor_advisories(tmp_path, section, policy):
+    project = project_files(tmp_path)
+    base = EMAIL_SECTION if section == "email" else WEBHOOK_SECTION
+    (project / "config.toml").write_text(
+        f"[notification.{section}]\n{base}{policy}", encoding="utf-8",
+    )
+    result = run_cli("doctor", "--json", cwd=project)
+    assert result.returncode == 0
+    check = config_check(result)
+    assert check["status"] == "warning"
+    assert check["details"] == {"advisories": [invalid(f"notification.{section}")]}
+    assert check["summary"] == f"notification.{section} would be rejected when notifiers are built"
+
+
+@pytest.mark.parametrize("section", ["email", "webhook"], ids=[
+    "NPL-28-valid-email", "NPL-28-valid-webhook",
+])
+def test_valid_notification_policy_sections_give_no_invalid_advisory(tmp_path, section):
+    project = project_files(tmp_path)
+    base = EMAIL_SECTION if section == "email" else WEBHOOK_SECTION
+    policy = 'notify_on="failure"\nsummary=true\nsummary_interval=60\nsummary_every_items=10\n'
+    (project / "config.toml").write_text(
+        f"[notification.{section}]\n{base}{policy}", encoding="utf-8",
+    )
+    result = run_cli("doctor", "--json", cwd=project)
+    assert result.returncode == 0
+    check = config_check(result)
+    assert check["status"] == "pass" and check["details"] == {}
