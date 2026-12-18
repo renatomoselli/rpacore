@@ -1,11 +1,13 @@
-"""Run summaries through the protected local webhook transport."""
+"""Run summaries through protected local webhook and SMTP transports."""
 
 from __future__ import annotations
 
 import json
 import urllib.error
-from dataclasses import FrozenInstanceError
+from dataclasses import FrozenInstanceError, replace
 from datetime import datetime, timedelta, timezone
+from email import message_from_bytes
+from html import escape
 from pathlib import Path
 from typing import Any
 
@@ -13,26 +15,32 @@ import pytest
 
 from rpacore import RunSummaryFailure, RunSummaryReport, run_queue_loop
 from rpacore._notify_transport import open_without_redirects
+from rpacore._run_summary import _render_summary_html, _render_summary_text
 from rpacore.credentials import EnvCredentialProvider
 from rpacore.engine import Engine
-from rpacore.notify import WebhookNotifier
+from rpacore.notify import EmailNotifier, WebhookNotifier
 from rpacore.queue import QueueStatus
 from tests.notify_helpers import (
     CLIENT_TIMEOUT_SECONDS,
     CREDENTIAL,
+    FROM_ADDR,
+    PASSWORD,
     SIGNING,
+    TO_ADDR,
     TOKEN,
     FakeProvider,
     clear_proxy_environment,
     credential_reference,
+    email_config,
     exception_texts,
     log_output,
     signed_webhook_config,
     signing_secret_text,
+    smtp_provider,
     trust_test_ca,
     webhook_config,
 )
-from tests.notify_servers import CannedResponse, HttpRecorder
+from tests.notify_servers import CannedResponse, HttpRecorder, SmtpRecorder
 from tests.test_notify_signing import _assert_signed_correctly
 from tests.test_runner_notifications import _build, _item, _SuccessStep
 from tests.worker_helpers import sqlite_queue
@@ -69,6 +77,185 @@ def _summary() -> RunSummaryReport:
         lease_lost=1,
         failures=(failure,),
         failures_omitted=2,
+    )
+
+
+@pytest.mark.parametrize(
+    ("security", "run_error"),
+    [
+        pytest.param(
+            "starttls",
+            "RuntimeError: <boom> & stop",
+            id="NPL-25-starttls-login-aborted-NPL-26",
+        ),
+        pytest.param("ssl", "", id="NPL-25-ssl-login-no-error-NPL-26"),
+    ],
+)
+def test_email_summary_uses_the_item_session_and_escapes_both_body_forms(
+    security: str,
+    run_error: str,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    trust_test_ca(monkeypatch)
+    provider = smtp_provider()
+    base = _summary()
+    failure = replace(
+        base.failures[0],
+        queue_item_id="queue-<1>",
+        reference="<b>x</b>",
+        transaction_id='txn-"1"&',
+        outcome_category="business & critical",
+        failure_code='code <&> "test"',
+        error="boom\nProcessed: 999\r\nx & y",
+    )
+    second = RunSummaryFailure(
+        queue_item_id="queue-2",
+        reference="second & <ref>",
+        transaction_id="txn-2",
+        disposition="failed",
+        outcome_category="system <failed>",
+        failure_code="code.2",
+        error="second <error>",
+    )
+    report = replace(
+        base,
+        worker_id="worker-<summary>&",
+        run_error=run_error,
+        completed=1,
+        terminal_failed=2,
+        transition_unknown=1,
+        failures=(failure, second),
+    )
+    recorder = SmtpRecorder(
+        implicit_tls=security == "ssl",
+        auth_mechanisms=("LOGIN",),
+        require_auth=True,
+    )
+    with recorder as server:
+        notifier = EmailNotifier(
+            email_config(
+                server.port,
+                security=security,
+                username="summary-login",
+                attach_screenshots=True,
+                summary=True,
+            ),
+            provider,
+        )
+        notifier.send_summary(report)
+        (session,) = server.sessions
+
+    expected_verbs = ["EHLO", "AUTH", "MAIL", "RCPT", "DATA", "QUIT"]
+    if security == "starttls":
+        expected_verbs = [
+            "EHLO", "STARTTLS", "EHLO", "AUTH", "MAIL", "RCPT", "DATA", "QUIT"
+        ]
+    assert session.verbs == expected_verbs
+    assert session.tls is True
+    assert session.decoded_auth() == ["summary-login", PASSWORD]
+    assert server.connections == 1
+    assert provider.reads == ["smtp_password"]
+
+    message = message_from_bytes(session.message)
+    assert message.get_content_type() == "multipart/alternative"
+    assert message["From"] == FROM_ADDR
+    assert message["To"] == TO_ADDR
+    aborted = "ABORTED, " if run_error else ""
+    assert message["Subject"] == (
+        f"rpacore summary [{aborted}3 failed / 6 processed] worker-<summary>&"
+    )
+    payload = message.get_payload()
+    assert isinstance(payload, list)
+    assert len(payload) == 2
+    plain, html = payload
+    assert [plain.get_content_type(), html.get_content_type()] == [
+        "text/plain",
+        "text/html",
+    ]
+    assert not any(
+        part.get_content_disposition() == "attachment" for part in message.walk()
+    )
+    text_body = plain.get_payload(decode=True).decode("utf-8")
+    html_body = html.get_payload(decode=True).decode("utf-8")
+
+    expected_lines = [
+        "Worker: worker-<summary>&",
+        "Window started at: 2026-01-02T03:04:05+00:00",
+        "Window ended at: 2026-01-02T04:04:05+00:00",
+        "Final: True",
+        "Stop reason: stop_event",
+        "Processed: 6",
+        "Completed: 1",
+        "Retry scheduled: 1",
+        "Terminal failed: 2",
+        "Transition unknown: 1",
+        "Lease lost: 1",
+        "Failures omitted: 2",
+    ]
+    if run_error:
+        expected_lines.append(f"Run error: {run_error}")
+    for line in expected_lines:
+        assert line in text_body.splitlines()
+    assert ("Run error:" in text_body) is bool(run_error)
+    failure_lines = [
+        line for line in text_body.splitlines() if line.startswith("Failure: ")
+    ]
+    assert len(failure_lines) == 2
+    for fragment in (
+        "reference=<b>x</b>",
+        "queue_item_id=queue-<1>",
+        'transaction_id=txn-"1"&',
+        "disposition=failed",
+        "outcome_category=business & critical",
+        'failure_code=code <&> "test"',
+        "error=boom\\nProcessed: 999\\r\\nx & y",
+    ):
+        assert fragment in failure_lines[0]
+    assert "reference=second & <ref>" in failure_lines[1]
+    assert "error=second <error>" in failure_lines[1]
+    assert "Processed: 999" not in text_body.splitlines()
+
+    assert html_body == (
+        "<!DOCTYPE html><html><body><pre>"
+        f"{escape(text_body, quote=True)}"
+        "</pre></body></html>"
+    )
+    assert "<b>x</b>" not in html_body
+    assert "x & y" not in html_body
+    assert "second <error>" not in html_body
+
+
+@pytest.mark.parametrize("case", [0], ids=["NPL-26-empty-optional-fields"])
+def test_summary_renderers_omit_empty_optional_rows(case: int) -> None:
+    report = replace(
+        _summary(),
+        stop_reason=None,
+        run_error="",
+        failures=(),
+        failures_omitted=0,
+    )
+
+    text = _render_summary_text(report)
+    html = _render_summary_html(report)
+
+    for line in (
+        "Window started at: 2026-01-02T03:04:05+00:00",
+        "Window ended at: 2026-01-02T04:04:05+00:00",
+        "Processed: 6",
+        "Completed: 2",
+        "Retry scheduled: 1",
+        "Terminal failed: 1",
+        "Transition unknown: 1",
+        "Lease lost: 1",
+    ):
+        assert line in text.splitlines()
+    for absent in ("Stop reason:", "Run error:", "Failure:", "Failures omitted:"):
+        assert absent not in text
+        assert absent not in html
+    assert html == (
+        "<!DOCTYPE html><html><body><pre>"
+        f"{escape(text, quote=True)}"
+        "</pre></body></html>"
     )
 
 

@@ -35,8 +35,10 @@ from rpacore._notify_transport import (
 )
 from rpacore._run_summary import (
     RunSummaryReport,
+    _render_summary_html,
     _render_summary_text,
     _summary_payload,
+    _summary_subject,
 )
 from rpacore._validation import type_error, value_error
 from rpacore.credentials import CredentialProvider
@@ -319,8 +321,21 @@ class EmailNotifier:
 
     def send(self, report: TransactionReport) -> None:
         """Build and send an HTML email with optional screenshot attachments."""
+        self._deliver(self._build_message(report))
+
+    def send_summary(self, summary: RunSummaryReport) -> None:
+        """Send one run summary without item screenshot attachments."""
+        message = MIMEMultipart("alternative")
+        message["Subject"] = _summary_subject(summary)
+        message["From"] = self.from_addr
+        message["To"] = ", ".join(self.to_addrs)
+        message.attach(MIMEText(_render_summary_text(summary), "plain", "utf-8"))
+        message.attach(MIMEText(_render_summary_html(summary), "html", "utf-8"))
+        self._deliver(message)
+
+    def _deliver(self, message: MIMEMultipart) -> None:
         password = self._read_password() if self.auth else None
-        message = self._build_message(report).as_string()
+        raw_message = message.as_string()
         login_forms = () if password is None else _login_forms(self.username, password)
         with redacting_errors(login_forms), self._connect() as smtp:
             if self.security == "starttls":
@@ -328,7 +343,7 @@ class EmailNotifier:
                 smtp.starttls(context=ssl.create_default_context())
             if password is not None:
                 smtp.login(self.username, password)
-            smtp.sendmail(self.from_addr, self.to_addrs, message)
+            smtp.sendmail(self.from_addr, self.to_addrs, raw_message)
 
     def _read_password(self) -> str:
         password = read_credential(self._credentials, "smtp_password")

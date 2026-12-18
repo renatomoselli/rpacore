@@ -4,6 +4,7 @@ from __future__ import annotations
 
 from dataclasses import dataclass
 from datetime import datetime
+from html import escape
 
 
 @dataclass(frozen=True)
@@ -71,6 +72,10 @@ def _summary_payload(report: RunSummaryReport) -> dict[str, object]:
     }
 
 
+def _one_line(text: str) -> str:
+    return text.replace("\r", "\\r").replace("\n", "\\n")
+
+
 def _render_summary_text(report: RunSummaryReport) -> str:
     """Render the plain-text form carried by summary notifications."""
     lines = [
@@ -107,4 +112,20 @@ def _render_summary_text(report: RunSummaryReport) -> str:
         )
     if report.failures_omitted:
         lines.append(f"Failures omitted: {report.failures_omitted}")
-    return "\n".join(lines)
+    return "\n".join(_one_line(line) for line in lines)
+
+
+def _render_summary_html(report: RunSummaryReport) -> str:
+    """Render the same summary lines as escaped HTML."""
+    text = escape(_render_summary_text(report), quote=True)
+    return f"<!DOCTYPE html><html><body><pre>{text}</pre></body></html>"
+
+
+def _summary_subject(report: RunSummaryReport) -> str:
+    """Return the concise operator-facing summary subject."""
+    failed = report.terminal_failed + report.transition_unknown
+    aborted = "ABORTED, " if report.run_error else ""
+    return (
+        f"rpacore summary [{aborted}{failed} failed / "
+        f"{report.processed} processed] {report.worker_id}"
+    )
