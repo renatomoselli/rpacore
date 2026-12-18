@@ -88,7 +88,13 @@ def _validate_policy(
             summary_interval, (int, float)
         ):
             raise type_error(f"{prefix}summary_interval", "int | float", summary_interval)
-        if not math.isfinite(summary_interval) or summary_interval <= 0:
+        try:
+            finite_interval = math.isfinite(summary_interval)
+        except OverflowError:
+            raise value_error(
+                f"{prefix}summary_interval", "finite number > 0", summary_interval
+            ) from None
+        if not finite_interval or summary_interval <= 0:
             raise value_error(
                 f"{prefix}summary_interval", "finite number > 0", summary_interval
             )

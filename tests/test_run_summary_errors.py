@@ -10,7 +10,7 @@ import rpacore.runner as runner_module
 from rpacore import QueueRunSummary, run_queue_loop, run_queue_worker
 from rpacore.context import ProcessContext
 from rpacore.engine import Engine
-from rpacore.queue import QueueItem
+from rpacore.queue import QueueItem, QueueLeaseLostError
 from rpacore.step import Step
 from rpacore.transaction import Transaction
 from tests.fake_remote_queue import FakeRemoteQueue
@@ -264,3 +264,69 @@ def test_later_claim_broken_str_preserves_exception_and_safe_run_error(
     assert report.run_error == "BrokenStrError: <exception str() failed>"
     assert report.processed == report.completed == 1
     assert report.terminal_failed == 0
+
+
+@pytest.mark.parametrize(
+    "disposition",
+    [
+        pytest.param("failed", id="NPL-09-scope-entry-terminal"),
+        pytest.param("retry_scheduled", id="NPL-08-scope-entry-retry"),
+        pytest.param("lease_lost", id="NPL-08-scope-entry-lease-loss"),
+    ],
+)
+def test_scope_entry_failure_records_attested_settlement(
+    disposition: str,
+) -> None:
+    error = RuntimeError("scope entry exploded")
+    queue = FakeRemoteQueue(
+        [_item("scope-entry")],
+        max_retries=0 if disposition == "failed" else 1,
+    )
+    if disposition == "lease_lost":
+        queue.fail_next("fail", QueueLeaseLostError("lease lost during fail"))
+    notifier = _SummaryNotifier()
+    finished: list[QueueRunSummary] = []
+    builds: list[str] = []
+
+    def build(item: QueueItem) -> Transaction:
+        builds.append(item.reference)
+        raise AssertionError("build_transaction must not run")
+
+    def factory():
+        raise error
+
+    with pytest.raises(RuntimeError) as caught:
+        run_queue_worker(
+            queue,
+            Engine(),
+            build,
+            {},
+            _CREDS,
+            worker_id=_WORKER_ID,
+            notifiers=[notifier],
+            resource_scope_factory=factory,
+            on_finish=finished.append,
+        )
+
+    assert caught.value is error
+    assert builds == []
+    assert len(finished) == 1
+    assert finished[0].processed == 1
+    assert notifier.reports == []
+    (report,) = notifier.summaries
+    assert report.final is True
+    assert report.run_error == "RuntimeError: scope entry exploded"
+    assert report.processed == 1
+    assert report.completed == 0
+    assert report.retry_scheduled == int(disposition == "retry_scheduled")
+    assert report.terminal_failed == int(disposition == "failed")
+    assert report.transition_unknown == 0
+    assert report.lease_lost == int(disposition == "lease_lost")
+    if disposition == "failed":
+        (failure,) = report.failures
+        assert failure.transaction_id == ""
+        assert failure.outcome_category == "unknown"
+        assert failure.disposition == "failed"
+        assert failure.error == "RuntimeError: scope entry exploded"
+    else:
+        assert report.failures == ()

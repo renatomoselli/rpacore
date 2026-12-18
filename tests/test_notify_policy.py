@@ -227,6 +227,7 @@ _INVALID_SUMMARY_VALUES = [
     ("summary_interval", float("nan"), ValueError, "nan"),
     ("summary_interval", True, TypeError, "bool"),
     ("summary_interval", "60", TypeError, "string"),
+    ("summary_interval", 10**400, ValueError, "oversized-integer"),
     ("summary_every_items", 0, ValueError, "zero"),
     ("summary_every_items", 1.5, TypeError, "float"),
     ("summary_every_items", True, TypeError, "bool"),

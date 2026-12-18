@@ -536,6 +536,7 @@ def _settle_scope_entry_failure(
     worker_id: str,
     log: logging.Logger,
     summary: QueueRunSummary,
+    notifications: _RunNotifications,
     heartbeat: _LeaseHeartbeat,
     error: Exception,
     retry_business_failures: bool,
@@ -556,13 +557,20 @@ def _settle_scope_entry_failure(
         heartbeat.raise_if_failed()
     except QueueLeaseLostError as lost:
         _record_lease_loss(log, item, worker_id, lost, summary, stopping=lease_loss_stops)
+        notifications.item_settled(
+            item,
+            _ItemDisposition.LEASE_LOST,
+            report=None,
+            transaction=None,
+            error=error,
+        )
         return
     except _FATAL_SIGNALS:
         raise
     except Exception:
         pass  # The lease is not known to be lost; the fail transition decides.
     try:
-        _fail_claimed_item(
+        _, disposition = _fail_claimed_item(
             queue,
             item,
             worker_id=worker_id,
@@ -584,6 +592,15 @@ def _settle_scope_entry_failure(
     except Exception as transition_error:
         if transition_error is not error:
             _add_cleanup_failure_note(error, "queue.fail", transition_error)
+    else:
+        if disposition is not None:
+            notifications.item_settled(
+                item,
+                disposition,
+                report=None,
+                transaction=None,
+                error=error,
+            )
 
 
 def _run_one_claimed_item(
@@ -630,6 +647,7 @@ def _run_one_claimed_item(
                 worker_id=worker_id,
                 log=log,
                 summary=summary,
+                notifications=notifiers,
                 heartbeat=heartbeat,
                 error=error,
                 retry_business_failures=retry_business_failures,

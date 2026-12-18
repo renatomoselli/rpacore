@@ -569,7 +569,12 @@ def test_notification_policy_key_typos_are_suggested(tmp_path, section, unknown,
 @pytest.mark.parametrize("policy", [
     'notify_on="failures"\n',
     "summary_interval=60\n",
-], ids=["NPL-28-notify_on", "NPL-28-summary_interval-without-summary"])
+    f"summary_interval={10**400}\n",
+], ids=[
+    "NPL-28-notify_on",
+    "NPL-28-summary_interval-without-summary",
+    "NPL-28-summary_interval-oversized-integer",
+])
 def test_invalid_notification_policies_are_nonfatal_doctor_advisories(tmp_path, section, policy):
     project = project_files(tmp_path)
     base = EMAIL_SECTION if section == "email" else WEBHOOK_SECTION
