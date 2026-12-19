@@ -19,12 +19,22 @@ from rpacore import (
     purge_queue_items,
     purge_transactions,
 )
+from rpacore._purge_rules import TRANSACTION_TABLES
+from rpacore._queue_retry import finished_at_text, utc_text
 from rpacore._sqlite import connect_sqlite, database_header_journal_mode
 from rpacore._transaction_schema import _ensure_schema
 from rpacore.exceptions import BusinessException
 from rpacore.persistence import save_transaction
 from rpacore.step import Step
 from rpacore.transaction import Artifact, HistoryEvent, Transaction
+from tests.purge_helpers import (
+    OPERATOR_CASES,
+    OPERATOR_IDS,
+    RecordTarget,
+    assert_interrupted_then_rerun,
+    operator_arguments,
+    read_purge_records,
+)
 from tests.test_runner_requeue import _again, _scenario
 from tests.worker_helpers import FakeClock
 
@@ -676,4 +686,101 @@ def test_prg_21_queue_purge_orphans_are_collected_by_transaction_purge(
                 f"SELECT COUNT(*) FROM {table} WHERE transaction_id = 'tx-orphan'"
             ).fetchone()[0] == 0
         assert conn.execute("SELECT COUNT(*) FROM exceptions").fetchone()[0] == 0
+
+
+@pytest.mark.parametrize("_prg_id", [0], ids=["PRG-24"])
+def test_prg_24_transaction_purge_records_and_finishes_its_row(
+    tmp_path, monkeypatch, _prg_id
+):
+    path = _transaction_db(tmp_path)
+    queue = _queue(tmp_path)
+    _seed(path, "tx-old")
+    with sqlite3.connect(path) as conn:
+        rows_before = {
+            table: conn.execute(f"SELECT COUNT(*) FROM {table}").fetchone()[0]
+            for table in TRANSACTION_TABLES
+        }
+    monkeypatch.setattr(purge_module, "_clock", _RecordingClock(NOW))
+
+    result = purge_transactions(
+        path,
+        finished_before=CUTOFF,
+        queue_db_path=queue.db_path,
+        reason="retention",
+        operator="alice",
+    )
+
+    section = result.databases[0]
+    record = read_purge_records(path, "transaction_purges")[0]
+    assert record["sequence"] == section.purge_id
+    assert record["started_at"] == utc_text(NOW)
+    assert record["finished_at"] == utc_text(NOW)
+    assert record["finished_before"] == finished_at_text(CUTOFF)
+    assert record["statuses"] == ["failed", "successful"]
+    assert record["operator"] == "alice"
+    assert record["reason"] == "retention"
+    assert record["deleted"] == dict(section.deleted)
+    assert record["deleted"] == rows_before
+    assert _remaining(path) == set()
+    with sqlite3.connect(path) as conn:
+        assert {
+            table: conn.execute(f"SELECT COUNT(*) FROM {table}").fetchone()[0]
+            for table in TRANSACTION_TABLES
+        } == {table: 0 for table in TRANSACTION_TABLES}
+
+
+@pytest.mark.parametrize("_prg_id", [0], ids=["PRG-25"])
+def test_prg_25_interrupted_transaction_run_keeps_counts_and_rerun_finishes(
+    tmp_path, monkeypatch, _prg_id
+):
+    path = _transaction_db(tmp_path)
+    queue = _queue(tmp_path)
+    batch = purge_module._BATCH_SIZE
+    for index in range(3 * batch):
+        _seed(path, f"tx-{index:04d}")
+
+    def remaining() -> int:
+        with sqlite3.connect(path) as conn:
+            return conn.execute("SELECT COUNT(*) FROM transactions").fetchone()[0]
+
+    result = assert_interrupted_then_rerun(
+        purge_transactions,
+        monkeypatch=monkeypatch,
+        arguments={
+            "db_path": path,
+            "finished_before": CUTOFF,
+            "queue_db_path": queue.db_path,
+            "reason": "retention",
+        },
+        batch=batch,
+        targets=[
+            RecordTarget(
+                "transactions", path, "transaction_purges", "transactions", remaining
+            )
+        ],
+    )
+
+    assert result.databases[0].deleted["transactions"] == batch
+
+
+@pytest.mark.parametrize("case", OPERATOR_CASES, ids=OPERATOR_IDS)
+@pytest.mark.parametrize("_prg_id", [0], ids=["PRG-26"])
+def test_prg_26_transaction_record_operator_defaults(
+    tmp_path, monkeypatch, case, _prg_id
+):
+    path = _transaction_db(tmp_path)
+    queue = _queue(tmp_path)
+    arguments, expected = operator_arguments(case, monkeypatch)
+
+    result = purge_transactions(
+        path,
+        finished_before=CUTOFF,
+        queue_db_path=queue.db_path,
+        reason="retention",
+        **arguments,
+    )
+
+    record = read_purge_records(path, "transaction_purges")[0]
+    assert record["sequence"] == result.databases[0].purge_id
+    assert record["operator"] == expected
 

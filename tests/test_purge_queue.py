@@ -23,6 +23,14 @@ from rpacore.persistence import save_transaction
 from rpacore.status import Status
 from rpacore.step import Step
 from rpacore.transaction import Artifact, HistoryEvent, Transaction
+from tests.purge_helpers import (
+    OPERATOR_CASES,
+    OPERATOR_IDS,
+    RecordTarget,
+    assert_interrupted_then_rerun,
+    operator_arguments,
+    read_purge_records,
+)
 
 NOW = datetime(2026, 12, 19, 12, tzinfo=timezone.utc)
 NAIVE = datetime(2026, 12, 19, 12)
@@ -1152,3 +1160,223 @@ def test_prg_30_changes_between_batches_are_respected(
         assert conn.execute(
             "SELECT 1 FROM transactions WHERE id = 'tx-unfinished'"
         ).fetchone() is not None
+
+
+@pytest.mark.parametrize("_prg_id", [0], ids=["PRG-24"])
+def test_prg_24_real_run_records_and_finishes_each_database(
+    tmp_path, monkeypatch, _prg_id
+):
+    cutoff = NOW - timedelta(days=30)
+    queue = _queue(tmp_path, NOW - timedelta(days=40))
+    transaction_path = str(tmp_path / "transactions.db")
+    item_id = _finished_item(queue, "bound")
+    save_transaction(_rich_transaction("tx-record", Status.SUCCESSFUL), transaction_path)
+    _bind_item(queue, item_id, "tx-record")
+    monkeypatch.setattr(purge_module, "_clock", _Clock(NOW))
+
+    with sqlite3.connect(queue.db_path) as conn:
+        queue_rows_before = {
+            table: conn.execute(f"SELECT COUNT(*) FROM {table}").fetchone()[0]
+            for table in QUEUE_TABLES
+        }
+    with sqlite3.connect(transaction_path) as conn:
+        transaction_rows_before = {
+            table: conn.execute(f"SELECT COUNT(*) FROM {table}").fetchone()[0]
+            for table in TRANSACTION_TABLES
+        }
+    rows_before = {
+        "queue": queue_rows_before,
+        "transactions": transaction_rows_before,
+    }
+
+    result = purge_queue_items(
+        queue.db_path,
+        finished_before=cutoff,
+        transaction_db_path=transaction_path,
+        reason="retention",
+        operator="alice",
+    )
+
+    sections = {section.component: section for section in result.databases}
+    for component, db_path, table in (
+        ("queue", queue.db_path, "queue_purges"),
+        ("transactions", transaction_path, "transaction_purges"),
+    ):
+        record = read_purge_records(db_path, table)[0]
+        assert record["sequence"] == sections[component].purge_id
+        assert record["started_at"] == utc_text(NOW)
+        assert record["finished_at"] == utc_text(NOW)
+        assert record["finished_before"] == finished_at_text(cutoff)
+        assert record["statuses"] == ["failed", "successful"]
+        assert record["operator"] == "alice"
+        assert record["reason"] == "retention"
+        assert record["deleted"] == dict(sections[component].deleted)
+        assert record["deleted"] == rows_before[component]
+    for db_path, tables in (
+        (queue.db_path, QUEUE_TABLES),
+        (transaction_path, TRANSACTION_TABLES),
+    ):
+        with sqlite3.connect(db_path) as conn:
+            assert {
+                table: conn.execute(f"SELECT COUNT(*) FROM {table}").fetchone()[0]
+                for table in tables
+            } == {table: 0 for table in tables}
+
+
+@pytest.mark.parametrize("_prg_id", [0], ids=["PRG-24"])
+def test_prg_24_record_is_committed_before_the_first_batch(
+    tmp_path, monkeypatch, _prg_id
+):
+    cutoff = NOW - timedelta(days=30)
+    queue = _queue(tmp_path, NOW)
+    _seed_finished_items(queue, 1, first_finished=NOW - timedelta(days=100))
+
+    def stop_in_first_batch() -> None:
+        raise RuntimeError("stop")
+
+    monkeypatch.setattr(purge_module, "_after_batch_deletes", stop_in_first_batch)
+
+    with pytest.raises(RuntimeError):
+        purge_queue_items(queue.db_path, finished_before=cutoff, reason="retention")
+
+    with sqlite3.connect(queue.db_path) as conn:
+        assert conn.execute("SELECT COUNT(*) FROM queue_items").fetchone()[0] == 1
+    record = read_purge_records(queue.db_path, "queue_purges")[0]
+    assert record["finished_at"] is None
+    assert record["deleted"] == {table: 0 for table in QUEUE_TABLES}
+
+
+@pytest.mark.parametrize("_prg_id", [0], ids=["PRG-24"])
+def test_prg_24_count_update_failure_rolls_back_that_batch(
+    tmp_path, monkeypatch, _prg_id
+):
+    cutoff = NOW - timedelta(days=30)
+    queue = _queue(tmp_path, NOW)
+    batch = purge_module._BATCH_SIZE
+    _seed_finished_items(queue, 3 * batch, first_finished=NOW - timedelta(days=100))
+    original_update = purge_module._update_purge_record
+    updates: list[int] = []
+
+    def fail_on_second_update(conn, table, purge_id, deleted):
+        updates.append(len(updates) + 1)
+        if len(updates) == 2:
+            raise RuntimeError("count update failed")
+        original_update(conn, table, purge_id, deleted)
+
+    monkeypatch.setattr(purge_module, "_update_purge_record", fail_on_second_update)
+
+    with pytest.raises(RuntimeError):
+        purge_queue_items(queue.db_path, finished_before=cutoff, reason="retention")
+
+    with sqlite3.connect(queue.db_path) as conn:
+        remaining = conn.execute("SELECT COUNT(*) FROM queue_items").fetchone()[0]
+    record = read_purge_records(queue.db_path, "queue_purges")[0]
+    assert remaining == 2 * batch
+    assert record["deleted"]["queue_items"] == batch
+    assert record["finished_at"] is None
+
+
+@pytest.mark.parametrize("_prg_id", [0], ids=["PRG-25"])
+def test_prg_25_interrupted_run_keeps_committed_counts_and_rerun_finishes(
+    tmp_path, monkeypatch, _prg_id
+):
+    cutoff = NOW - timedelta(days=30)
+    queue = _queue(tmp_path, NOW)
+    batch = purge_module._BATCH_SIZE
+    _seed_finished_items(queue, 3 * batch, first_finished=NOW - timedelta(days=100))
+
+    def remaining() -> int:
+        with sqlite3.connect(queue.db_path) as conn:
+            return conn.execute("SELECT COUNT(*) FROM queue_items").fetchone()[0]
+
+    result = assert_interrupted_then_rerun(
+        purge_queue_items,
+        monkeypatch=monkeypatch,
+        arguments={
+            "db_path": queue.db_path,
+            "finished_before": cutoff,
+            "reason": "retention",
+        },
+        batch=batch,
+        targets=[
+            RecordTarget(
+                "queue", queue.db_path, "queue_purges", "queue_items", remaining
+            )
+        ],
+    )
+
+    assert result.databases[0].deleted["queue_items"] == batch
+
+
+@pytest.mark.parametrize("_prg_id", [0], ids=["PRG-25"])
+def test_prg_25_two_file_interruption_keeps_both_records_truthful(
+    tmp_path, monkeypatch, _prg_id
+):
+    cutoff = NOW - timedelta(days=30)
+    queue = _queue(tmp_path, NOW)
+    transaction_path = str(tmp_path / "transactions.db")
+    batch = 2
+    monkeypatch.setattr(purge_module, "_BATCH_SIZE", batch)
+    item_ids = _seed_finished_items(
+        queue, 3 * batch, first_finished=NOW - timedelta(days=100)
+    )
+    _seed_bound_transactions(queue, transaction_path, item_ids)
+    monkeypatch.setattr(purge_module, "_clock", _RecordingClock(NOW))
+
+    def remaining_queue() -> int:
+        with sqlite3.connect(queue.db_path) as conn:
+            return conn.execute("SELECT COUNT(*) FROM queue_items").fetchone()[0]
+
+    def remaining_transactions() -> int:
+        with sqlite3.connect(transaction_path) as conn:
+            return conn.execute("SELECT COUNT(*) FROM transactions").fetchone()[0]
+
+    result = assert_interrupted_then_rerun(
+        purge_queue_items,
+        monkeypatch=monkeypatch,
+        arguments={
+            "db_path": queue.db_path,
+            "finished_before": cutoff,
+            "transaction_db_path": transaction_path,
+            "reason": "retention",
+        },
+        batch=batch,
+        targets=[
+            RecordTarget(
+                "queue", queue.db_path, "queue_purges", "queue_items", remaining_queue
+            ),
+            RecordTarget(
+                "transactions",
+                transaction_path,
+                "transaction_purges",
+                "transactions",
+                remaining_transactions,
+                extra_remaining=1,  # the unrelated seeded transaction
+            ),
+        ],
+    )
+
+    sections = {section.component: section for section in result.databases}
+    assert sections["queue"].deleted["queue_items"] == batch
+    assert sections["transactions"].deleted["transactions"] == batch
+    with sqlite3.connect(transaction_path) as conn:
+        remaining = {row[0] for row in conn.execute("SELECT id FROM transactions")}
+    assert remaining == {"tx-seed"}
+
+
+@pytest.mark.parametrize("case", OPERATOR_CASES, ids=OPERATOR_IDS)
+@pytest.mark.parametrize("_prg_id", [0], ids=["PRG-26"])
+def test_prg_26_record_operator_defaults(tmp_path, monkeypatch, case, _prg_id):
+    queue = _queue(tmp_path, NOW)
+    arguments, expected = operator_arguments(case, monkeypatch)
+
+    result = purge_queue_items(
+        queue.db_path,
+        finished_before=NOW - timedelta(days=1),
+        reason="retention",
+        **arguments,
+    )
+
+    record = read_purge_records(queue.db_path, "queue_purges")[0]
+    assert record["sequence"] == result.databases[0].purge_id
+    assert record["operator"] == expected

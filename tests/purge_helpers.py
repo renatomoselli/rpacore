@@ -1,0 +1,135 @@
+"""Shared helpers for the purge-record tests (PRG-24 to PRG-26)."""
+
+from __future__ import annotations
+
+import json
+import sqlite3
+from collections.abc import Callable, Mapping, Sequence
+from dataclasses import dataclass
+from typing import Any
+
+import pytest
+
+import rpacore._purge as purge_module
+
+_JSON_COLUMNS = ("statuses", "deleted")
+
+
+def interrupt_on_batch(number: int) -> Callable[[], None]:
+    """Return a seam that raises on its ``number``-th call.
+
+    Earlier batches have already committed when it raises.
+    """
+    calls: list[int] = []
+
+    def seam() -> None:
+        calls.append(len(calls) + 1)
+        if len(calls) == number:
+            raise RuntimeError(f"interrupted in batch {number}")
+
+    return seam
+
+
+def read_purge_records(db_path: str, table: str) -> list[dict[str, Any]]:
+    """Read every purge record in sequence order, decoding its JSON columns."""
+    with sqlite3.connect(db_path) as conn:
+        conn.row_factory = sqlite3.Row
+        rows = conn.execute(f"SELECT * FROM {table} ORDER BY sequence").fetchall()
+    return [_decode(row) for row in rows]
+
+
+def read_purge_record(db_path: str, table: str, sequence: int) -> dict[str, Any]:
+    """Read one purge record by its sequence, decoding its JSON columns."""
+    with sqlite3.connect(db_path) as conn:
+        conn.row_factory = sqlite3.Row
+        row = conn.execute(
+            f"SELECT * FROM {table} WHERE sequence = ?", (sequence,)
+        ).fetchone()
+    assert row is not None
+    return _decode(row)
+
+
+def _decode(row: sqlite3.Row) -> dict[str, Any]:
+    record = dict(row)
+    for column in _JSON_COLUMNS:
+        record[column] = json.loads(record[column])
+    return record
+
+
+@dataclass(frozen=True)
+class RecordTarget:
+    """One purge record table to check, and the rows a rerun should leave behind."""
+
+    component: str
+    db_path: str
+    table: str
+    deleted_table: str
+    count_remaining: Callable[[], int]
+    extra_remaining: int = 0
+
+
+def assert_interrupted_then_rerun(
+    purge: Callable[..., Any],
+    *,
+    monkeypatch: pytest.MonkeyPatch,
+    arguments: Mapping[str, Any],
+    batch: int,
+    targets: Sequence[RecordTarget],
+) -> Any:
+    """Interrupt a run in batch 3, check every record, then rerun and check again.
+
+    Returns the rerun's result so a test can still assert its per-table counts.
+    """
+    monkeypatch.setattr(purge_module, "_BATCH_SIZE", batch)
+    monkeypatch.setattr(purge_module, "_after_batch_deletes", interrupt_on_batch(3))
+    with pytest.raises(RuntimeError):
+        purge(**arguments)
+
+    for target in targets:
+        records = read_purge_records(target.db_path, target.table)
+        assert len(records) == 1
+        assert records[0]["deleted"][target.deleted_table] == 2 * batch
+        assert records[0]["finished_at"] is None
+        assert target.count_remaining() == batch + target.extra_remaining
+
+    rerun = purge(**arguments)
+    sections = {section.component: section for section in rerun.databases}
+
+    for target in targets:
+        records = read_purge_records(target.db_path, target.table)
+        assert len(records) == 2
+        assert records[0]["deleted"][target.deleted_table] == 2 * batch
+        assert records[0]["finished_at"] is None
+        assert records[1]["deleted"][target.deleted_table] == batch
+        assert records[1]["finished_at"] is not None
+        section = sections[target.component]
+        finished = read_purge_record(
+            target.db_path, target.table, section.purge_id
+        )
+        assert finished["finished_at"] is not None
+        assert finished["deleted"] == dict(section.deleted)
+        assert target.count_remaining() == target.extra_remaining
+    return rerun
+
+
+OPERATOR_CASES = ("given", "padded", "os-user", "os-cannot-tell")
+OPERATOR_IDS = ("given", "padded", "os-user", "no-login")
+
+
+def operator_arguments(
+    case: str, monkeypatch: pytest.MonkeyPatch
+) -> tuple[dict[str, str], str]:
+    """Return the purge keyword arguments and the operator the record should hold."""
+    if case == "given":
+        return {"operator": "alice"}, "alice"
+    if case == "padded":
+        return {"operator": "  ops  "}, "ops"
+    if case == "os-user":
+        monkeypatch.setattr(purge_module.getpass, "getuser", lambda: "os-login")
+        return {}, "os-login"
+
+    def cannot_tell() -> str:
+        raise OSError("no login name")
+
+    monkeypatch.setattr(purge_module.getpass, "getuser", cannot_tell)
+    return {}, ""

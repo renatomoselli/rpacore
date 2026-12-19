@@ -257,14 +257,14 @@ def purge_queue_items(
                 # the empty probe, which is accepted.
                 _clock.sleep(_BATCH_PAUSE_SECONDS)
         finished_at = utc_text(_clock.now_utc())
-        _finish_purge_record(
-            conn, f"{queue_schema}.queue_purges", queue_purge_id, finished_at
-        )
-        if transaction_purge_id is not None:
+        with _write_transaction(conn):
             _finish_purge_record(
-                conn, "main.transaction_purges", transaction_purge_id, finished_at
+                conn, f"{queue_schema}.queue_purges", queue_purge_id, finished_at
             )
-        conn.execute("COMMIT")
+            if transaction_purge_id is not None:
+                _finish_purge_record(
+                    conn, "main.transaction_purges", transaction_purge_id, finished_at
+                )
         queue_free_bytes = _free_bytes(conn, queue_schema)
         transaction_free_bytes = (
             _free_bytes(conn, "main") if transaction_path is not None else 0
