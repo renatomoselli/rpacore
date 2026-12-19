@@ -1,4 +1,4 @@
-"""``rpacore queue add`` item and file paths (QOP-01 to QOP-10, QOP-15, QOP-16, QOP-37)."""
+"""``rpacore queue add`` item and file paths (QOP-01 to QOP-13, QOP-15, QOP-16, QOP-37, QOP-41)."""
 
 from __future__ import annotations
 
@@ -134,32 +134,217 @@ def test_qop_16_selection_failure_is_bounded(tmp_path, monkeypatch, capsys) -> N
     assert not (tmp_path / "queue.db").exists()
 
 
-@pytest.mark.parametrize("option", [["--once"], ["--create"]])
-def test_unwired_options_are_refused(db_path, capsys, option) -> None:
+def test_create_is_refused(db_path, capsys) -> None:
     assert main([
-        "queue", "add", "--reference", "R", "--db", str(db_path), *option,
+        "queue", "add", "--reference", "R", "--db", str(db_path), "--create",
     ]) == 2
     result = capsys.readouterr()
 
     assert result.out == ""
-    assert option[0] in result.err
+    assert "--create" in result.err
     assert _stored(db_path) == []
 
 
-@pytest.mark.parametrize("option", [["--once"], ["--create"]])
-def test_unwired_options_are_refused_with_from_file(tmp_path, capsys, option) -> None:
+def test_create_is_refused_with_from_file(tmp_path, capsys) -> None:
     source = tmp_path / "items.jsonl"
     source.write_text('{"reference": "R"}\n', encoding="utf-8")
 
     assert main([
-        "queue", "add", "--from-file", str(source), *option,
+        "queue", "add", "--from-file", str(source), "--create",
         "--db", str(tmp_path / "queue.db"),
     ]) == 2
     result = capsys.readouterr()
 
     assert result.out == ""
-    assert option[0] in result.err
+    assert "--create" in result.err
     assert not (tmp_path / "queue.db").exists()
+
+
+def test_qop_11_existing_reference_in_a_non_active_status_is_skipped(
+    tmp_path, capsys
+) -> None:
+    db = tmp_path / "queue.db"
+    queue = SqliteQueue({"db_path": str(db)})
+    done = QueueItem(reference="DONE", payload={})
+    queue.add(done)
+    queue.force_complete(done.id, reason="operator verified completion")
+    source = tmp_path / "items.jsonl"
+    source.write_text('{"reference": "DONE"}\n{"reference": "NEW"}\n', encoding="utf-8")
+
+    assert main([
+        "queue", "add", "--from-file", str(source), "--once", "--db", str(db),
+    ]) == 0
+    result = capsys.readouterr()
+
+    assert result.err == ""
+    assert result.out == (
+        "Added 1 queue items; skipped 1.\n"
+        "skipped line 1: reference 'DONE' is already queued\n"
+    )
+    references = [item.reference for item in _stored(db)]
+    assert references.count("DONE") == 1
+    assert references.count("NEW") == 1
+
+
+def test_qop_12_repeated_reference_in_one_file_adds_only_the_first(
+    tmp_path, capsys
+) -> None:
+    db = tmp_path / "queue.db"
+    SqliteQueue({"db_path": str(db)})
+    source = tmp_path / "items.jsonl"
+    source.write_text(
+        '{"reference": "R", "payload": {"secret": "private-marker"}}\n'
+        '{"reference": "R"}\n'
+        '{"reference": "R"}\n',
+        encoding="utf-8",
+    )
+
+    assert main([
+        "queue", "add", "--from-file", str(source), "--once", "--db", str(db),
+    ]) == 0
+    result = capsys.readouterr()
+
+    assert result.err == ""
+    assert result.out == (
+        "Added 1 queue items; skipped 2.\n"
+        "skipped line 2: reference 'R' is already queued\n"
+        "skipped line 3: reference 'R' is already queued\n"
+    )
+    assert "private-marker" not in result.out + result.err
+    assert [item.reference for item in _stored(db)] == ["R"]
+
+
+def test_qop_13_second_run_of_the_same_file_skips_every_line(
+    tmp_path, capsys
+) -> None:
+    db = tmp_path / "queue.db"
+    SqliteQueue({"db_path": str(db)})
+    source = tmp_path / "items.jsonl"
+    source.write_text(
+        '{"reference": "R-1"}\n{"reference": "R-2"}\n{"reference": "R-3"}\n',
+        encoding="utf-8",
+    )
+    command = ["queue", "add", "--from-file", str(source), "--once", "--db", str(db)]
+
+    assert main(command) == 0
+    capsys.readouterr()
+    queue = SqliteQueue({"db_path": str(db)})
+    stored = {item.reference: item for item in queue.list_items()}
+    queue.force_complete(stored["R-1"].id, reason="operator verified completion")
+    queue.force_fail(stored["R-2"].id, reason="operator verified failure")
+
+    assert main(command) == 0
+    result = capsys.readouterr()
+
+    assert result.err == ""
+    assert result.out == (
+        "Added 0 queue items; skipped 3.\n"
+        "skipped line 1: reference 'R-1' is already queued\n"
+        "skipped line 2: reference 'R-2' is already queued\n"
+        "skipped line 3: reference 'R-3' is already queued\n"
+    )
+    assert len(_stored(db)) == 3
+
+
+def test_qop_37_json_output_under_once_lists_added_and_skipped_lines(
+    tmp_path, capsys
+) -> None:
+    db = tmp_path / "queue.db"
+    SqliteQueue({"db_path": str(db)}).add(QueueItem(reference="DONE", payload={}))
+    source = tmp_path / "items.jsonl"
+    source.write_text(
+        '{"reference": "DONE"}\n\n{"reference": "NEW"}\n{"reference": "DONE"}\n',
+        encoding="utf-8",
+    )
+
+    assert main([
+        "queue", "add", "--from-file", str(source), "--once", "--db", str(db), "--json",
+    ]) == 0
+    result = capsys.readouterr()
+
+    ids = {item.reference: item.id for item in _stored(db) if item.reference == "NEW"}
+    expected = {
+        "schema_version": 3,
+        "command": "queue:add",
+        "added": [{"line": 3, "id": ids["NEW"], "reference": "NEW"}],
+        "skipped": [
+            {"line": 1, "reference": "DONE"},
+            {"line": 4, "reference": "DONE"},
+        ],
+    }
+    assert result.err == ""
+    assert result.out == json.dumps(expected, sort_keys=True, separators=(",", ":")) + "\n"
+
+
+def test_qop_11_single_item_skips_a_finished_reference(db_path, capsys) -> None:
+    queue = SqliteQueue({"db_path": str(db_path)})
+    done = QueueItem(reference="R", payload={})
+    queue.add(done)
+    queue.force_complete(done.id, reason="operator verified completion")
+
+    assert main(["queue", "add", "--reference", "R", "--once", "--db", str(db_path)]) == 0
+    result = capsys.readouterr()
+
+    assert result.err == ""
+    assert result.out == "Skipped reference 'R': already queued\n"
+    assert len(_stored(db_path)) == 1
+
+
+def test_once_file_with_every_line_new_adds_all(tmp_path, capsys) -> None:
+    db = tmp_path / "queue.db"
+    SqliteQueue({"db_path": str(db)})
+    source = tmp_path / "items.jsonl"
+    source.write_text(
+        '{"reference": "R-1"}\n{"reference": "R-2"}\n', encoding="utf-8"
+    )
+
+    assert main([
+        "queue", "add", "--from-file", str(source), "--once", "--db", str(db),
+    ]) == 0
+    result = capsys.readouterr()
+
+    assert result.err == ""
+    assert result.out == "Added 2 queue items; skipped 0.\n"
+    assert [item.reference for item in _stored(db)] == ["R-1", "R-2"]
+
+
+def test_qop_41_single_existing_reference_is_skipped(db_path, capsys) -> None:
+    SqliteQueue({"db_path": str(db_path)}).add(QueueItem(reference="R", payload={}))
+
+    assert main(["queue", "add", "--reference", "R", "--once", "--db", str(db_path)]) == 0
+    result = capsys.readouterr()
+
+    assert result.err == ""
+    assert result.out == "Skipped reference 'R': already queued\n"
+    assert len(_stored(db_path)) == 1
+
+
+def test_qop_41_single_existing_reference_is_skipped_in_json(db_path, capsys) -> None:
+    SqliteQueue({"db_path": str(db_path)}).add(QueueItem(reference="R", payload={}))
+
+    assert main([
+        "queue", "add", "--reference", "R", "--once", "--db", str(db_path), "--json",
+    ]) == 0
+    result = capsys.readouterr()
+
+    expected = {
+        "schema_version": 3,
+        "command": "queue:add",
+        "added": [],
+        "skipped": [{"line": None, "reference": "R"}],
+    }
+    assert result.err == ""
+    assert result.out == json.dumps(expected, sort_keys=True, separators=(",", ":")) + "\n"
+    assert len(_stored(db_path)) == 1
+
+
+def test_once_single_new_item_is_added(db_path, capsys) -> None:
+    assert main(["queue", "add", "--reference", "R", "--once", "--db", str(db_path)]) == 0
+    [item] = _stored(db_path)
+
+    result = capsys.readouterr()
+    assert result.err == ""
+    assert result.out == f"Added queue item '{item.id}' with reference 'R'\n"
 
 
 def test_qop_16_selection_failure_on_file_path(tmp_path, capsys) -> None:

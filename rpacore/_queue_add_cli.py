@@ -164,9 +164,7 @@ def _add_and_report(
     args: argparse.Namespace,
     items: list[QueueItem],
     *,
-    added: list[dict[str, object]],
-    skipped: list[dict[str, object]],
-    lines: list[str],
+    line_numbers: list[int | None],
 ) -> int:
     """Insert the items in one transaction, then write the shared queue:add envelope."""
     db_path = _select_queue_storage(args)
@@ -174,13 +172,40 @@ def _add_and_report(
         return EXECUTION_ERROR
 
     try:
-        SqliteQueue({"db_path": db_path}).add_many(items)
+        queue = SqliteQueue({"db_path": db_path})
+        if args.once:
+            # Any status counts as queued for the CLI, so a finished item is not
+            # added again by a rerun.
+            results = queue.add_many_once(items, active_statuses=None)
+        else:
+            queue.add_many(items)
+            results = (True,) * len(items)
     except Exception as exc:
         _print_error(
             f"Could not add queue items ({type(exc).__name__}); check storage "
             "access/locks and compatible schemas"
         )
         return EXECUTION_ERROR
+
+    triples = list(zip(line_numbers, items, results, strict=True))
+    stored = [(line, item) for line, item, added_flag in triples if added_flag]
+    skipped_pairs = [(line, item) for line, item, added_flag in triples if not added_flag]
+    added = [
+        {"line": line, "id": item.id, "reference": item.reference}
+        for line, item in stored
+    ]
+    skipped = [{"line": line, "reference": item.reference} for line, item in skipped_pairs]
+    if args.from_file is not None:
+        lines = [f"Added {len(added)} queue items; skipped {len(skipped)}."]
+        lines.extend(
+            f"skipped line {line}: reference '{item.reference}' is already queued"
+            for line, item in skipped_pairs
+        )
+    elif skipped_pairs:
+        lines = [f"Skipped reference '{skipped_pairs[0][1].reference}': already queued"]
+    else:
+        item = items[0]
+        lines = [f"Added queue item '{item.id}' with reference '{item.reference}'"]
 
     try:
         _write_output(
@@ -214,18 +239,9 @@ def _add_items_from_file(args: argparse.Namespace) -> int:
         _print_error(str(exc))
         return USAGE_ERROR
 
-    added = [
-        {"line": line, "id": item.id, "reference": item.reference}
-        for (line, _), item in zip(lines, items)
-    ]
-    # A skipped line can only occur with --once (S6); the shape is fixed here.
-    skipped: list[dict[str, object]] = []
-    output_lines = [f"Added {len(added)} queue items; skipped {len(skipped)}."]
-    output_lines.extend(
-        f"skipped line {entry['line']}: reference '{entry['reference']}' is already queued"
-        for entry in skipped
+    return _add_and_report(
+        args, items, line_numbers=[line for line, _ in lines]
     )
-    return _add_and_report(args, items, added=added, skipped=skipped, lines=output_lines)
 
 
 def _add_queue_items(args: argparse.Namespace) -> int:
@@ -247,12 +263,11 @@ def _add_queue_items(args: argparse.Namespace) -> int:
         _print_error("queue add requires --reference or --from-file")
         return USAGE_ERROR
 
-    # shortcut: these options are parsed now and wired in S6/S7; refuse them
-    # until then so no option is silently ignored.
-    for option, given in (("--once", args.once), ("--create", args.create)):
-        if given:
-            _print_error(f"{option} is not supported yet")
-            return USAGE_ERROR
+    # shortcut: --create is parsed now and wired in S7; refuse it until then so
+    # no option is silently ignored.
+    if args.create:
+        _print_error("--create is not supported yet")
+        return USAGE_ERROR
     if args.from_file is not None:
         return _add_items_from_file(args)
 
@@ -290,10 +305,4 @@ def _add_queue_items(args: argparse.Namespace) -> int:
         reference=reference, payload=payload, priority=priority, deadline=deadline,
     )
 
-    return _add_and_report(
-        args,
-        [item],
-        added=[{"line": None, "id": item.id, "reference": item.reference}],
-        skipped=[],
-        lines=[f"Added queue item '{item.id}' with reference '{item.reference}'"],
-    )
+    return _add_and_report(args, [item], line_numbers=[None])
