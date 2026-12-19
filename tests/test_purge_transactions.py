@@ -3,19 +3,30 @@
 from __future__ import annotations
 
 import sqlite3
+from contextlib import contextmanager
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
 import pytest
 
 import rpacore._purge as purge_module
-from rpacore import QueueItem, SqliteQueue, Status, purge_transactions
+from rpacore import (
+    QueueItem,
+    QueueStatus,
+    SqliteQueue,
+    Status,
+    load_transaction,
+    purge_queue_items,
+    purge_transactions,
+)
 from rpacore._sqlite import connect_sqlite, database_header_journal_mode
 from rpacore._transaction_schema import _ensure_schema
 from rpacore.exceptions import BusinessException
 from rpacore.persistence import save_transaction
 from rpacore.step import Step
 from rpacore.transaction import Artifact, HistoryEvent, Transaction
+from tests.test_runner_requeue import _again, _scenario
+from tests.worker_helpers import FakeClock
 
 NOW = datetime(2026, 12, 19, 12, tzinfo=timezone.utc)
 CUTOFF = NOW - timedelta(days=30)
@@ -509,4 +520,160 @@ def test_prg_18_same_file_reads_references_on_main(tmp_path, _prg_id):
 
     assert result.kept_referenced == 1
     assert _remaining(queue.db_path) == {"tx-bound"}
+
+
+@contextmanager
+def _at(queue: SqliteQueue, when: datetime):
+    """Run queue operations on ``queue`` with its clock fixed at ``when``."""
+    original_clock = queue._clock
+    queue._clock = FakeClock(when)
+    try:
+        yield
+    finally:
+        queue._clock = original_clock
+
+
+def _old_finished_pair(ctx, finished_at: datetime) -> str:
+    """Add one item finished at ``finished_at``, bound to one finished transaction."""
+    queue = ctx["queue"]
+    with _at(queue, finished_at):
+        item = QueueItem(reference="old", payload={})
+        queue.add(item)
+        claimed = queue.next_item("worker")
+        assert claimed is not None and claimed.id == item.id
+        queue.complete(
+            item.id, claimed_by=claimed.claimed_by, claim_token=claimed.claim_token
+        )
+    save_transaction(
+        Transaction(
+            id="tx-old",
+            reference="old",
+            status=Status.SUCCESSFUL,
+            created_at=finished_at,
+            started_at=finished_at,
+            finished_at=finished_at,
+        ),
+        ctx["tx_db"],
+    )
+    with sqlite3.connect(queue.db_path) as conn:
+        conn.execute(
+            "UPDATE queue_items SET transaction_id = 'tx-old' WHERE id = ?", (item.id,)
+        )
+    return item.id
+
+
+@pytest.mark.parametrize("_prg_id", [0], ids=["PRG-20"])
+def test_prg_20_requeue_resumes_bound_transaction_after_both_purges(
+    tmp_path, _prg_id
+):
+    ctx = _scenario(tmp_path)
+    # Real clock; the transaction cutoff below is in the future, so it is eligible.
+    now = datetime.now(timezone.utc)
+    old_item_id = _old_finished_pair(ctx, now - timedelta(days=40))
+
+    queue_result = purge_queue_items(
+        ctx["queue"].db_path,
+        finished_before=now - timedelta(days=30),
+        transaction_db_path=ctx["tx_db"],
+        reason="retention",
+    )
+
+    # The old pair went; the failed item and its transaction were left.
+    assert queue_result.databases[0].deleted["queue_items"] == 1
+    assert ctx["queue"].get_item(old_item_id) is None
+    assert _remaining(ctx["tx_db"]) == {ctx["bound_id"]}
+    assert ctx["queue"].get_item(ctx["item"].id) is not None
+
+    transaction_result = purge_transactions(
+        ctx["tx_db"],
+        finished_before=now + timedelta(days=1),
+        queue_db_path=ctx["queue"].db_path,
+        reason="retention",
+    )
+
+    # Eligible by age, kept only because the remaining item still names it.
+    assert transaction_result.kept_referenced == 1
+    assert _remaining(ctx["tx_db"]) == {ctx["bound_id"]}
+
+    ctx["queue"].requeue(ctx["item"].id, reason="upstream fixed")
+    _again(ctx)
+
+    # Resumed from the persisted transaction: step1 was not rerun, the failed
+    # step2 ran again, and step3 ran.
+    assert ctx["counters"] == {"step1": 1, "step2": 2, "step3": 1}
+    stored = ctx["queue"].get_item(ctx["item"].id)
+    assert stored.status is QueueStatus.SUCCESSFUL
+    assert stored.transaction_id == ctx["bound_id"]
+    assert load_transaction(ctx["bound_id"], ctx["tx_db"]).status is Status.SUCCESSFUL
+
+
+def _failed_item(queue: SqliteQueue, reference: str, finished_at: datetime) -> QueueItem:
+    with _at(queue, finished_at):
+        item = QueueItem(reference=reference, payload={})
+        queue.add(item)
+        claimed = queue.next_item("worker")
+        assert claimed is not None and claimed.id == item.id
+        queue.fail(
+            item.id,
+            retry=False,
+            claimed_by=claimed.claimed_by,
+            claim_token=claimed.claim_token,
+        )
+    return item
+
+
+@pytest.mark.parametrize("_prg_id", [0], ids=["PRG-21"])
+def test_prg_21_queue_purge_orphans_are_collected_by_transaction_purge(
+    tmp_path, _prg_id
+):
+    queue = _queue(tmp_path)
+    path = _transaction_db(tmp_path)
+    orphan_item = _failed_item(queue, "orphan", STAMP)
+    kept_item = QueueItem(reference="kept", payload={})
+    queue.add(kept_item)
+    _seed(path, "tx-orphan", status=Status.FAILED)
+    _seed(path, "tx-kept")
+    with sqlite3.connect(queue.db_path) as conn:
+        conn.execute(
+            "UPDATE queue_items SET transaction_id = 'tx-orphan' WHERE id = ?",
+            (orphan_item.id,),
+        )
+    with sqlite3.connect(path) as conn:
+        conn.execute(
+            "UPDATE transactions SET queue_item_id = ? WHERE id = 'tx-orphan'",
+            (orphan_item.id,),
+        )
+        conn.execute(
+            "UPDATE transactions SET queue_item_id = ? WHERE id = 'tx-kept'",
+            (kept_item.id,),
+        )
+
+    queue_result = purge_queue_items(
+        queue.db_path, finished_before=CUTOFF, reason="retention"
+    )
+
+    # No transaction file: the item went and its transaction was left behind.
+    assert queue_result.kept_unverified == 1
+    assert queue.get_item(orphan_item.id) is None
+    assert _remaining(path) == {"tx-orphan", "tx-kept"}
+
+    result = purge_transactions(
+        path, finished_before=CUTOFF, queue_db_path=queue.db_path, reason="retention"
+    )
+
+    assert result.kept_referenced == 1
+    assert result.databases[0].deleted["transactions"] == 1
+    assert _remaining(path) == {"tx-kept"}
+    with sqlite3.connect(path) as conn:
+        assert conn.execute("PRAGMA foreign_key_check").fetchall() == []
+        for table in (
+            "steps",
+            "transaction_history",
+            "transaction_metadata",
+            "transaction_artifacts",
+        ):
+            assert conn.execute(
+                f"SELECT COUNT(*) FROM {table} WHERE transaction_id = 'tx-orphan'"
+            ).fetchone()[0] == 0
+        assert conn.execute("SELECT COUNT(*) FROM exceptions").fetchone()[0] == 0
 
