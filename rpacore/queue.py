@@ -472,7 +472,8 @@ def _write_transaction(db_path: str) -> Iterator[sqlite3.Connection]:
             yield conn
             conn.execute("COMMIT")
         except Exception:
-            conn.execute("ROLLBACK")
+            if conn.in_transaction:
+                conn.execute("ROLLBACK")
             raise
     finally:
         conn.close()
@@ -734,7 +735,11 @@ class SqliteQueue:
         *,
         active_statuses: Iterable[QueueStatus] | None = (QueueStatus.PENDING, QueueStatus.IN_PROGRESS),
     ) -> bool:
-        """Insert item unless another item with the same reference is active."""
+        """Insert item unless another item with the same reference is active.
+
+        Unlike ``add_many_once``, a skipped duplicate is not validated: its
+        fields cannot be stored.
+        """
         status_filter, status_values = status_filter_clause(active_statuses)
         conn = _connect(self.db_path)
         transaction_started = False

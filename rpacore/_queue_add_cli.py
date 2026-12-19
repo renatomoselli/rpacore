@@ -90,7 +90,9 @@ def _read_lines(path: Path) -> list[tuple[int, str]]:
         raise _InputError("the file is not valid UTF-8") from None
 
     lines: list[tuple[int, str]] = []
-    # StringIO iterates lazily and splits on "\n" only, like the old split.
+    # Iterate lazily over "\n" only (never splitlines): the file text is already
+    # in memory, but splitting it whole would allocate one string per line
+    # before the count bound below could refuse an oversized file.
     for number, raw in enumerate(io.StringIO(text), start=1):
         line = raw[:-1] if raw.endswith("\n") else raw
         line = line[:-1] if line.endswith("\r") else line

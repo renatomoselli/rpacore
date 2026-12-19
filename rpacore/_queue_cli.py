@@ -248,14 +248,18 @@ def _select_queue_storage(
     """
     try:
         db_path = _queue_db_path(args)
-        if requirement is not None and not Path(db_path).is_file():
-            raise FileNotFoundError("Queue storage must be an existing file")
     except Exception as exc:
         cause = input_error_details(exc)["cause"]
-        suffix = f"; {requirement}" if requirement is not None else ""
         _print_error(
             f"Could not select queue storage ({cause}); check --db, --config, "
-            f"or the nearest {MANIFEST_NAME} and its sibling {CONFIG_NAME}{suffix}"
+            f"or the nearest {MANIFEST_NAME} and its sibling {CONFIG_NAME}"
+        )
+        return None
+    if requirement is not None and not Path(db_path).is_file():
+        _print_error(
+            "Could not select queue storage (the database file does not exist); "
+            f"check --db, --config, or the nearest {MANIFEST_NAME} and its sibling "
+            f"{CONFIG_NAME}; {requirement}"
         )
         return None
     return db_path

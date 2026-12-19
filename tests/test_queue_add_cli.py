@@ -131,6 +131,7 @@ def test_qop_16_selection_failure_is_bounded(tmp_path, monkeypatch, capsys) -> N
 
     assert result.out == ""
     assert "Could not select queue storage" in result.err
+    assert "--create" not in result.err
     assert not (tmp_path / "queue.db").exists()
 
 
@@ -399,6 +400,7 @@ def test_qop_16_selection_failure_on_file_path(tmp_path, capsys) -> None:
 
     assert result.out == ""
     assert "Could not select queue storage" in result.err
+    assert "--create" not in result.err
     assert not (tmp_path / "queue.db").exists()
 
 
