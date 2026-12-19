@@ -20,7 +20,12 @@ from datetime import datetime
 from typing import TYPE_CHECKING, Generic, TypeVar
 
 from rpacore._json_state import validate_json_object
-from rpacore._queue_retry import checked_priority, parse_available_at, parse_deadline
+from rpacore._queue_retry import (
+    checked_priority,
+    parse_available_at,
+    parse_deadline,
+    parse_finished_at,
+)
 from rpacore._sqlite import (
     QUEUE_SCHEMA_VERSION,
     connect_sqlite,
@@ -106,6 +111,7 @@ def row_to_item(
         fresh_attempt=bool(row["fresh_attempt"]),
         priority=checked_priority(row["priority"]),
         deadline=parse_deadline(row["deadline"]),
+        finished_at=parse_finished_at(row["finished_at"]),
     )
 
 

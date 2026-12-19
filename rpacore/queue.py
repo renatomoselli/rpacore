@@ -132,6 +132,7 @@ class QueueItem:
     fresh_attempt: bool = False
     priority: int = 0
     deadline: datetime | None = None
+    finished_at: datetime | None = None
 
 
 @runtime_checkable
@@ -443,16 +444,37 @@ def _selected_row_fence_params(row: sqlite3.Row, now: datetime) -> tuple[object,
 _INSERT_ITEM = (
     "INSERT INTO queue_items "
     "(id, reference, payload, status, retry_count, created_at, claimed_by, claimed_at, "
-    "claim_token, transaction_id, available_at, fresh_attempt, priority, deadline) "
-    "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)"
+    "claim_token, transaction_id, available_at, fresh_attempt, priority, deadline, finished_at) "
+    "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)"
 )
 
+_TERMINAL_STATUSES = (QueueStatus.SUCCESSFUL, QueueStatus.FAILED)
 
-def _insert_row(item: QueueItem) -> tuple[object, ...]:
+
+def _finished_at_for(status: QueueStatus | str, now: datetime) -> str | None:
+    """Return the stored finish time for a status: now when terminal, else null."""
+    return finished_at_text(now) if status in _TERMINAL_STATUSES else None
+
+
+def _insert_finished_at(item: QueueItem, now: datetime) -> str | None:
+    """Return the stored finish time for one inserted item, or refuse it."""
+    if item.status not in _TERMINAL_STATUSES and item.finished_at is not None:
+        raise value_error(
+            "queue.finished_at",
+            "null for a pending or in_progress item",
+            item.finished_at,
+        )
+    if item.finished_at is not None:
+        return finished_at_text(item.finished_at)
+    return _finished_at_for(item.status, now)
+
+
+def _insert_row(item: QueueItem, *, now: datetime) -> tuple[object, ...]:
     """Validate one item and build its insert parameters without touching storage."""
     priority = checked_priority(item.priority)
     available_text = available_at_text(item.available_at)
     deadline = deadline_text(item.deadline)
+    finished_text = _insert_finished_at(item, now)
     validate_json_object(item.payload, path="queue item payload")
     return (
         item.id,
@@ -469,11 +491,12 @@ def _insert_row(item: QueueItem) -> tuple[object, ...]:
         1 if item.fresh_attempt else 0,
         priority,
         deadline,
+        finished_text,
     )
 
 
-def _insert_item(conn: sqlite3.Connection, item: QueueItem) -> None:
-    conn.execute(_INSERT_ITEM, _insert_row(item))
+def _insert_item(conn: sqlite3.Connection, item: QueueItem, *, now: datetime) -> None:
+    conn.execute(_INSERT_ITEM, _insert_row(item, now=now))
 
 
 def _reference_exists(
@@ -677,7 +700,7 @@ class SqliteQueue:
         try:
             with conn:
                 _ensure_schema(conn)
-                _insert_item(conn, item)
+                _insert_item(conn, item, now=self._clock.now_utc())
         finally:
             conn.close()
 
@@ -745,7 +768,8 @@ class SqliteQueue:
             return ()
         selection = None if active_statuses is None else tuple(active_statuses)
         # Validate and build every row before taking the write lock.
-        rows = [_insert_row(item) for item in materialized]
+        now = self._clock.now_utc()
+        rows = [_insert_row(item, now=now) for item in materialized]
         results: list[bool] = []
         with _write_transaction(self.db_path) as conn:
             for item, row in zip(materialized, rows):
@@ -772,7 +796,7 @@ class SqliteQueue:
             if _reference_exists(conn, item.reference, selection):
                 # The skip commits an empty transaction; nothing was written.
                 return False
-            _insert_item(conn, item)
+            _insert_item(conn, item, now=self._clock.now_utc())
         return True
 
     def _has_due(self, conn: sqlite3.Connection, now: datetime) -> bool:
@@ -872,9 +896,13 @@ class SqliteQueue:
                 due = retry_available_at(now, retry_count, self.retry_delay, self.retry_backoff) if new_status == "pending" else None
                 result = conn.execute(
                     "UPDATE queue_items SET status = ?, retry_count = ?, claimed_by = ?, "
-                    "claimed_at = NULL, claim_token = '', available_at = ? "
+                    "claimed_at = NULL, claim_token = '', available_at = ?, finished_at = ? "
                     "WHERE id = ? AND status = 'in_progress' AND claim_token = ?",
-                    (new_status, retry_count, claimed_by, due, stale["id"], stale["claim_token"]),
+                    (
+                        new_status, retry_count, claimed_by, due,
+                        _finished_at_for(new_status, now),
+                        stale["id"], stale["claim_token"],
+                    ),
                 )
                 if result.rowcount == 1 and stale["claim_token"]:
                     _close_attempt(
@@ -905,18 +933,19 @@ class SqliteQueue:
                 except (json.JSONDecodeError, JsonStateError) as exc:
                     conn.execute("BEGIN IMMEDIATE")
                     transaction_started = True
+                    now = self._clock.now_utc()
                     result = conn.execute(
                         "UPDATE queue_items SET status = 'failed', claimed_by = '', "
-                        "claimed_at = NULL, claim_token = '', available_at = NULL "
+                        "claimed_at = NULL, claim_token = '', available_at = NULL, finished_at = ? "
                         + _SELECTED_ROW_FENCE,
-                        _selected_row_fence_params(row, self._clock.now_utc()),
+                        (finished_at_text(now), *_selected_row_fence_params(row, now)),
                     )
                     if result.rowcount == 1:
                         _record_poison_event(
                             conn,
                             item_id=row["id"],
                             error_type=type(exc).__name__,
-                            created_at=self._clock.now_utc(),
+                            created_at=now,
                         )
                     conn.execute("COMMIT")
                     transaction_started = False
@@ -1156,7 +1185,7 @@ class SqliteQueue:
                 conn.execute(
                     "UPDATE queue_items SET status = 'pending', retry_count = ?, "
                     "claimed_by = '', claimed_at = NULL, claim_token = '', "
-                    "available_at = NULL, fresh_attempt = ? "
+                    "available_at = NULL, finished_at = NULL, fresh_attempt = ? "
                     "WHERE id = ? AND status = 'failed'",
                     (
                         0 if reset_retries else int(row["retry_count"]),
@@ -1216,8 +1245,13 @@ class SqliteQueue:
                 due = retry_available_at(now, retry_count, self.retry_delay, self.retry_backoff) if new_status == QueueStatus.PENDING else None
                 conn.execute(
                     "UPDATE queue_items SET status = ?, retry_count = ?, claimed_by = '', "
-                    "claimed_at = NULL, claim_token = '', available_at = ? WHERE id = ?",
-                    (new_status, retry_count, due, item_id),
+                    "claimed_at = NULL, claim_token = '', available_at = ?, finished_at = ? "
+                    "WHERE id = ?",
+                    (
+                        new_status, retry_count, due,
+                        _finished_at_for(new_status, now),
+                        item_id,
+                    ),
                 )
                 if row["claim_token"]:
                     _close_attempt(

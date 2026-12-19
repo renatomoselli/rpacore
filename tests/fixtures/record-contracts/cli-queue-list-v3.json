@@ -14,7 +14,8 @@
       "transaction_id": "transaction-fixture",
       "available_at": null,
       "priority": 9,
-      "deadline": "2026-10-22T13:00:00.000000+00:00"
+      "deadline": "2026-10-22T13:00:00.000000+00:00",
+      "finished_at": null
     },
     {
       "id": "queue-delayed",
@@ -27,7 +28,8 @@
       "transaction_id": "",
       "available_at": "2026-10-22T12:00:02.000000+00:00",
       "priority": -3,
-      "deadline": null
+      "deadline": null,
+      "finished_at": null
     }
   ],
   "has_more": false,

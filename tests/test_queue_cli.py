@@ -223,6 +223,7 @@ _PRI_WHOLE_DEADLINE_ISO = "2026-10-28T13:30:15.000000+00:00"
 _ITEM_KEYS = {
     "id", "reference", "status", "retry_count", "created_at", "claimed_at",
     "claimed_by", "transaction_id", "available_at", "priority", "deadline",
+    "finished_at",
 }
 
 

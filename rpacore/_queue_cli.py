@@ -288,9 +288,10 @@ def _item_projection(item: QueueItem) -> dict[str, object]:
         "claimed_at": None if item.claimed_at is None else item.claimed_at.isoformat(),
         "claimed_by": item.claimed_by,
         "transaction_id": item.transaction_id,
-        "available_at": None if item.available_at is None else item.available_at.isoformat(timespec="microseconds"),
+        "available_at": _timestamp_text(item.available_at),
         "priority": item.priority,
-        "deadline": None if item.deadline is None else item.deadline.isoformat(timespec="microseconds"),
+        "deadline": _timestamp_text(item.deadline),
+        "finished_at": _timestamp_text(item.finished_at),
     }
 
 
@@ -327,6 +328,7 @@ def _item_lines(item: QueueItem) -> list[str]:
         f"Available at:  {_optional_timestamp(item.available_at)}",
         f"Priority:      {item.priority}",
         f"Deadline:      {_optional_timestamp(item.deadline)}",
+        f"Finished:      {_optional_timestamp(item.finished_at)}",
     ]
 
 
