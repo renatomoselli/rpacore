@@ -30,6 +30,14 @@ def interrupt_on_batch(number: int) -> Callable[[], None]:
     return seam
 
 
+def file_free_bytes(db_path: str) -> int:
+    """Return a database file's free bytes: ``freelist_count * page_size``."""
+    with sqlite3.connect(db_path) as conn:
+        freelist_count = conn.execute("PRAGMA freelist_count").fetchone()[0]
+        page_size = conn.execute("PRAGMA page_size").fetchone()[0]
+    return int(freelist_count) * int(page_size)
+
+
 def read_purge_records(db_path: str, table: str) -> list[dict[str, Any]]:
     """Read every purge record in sequence order, decoding its JSON columns."""
     with sqlite3.connect(db_path) as conn:

@@ -123,8 +123,6 @@ def purge_queue_items(
             selected=selected,
             transaction_db_path=transaction_db_path,
         )
-    if vacuum:
-        raise NotImplementedError("queue purge VACUUM is not implemented")
     reason_text = _admin_reason(reason)
     operator_text = _operator_text(operator)
     queue_path = Path(db_path).resolve()
@@ -275,28 +273,59 @@ def purge_queue_items(
                 _finish_purge_record(
                     conn, "main.transaction_purges", transaction_purge_id, finished_at
                 )
-        queue_free_bytes = _free_bytes(conn, queue_schema)
-        transaction_free_bytes = (
-            _free_bytes(conn, "main") if transaction_path is not None else 0
-        )
+        free_bytes_by_path = {queue_path: _free_bytes(conn, queue_schema)}
+        if transaction_path is not None:
+            free_bytes_by_path[transaction_path] = _free_bytes(conn, "main")
     finally:
         conn.close()
 
+    # VACUUM cannot run inside the purge transaction: each file is vacuumed on
+    # its own fresh connection after the purge connection is closed. A failure
+    # is reported per file and never undoes the committed purge. Only a file
+    # the run deleted rows from is vacuumed; free_bytes is still read for all.
+    vacuum_paths: list[Path] = []
+    if transaction_path is not None and same_file:
+        if any(deleted.values()) or any(transaction_deleted.values()):
+            vacuum_paths.append(queue_path)
+    else:
+        if any(deleted.values()):
+            vacuum_paths.append(queue_path)
+        if transaction_path is not None and any(transaction_deleted.values()):
+            vacuum_paths.append(transaction_path)
+
+    vacuum_outcomes: dict[Path, tuple[bool, str | None]] = {}
+    if vacuum:
+        for path in vacuum_paths:
+            vacuumed, vacuum_error, free_after = _vacuum_database(path)
+            vacuum_outcomes[path] = (vacuumed, vacuum_error)
+            if free_after is not None:
+                free_bytes_by_path[path] = free_after
+
+    queue_vacuumed, queue_vacuum_error = vacuum_outcomes.get(queue_path, (False, None))
     databases = [
         PurgedDatabase(
             component="queue",
             deleted=MappingProxyType(dict(deleted)),
             purge_id=queue_purge_id,
-            free_bytes=queue_free_bytes,
+            free_bytes=free_bytes_by_path[queue_path],
+            vacuumed=queue_vacuumed,
+            vacuum_error=queue_vacuum_error,
         )
     ]
     if transaction_purge_id is not None:
+        assert transaction_path is not None
+        transaction_key = queue_path if same_file else transaction_path
+        transaction_vacuumed, transaction_vacuum_error = vacuum_outcomes.get(
+            transaction_key, (False, None)
+        )
         databases.append(
             PurgedDatabase(
                 component="transactions",
                 deleted=MappingProxyType(dict(transaction_deleted)),
                 purge_id=transaction_purge_id,
-                free_bytes=transaction_free_bytes,
+                free_bytes=free_bytes_by_path[transaction_path],
+                vacuumed=transaction_vacuumed,
+                vacuum_error=transaction_vacuum_error,
             )
         )
     return PurgeResult(
@@ -498,8 +527,6 @@ def purge_transactions(
             selected=selected,
             queue_db_path=queue_db_path,
         )
-    if vacuum:
-        raise NotImplementedError("transaction purge VACUUM is not implemented")
     reason_text = _admin_reason(reason)
     operator_text = _operator_text(operator)
     transaction_path = Path(db_path).resolve()
@@ -625,6 +652,14 @@ def purge_transactions(
         if queue_conn is not None:
             queue_conn.close()
 
+    vacuumed = False
+    vacuum_error = None
+    if vacuum and any(deleted.values()):
+        # The queue file is only read, so only the transaction file is vacuumed.
+        vacuumed, vacuum_error, free_after = _vacuum_database(transaction_path)
+        if free_after is not None:
+            free_bytes = free_after
+
     return PurgeResult(
         dry_run=False,
         finished_before=cutoff,
@@ -635,6 +670,8 @@ def purge_transactions(
                 deleted=MappingProxyType(dict(deleted)),
                 purge_id=purge_id,
                 free_bytes=free_bytes,
+                vacuumed=vacuumed,
+                vacuum_error=vacuum_error,
             ),
         ),
         kept_referenced=kept_referenced,
@@ -949,3 +986,24 @@ def _free_bytes(conn: sqlite3.Connection, schema: str = "main") -> int:
     )
     page_size = int(conn.execute(f"PRAGMA {schema}.page_size").fetchone()[0])
     return freelist_count * page_size
+
+
+def _vacuum_database(path: Path) -> tuple[bool, str | None, int | None]:
+    """VACUUM one database on a fresh connection.
+
+    Returns whether it succeeded, the exception type name when it did not, and
+    the free bytes read after a successful VACUUM.
+    """
+    conn: sqlite3.Connection | None = None
+    try:
+        conn = connect_sqlite(str(path), field="db_path")
+        conn.execute("VACUUM")
+        return True, None, _free_bytes(conn)
+    except Exception as error:  # a failed VACUUM is reported, never re-raised
+        return False, type(error).__name__, None
+    finally:
+        if conn is not None:
+            try:
+                conn.close()
+            except Exception:
+                pass

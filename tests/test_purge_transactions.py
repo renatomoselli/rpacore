@@ -32,6 +32,7 @@ from tests.purge_helpers import (
     OPERATOR_IDS,
     RecordTarget,
     assert_interrupted_then_rerun,
+    file_free_bytes,
     operator_arguments,
     read_purge_records,
 )
@@ -783,4 +784,68 @@ def test_prg_26_transaction_record_operator_defaults(
     record = read_purge_records(path, "transaction_purges")[0]
     assert record["sequence"] == result.databases[0].purge_id
     assert record["operator"] == expected
+
+
+@pytest.mark.parametrize("_prg_id", [0], ids=["PRG-32"])
+def test_prg_32_transaction_purge_vacuums_and_shrinks_the_file(tmp_path, _prg_id):
+    path = _transaction_db(tmp_path)
+    queue = _queue(tmp_path)
+    for index in range(300):
+        _seed(path, f"tx-{index:04d}")
+    size_before = Path(path).stat().st_size
+
+    result = purge_transactions(
+        path,
+        finished_before=CUTOFF,
+        queue_db_path=queue.db_path,
+        reason="retention",
+        vacuum=True,
+    )
+
+    section = result.databases[0]
+    assert section.vacuumed is True
+    assert section.vacuum_error is None
+    assert section.free_bytes == 0
+    assert Path(path).stat().st_size < size_before
+    assert _remaining(path) == set()
+
+
+@pytest.mark.parametrize("_prg_id", [0], ids=["PRG-32"])
+def test_prg_32_failed_transaction_vacuum_keeps_the_purge(
+    tmp_path, monkeypatch, _prg_id
+):
+    path = _transaction_db(tmp_path)
+    queue = _queue(tmp_path)
+    _seed(path, "tx-old")
+    original_free_bytes = purge_module._free_bytes
+    blocker: list[sqlite3.Connection] = []
+
+    def free_bytes_then_lock(conn, schema="main"):
+        value = original_free_bytes(conn, schema)
+        if not blocker:
+            # Taken after the purge's last commit, so only VACUUM meets it.
+            held = sqlite3.connect(path, timeout=0)
+            held.execute("BEGIN IMMEDIATE")
+            blocker.append(held)
+        return value
+
+    monkeypatch.setattr(purge_module, "_free_bytes", free_bytes_then_lock)
+    try:
+        result = purge_transactions(
+            path,
+            finished_before=CUTOFF,
+            queue_db_path=queue.db_path,
+            reason="retention",
+            vacuum=True,
+        )
+    finally:
+        if blocker:
+            blocker[0].execute("ROLLBACK")
+            blocker[0].close()
+
+    section = result.databases[0]
+    assert section.vacuumed is False
+    assert section.vacuum_error == "OperationalError"
+    assert section.free_bytes == file_free_bytes(path)
+    assert _remaining(path) == set()
 

@@ -28,6 +28,7 @@ from tests.purge_helpers import (
     OPERATOR_IDS,
     RecordTarget,
     assert_interrupted_then_rerun,
+    file_free_bytes,
     operator_arguments,
     read_purge_records,
 )
@@ -1380,3 +1381,128 @@ def test_prg_26_record_operator_defaults(tmp_path, monkeypatch, case, _prg_id):
     record = read_purge_records(queue.db_path, "queue_purges")[0]
     assert record["sequence"] == result.databases[0].purge_id
     assert record["operator"] == expected
+
+
+@pytest.mark.parametrize("_prg_id", [0], ids=["PRG-31"])
+def test_prg_31_free_bytes_is_freelist_count_times_page_size(tmp_path, _prg_id):
+    queue = _queue(tmp_path, NOW)
+    _seed_finished_items(queue, 500, first_finished=NOW - timedelta(days=100))
+
+    result = purge_queue_items(
+        queue.db_path, finished_before=NOW - timedelta(days=30), reason="retention"
+    )
+
+    with sqlite3.connect(queue.db_path) as conn:
+        expected = conn.execute("PRAGMA freelist_count").fetchone()[0] * conn.execute(
+            "PRAGMA page_size"
+        ).fetchone()[0]
+    assert expected > 0
+    assert result.databases[0].free_bytes == expected
+
+
+@pytest.mark.parametrize("_prg_id", [0], ids=["PRG-32"])
+def test_prg_32_vacuum_shrinks_the_file_and_reports_no_free_bytes(
+    tmp_path, _prg_id
+):
+    queue = _queue(tmp_path, NOW)
+    _seed_finished_items(queue, 500, first_finished=NOW - timedelta(days=100))
+    size_before = Path(queue.db_path).stat().st_size
+
+    result = purge_queue_items(
+        queue.db_path,
+        finished_before=NOW - timedelta(days=30),
+        reason="retention",
+        vacuum=True,
+    )
+
+    section = result.databases[0]
+    assert section.vacuumed is True
+    assert section.vacuum_error is None
+    assert section.free_bytes == 0
+    assert Path(queue.db_path).stat().st_size < size_before
+
+
+@pytest.mark.parametrize("_prg_id", [0], ids=["PRG-32"])
+def test_prg_32_failed_vacuum_keeps_the_purge_and_reports_the_error(
+    tmp_path, monkeypatch, _prg_id
+):
+    path, old_id, _, _ = _populate(tmp_path)
+    original_free_bytes = purge_module._free_bytes
+    blocker: list[sqlite3.Connection] = []
+
+    def free_bytes_then_lock(conn, schema="main"):
+        value = original_free_bytes(conn, schema)
+        if not blocker:
+            # Taken after the purge's last commit, so only VACUUM meets it.
+            held = sqlite3.connect(path, timeout=0)
+            held.execute("BEGIN IMMEDIATE")
+            blocker.append(held)
+        return value
+
+    monkeypatch.setattr(purge_module, "_free_bytes", free_bytes_then_lock)
+    try:
+        result = purge_queue_items(
+            path,
+            finished_before=NOW - timedelta(days=30),
+            reason="retention",
+            vacuum=True,
+        )
+    finally:
+        if blocker:
+            blocker[0].execute("ROLLBACK")
+            blocker[0].close()
+
+    section = result.databases[0]
+    assert section.vacuumed is False
+    assert section.vacuum_error == "OperationalError"
+    # A failed VACUUM reports the free bytes read before it, unchanged.
+    assert section.free_bytes == file_free_bytes(path)
+    with sqlite3.connect(path) as conn:
+        assert conn.execute(
+            "SELECT 1 FROM queue_items WHERE id = ?", (old_id,)
+        ).fetchone() is None
+
+
+@pytest.mark.parametrize("_prg_id", [0], ids=["PRG-32"])
+def test_prg_32_two_file_queue_purge_vacuums_both_files(tmp_path, _prg_id):
+    cutoff = NOW - timedelta(days=30)
+    queue = _queue(tmp_path, NOW)
+    transaction_path = str(tmp_path / "transactions.db")
+    item_ids = _seed_finished_items(
+        queue, 200, first_finished=NOW - timedelta(days=100)
+    )
+    _seed_bound_transactions(queue, transaction_path, item_ids)
+
+    result = purge_queue_items(
+        queue.db_path,
+        finished_before=cutoff,
+        transaction_db_path=transaction_path,
+        reason="retention",
+        vacuum=True,
+    )
+
+    sections = {section.component: section for section in result.databases}
+    assert sections["queue"].vacuumed is True
+    assert sections["transactions"].vacuumed is True
+    assert sections["queue"].vacuum_error is None
+    assert sections["transactions"].vacuum_error is None
+    assert sections["queue"].free_bytes == file_free_bytes(queue.db_path)
+    assert sections["transactions"].free_bytes == file_free_bytes(transaction_path)
+
+
+@pytest.mark.parametrize("_prg_id", [0], ids=["PRG-32"])
+def test_prg_32_vacuum_with_dry_run_is_refused_before_storage(
+    tmp_path, monkeypatch, _prg_id
+):
+    monkeypatch.setattr(purge_module, "connect_sqlite", _fail_if_connected)
+
+    with pytest.raises(ValueError, match="vacuum expected False when dry_run is True"):
+        purge_queue_items(
+            str(tmp_path / "queue.db"),
+            finished_before=NOW,
+            dry_run=True,
+            vacuum=True,
+            reason="retention",
+        )
+
+    assert not (tmp_path / "queue.db").exists()
