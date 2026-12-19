@@ -10,6 +10,7 @@ every returned timestamp is aware.
 
 from __future__ import annotations
 
+import sqlite3
 from dataclasses import dataclass
 from datetime import datetime, timezone
 
@@ -20,6 +21,7 @@ from rpacore._queue_retry import (
     available_at_text,
     parse_available_at,
 )
+from rpacore.queue import QueueStatus
 
 _clock = _SYSTEM_CLOCK
 
@@ -66,8 +68,6 @@ class QueueStats:
 
 def query_queue_stats(db_path: str) -> QueueStats:
     """Return one read-only summary of a current-schema queue database."""
-    from rpacore.queue import QueueStatus
-
     with readonly_queue_transaction(db_path) as connection:
         now = _as_utc(_clock.now_utc())
         now_text = available_at_text(now)
@@ -79,8 +79,8 @@ def query_queue_stats(db_path: str) -> QueueStats:
         due, retrying, next_available = connection.execute(
             _PENDING_COUNTS, (now_text, now_text)
         ).fetchone()
-        oldest_pending = connection.execute(_OLDEST_PENDING_CREATED_AT).fetchone()
-        oldest_claimed = connection.execute(_OLDEST_IN_PROGRESS_CLAIMED_AT).fetchone()
+        oldest_pending = _oldest_timestamp(connection, _OLDEST_PENDING_CREATED_AT)
+        oldest_claimed = _oldest_timestamp(connection, _OLDEST_IN_PROGRESS_CLAIMED_AT)
         (poisoned,) = connection.execute(_POISONED_COUNT).fetchone()
 
     pending = counts[QueueStatus.PENDING]
@@ -95,13 +95,9 @@ def query_queue_stats(db_path: str) -> QueueStats:
         pending_delayed=pending - pending_due,
         pending_retrying=int(retrying),
         poisoned=int(poisoned),
-        oldest_pending_created_at=_stored_timestamp(
-            None if oldest_pending is None else oldest_pending[0]
-        ),
+        oldest_pending_created_at=oldest_pending,
         next_available_at=parse_available_at(next_available),
-        oldest_in_progress_claimed_at=_stored_timestamp(
-            None if oldest_claimed is None else oldest_claimed[0]
-        ),
+        oldest_in_progress_claimed_at=oldest_claimed,
     )
 
 
@@ -112,8 +108,9 @@ def _as_utc(value: datetime) -> datetime:
     return value.astimezone(timezone.utc)
 
 
-def _stored_timestamp(raw: str | None) -> datetime | None:
-    """Parse one stored timestamp strictly, or None when the row is absent."""
-    if raw is None:
+def _oldest_timestamp(connection: sqlite3.Connection, query: str) -> datetime | None:
+    """Run one oldest-row query and parse its timestamp strictly, or None when no row matches."""
+    row = connection.execute(query).fetchone()
+    if row is None:
         return None
-    return _as_utc(datetime.fromisoformat(raw))
+    return _as_utc(datetime.fromisoformat(row[0]))

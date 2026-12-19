@@ -449,10 +449,16 @@ def _insert_item(conn: sqlite3.Connection, item: QueueItem) -> None:
 def _reference_exists(
     conn: sqlite3.Connection,
     reference: str,
-    status_filter: str,
-    status_values: list[str],
+    statuses: tuple[QueueStatus, ...] | None,
 ) -> bool:
-    """Return whether an item with this reference matches the status selection."""
+    """Return whether an item with this reference matches the status selection.
+
+    ``statuses`` follows the shared rule: None means any status and an empty
+    selection matches nothing, answered without a query.
+    """
+    if statuses == ():
+        return False
+    status_filter, status_values = status_filter_clause(statuses)
     row = conn.execute(
         f"SELECT 1 FROM queue_items WHERE reference = ?{status_filter} LIMIT 1",
         [reference, *status_values],
@@ -647,14 +653,8 @@ class SqliteQueue:
 
     def add_many(self, items: Iterable[QueueItem]) -> None:
         """Insert every item in one transaction; any failure stores none of them."""
-        materialized = tuple(items)
-        if not materialized:
-            return
-        # Validate and build every row before taking the write lock.
-        rows = [_insert_row(item) for item in materialized]
-        with _write_transaction(self.db_path) as conn:
-            for row in rows:
-                conn.execute(_INSERT_ITEM, row)
+        # An empty status selection skips nothing, so every item is inserted.
+        self.add_many_once(items, active_statuses=())
 
     def list_items(
         self,
@@ -687,13 +687,13 @@ class SqliteQueue:
         statuses: Iterable[QueueStatus] | None = None,
     ) -> bool:
         """Return True when a queue item exists for reference and optional statuses."""
-        status_filter, status_values = status_filter_clause(statuses)
+        selection = None if statuses is None else tuple(statuses)
 
         conn = _connect(self.db_path)
         try:
             with conn:
                 _ensure_schema(conn)
-            return _reference_exists(conn, reference, status_filter, status_values)
+            return _reference_exists(conn, reference, selection)
         finally:
             conn.close()
 
@@ -713,16 +713,13 @@ class SqliteQueue:
         materialized = tuple(items)
         if not materialized:
             return ()
-        status_filter, status_values = status_filter_clause(active_statuses)
-        check_reference = active_statuses is None or bool(status_values)
+        selection = None if active_statuses is None else tuple(active_statuses)
         # Validate and build every row before taking the write lock.
         rows = [_insert_row(item) for item in materialized]
         results: list[bool] = []
         with _write_transaction(self.db_path) as conn:
             for item, row in zip(materialized, rows):
-                if check_reference and _reference_exists(
-                    conn, item.reference, status_filter, status_values
-                ):
+                if _reference_exists(conn, item.reference, selection):
                     results.append(False)
                     continue
                 conn.execute(_INSERT_ITEM, row)
@@ -740,38 +737,13 @@ class SqliteQueue:
         Unlike ``add_many_once``, a skipped duplicate is not validated: its
         fields cannot be stored.
         """
-        status_filter, status_values = status_filter_clause(active_statuses)
-        conn = _connect(self.db_path)
-        transaction_started = False
-        try:
-            with conn:
-                _ensure_schema(conn)
-            conn.execute("BEGIN IMMEDIATE")
-            transaction_started = True
-
-            # A skipped duplicate is never validated: its fields cannot be stored.
-            if active_statuses is None or status_values:
-                if _reference_exists(conn, item.reference, status_filter, status_values):
-                    conn.execute("ROLLBACK")
-                    transaction_started = False
-                    return False
-
+        selection = None if active_statuses is None else tuple(active_statuses)
+        with _write_transaction(self.db_path) as conn:
+            if _reference_exists(conn, item.reference, selection):
+                # The skip commits an empty transaction; nothing was written.
+                return False
             _insert_item(conn, item)
-            conn.execute("COMMIT")
-            transaction_started = False
-            return True
-        except Exception:
-            if transaction_started:
-                conn.execute("ROLLBACK")
-            raise
-        finally:
-            conn.close()
-
-    @contextmanager
-    def _probe_connection(self) -> Iterator[sqlite3.Connection]:
-        """Open the database read-only, with every read in one transaction."""
-        with readonly_queue_transaction(self.db_path) as conn:
-            yield conn
+        return True
 
     def _has_due(self, conn: sqlite3.Connection, now: datetime) -> bool:
         """Apply next_item's delivery conditions without loading any payload."""
@@ -800,7 +772,7 @@ class SqliteQueue:
         rule, and its retry budget is not spent.
         """
         now = self._clock.now_utc()
-        with self._probe_connection() as conn:
+        with readonly_queue_transaction(self.db_path) as conn:
             return self._has_due(conn, now)
 
     def next_due_at(self) -> datetime | None:
@@ -815,7 +787,7 @@ class SqliteQueue:
         canonical UTC text.
         """
         now = self._clock.now_utc()
-        with self._probe_connection() as conn:
+        with readonly_queue_transaction(self.db_path) as conn:
             if self._has_due(conn, now):
                 return now
             candidates: list[datetime] = []

@@ -40,7 +40,7 @@ def _administer_queue(args: argparse.Namespace) -> int:
         return EXECUTION_ERROR
 
     db_path = _select_queue_storage(
-        args, requirement="an existing database file is required"
+        args, missing_file_hint="an existing database file is required"
     )
     if db_path is None:
         return EXECUTION_ERROR

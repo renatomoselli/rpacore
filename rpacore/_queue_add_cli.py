@@ -6,9 +6,10 @@ import argparse
 import io
 import json
 import math
+import re
 from datetime import datetime, timedelta
 from pathlib import Path
-from typing import cast
+from typing import Callable, TypeVar, cast
 
 from rpacore._clock import _SYSTEM_CLOCK
 from rpacore._json_state import validate_json_object
@@ -29,6 +30,12 @@ _ADD_COMMAND = "queue:add"
 _MAX_FILE_BYTES = 64 * 1024 * 1024
 _MAX_FILE_ITEMS = 10_000
 _RECORD_KEYS = ("reference", "payload", "priority", "deadline")
+_MAX_KEY_LABEL = 64
+_INTEGER_TEXT = re.compile(r"[+-]?[0-9]+")
+# Errors a field check may raise; each becomes a refusal naming the field.
+_FIELD_ERRORS = (TypeError, ValueError, OverflowError, RecursionError)
+_T = TypeVar("_T")
+_V = TypeVar("_V")
 
 
 class _InputError(Exception):
@@ -37,6 +44,65 @@ class _InputError(Exception):
 
 class _RepeatedKeyError(ValueError):
     """A repeated JSON key; it carries the key name, never a value."""
+
+
+def _printable(text: str) -> str:
+    """Return text for one output line: escaped when it holds control characters."""
+    return text if text.isprintable() else ascii(text)[1:-1]
+
+
+def _key_label(key: str) -> str:
+    """Return a key name safe for one stderr line: printable and bounded.
+
+    Key names come from the file, so control characters are escaped and long
+    names are cut; refusals name the key without letting it reshape the line.
+    """
+    label = _printable(key)
+    if len(label) > _MAX_KEY_LABEL:
+        return label[:_MAX_KEY_LABEL] + "..."
+    return label
+
+
+def _checked_reference(value: object) -> str:
+    """Return a non-blank reference that SQLite can store."""
+    if not isinstance(value, str) or not value.strip():
+        raise ValueError("reference must be a non-blank string")
+    # A lone surrogate (valid in JSON escapes and Windows argv) cannot be bound.
+    value.encode("utf-8")
+    return value
+
+
+def _checked_payload(value: object) -> dict[str, object]:
+    validate_json_object(value, path="queue item payload")
+    return cast(dict[str, object], value)
+
+
+def _checked_deadline(value: object) -> datetime | None:
+    if value is None:
+        return None
+    if not isinstance(value, str):
+        raise TypeError("deadline must be a string")
+    return parse_aware_timestamp(value)
+
+
+def _checked_priority_text(text: str) -> int:
+    # Plain ASCII digits only: int() would also take "1_0", padding and
+    # non-ASCII digits.
+    if not _INTEGER_TEXT.fullmatch(text):
+        raise ValueError("priority must be an integer")
+    return checked_priority(int(text))
+
+
+def _checked_payload_text(text: str) -> dict[str, object]:
+    return _checked_payload(_strict_json(text))
+
+
+def _checked(check: Callable[[_V], _T], value: _V, refusal: str) -> _T:
+    """Run one field check; any failure becomes a refusal that never shows the value."""
+    try:
+        return check(value)
+    except _FIELD_ERRORS:
+        raise _InputError(refusal) from None
 
 
 def _strict_json(text: str) -> object:
@@ -111,38 +177,17 @@ def _item_from_record(record: object, line: int, created_at: datetime) -> QueueI
         raise _InputError(f"line {line}: the record must be a JSON object")
     for key in record:
         if key not in _RECORD_KEYS:
-            raise _InputError(f"line {line}: unknown key '{key}'")
+            raise _InputError(f"line {line}: unknown key '{_key_label(key)}'")
     if "reference" not in record:
         raise _InputError(f"line {line}: missing key 'reference'")
-    reference = record["reference"]
-    if not isinstance(reference, str) or not reference.strip():
-        raise _InputError(f"line {line}: invalid key 'reference'")
 
-    payload: dict[str, object] = {}
-    if "payload" in record:
-        try:
-            validate_json_object(record["payload"], path="queue item payload")
-        except (TypeError, ValueError, RecursionError):
-            raise _InputError(f"line {line}: invalid key 'payload'") from None
-        payload = cast(dict[str, object], record["payload"])
+    def field(key: str, check: Callable[[object], _T], default: object) -> _T:
+        return _checked(check, record.get(key, default), f"line {line}: invalid key '{key}'")
 
-    priority = 0
-    if "priority" in record:
-        try:
-            priority = checked_priority(record["priority"])
-        except (TypeError, ValueError):
-            raise _InputError(f"line {line}: invalid key 'priority'") from None
-
-    deadline = None
-    if "deadline" in record and record["deadline"] is not None:
-        value = record["deadline"]
-        if not isinstance(value, str):
-            raise _InputError(f"line {line}: invalid key 'deadline'")
-        try:
-            deadline = parse_aware_timestamp(value)
-        except (TypeError, ValueError, OverflowError):
-            raise _InputError(f"line {line}: invalid key 'deadline'") from None
-
+    reference = field("reference", _checked_reference, None)
+    payload = field("payload", _checked_payload, {})
+    priority = field("priority", checked_priority, 0)
+    deadline = field("deadline", _checked_deadline, None)
     return QueueItem(
         reference=reference,
         payload=payload,
@@ -156,7 +201,7 @@ def _record_at(line: int, text: str, created_at: datetime) -> QueueItem:
     try:
         record = _strict_json(text)
     except _RepeatedKeyError as exc:
-        raise _InputError(f"line {line}: repeated key '{exc}'") from None
+        raise _InputError(f"line {line}: repeated key '{_key_label(str(exc))}'") from None
     except (ValueError, RecursionError):
         raise _InputError(f"line {line}: the record is not strict JSON") from None
     return _item_from_record(record, line, created_at)
@@ -171,20 +216,16 @@ def _add_and_report(
     """Insert the items in one transaction, then write the shared queue:add envelope."""
     # Construction would create a database at a missing path; only --create may.
     db_path = _select_queue_storage(
-        args, requirement=None if args.create else "pass --create to create it"
+        args, missing_file_hint=None if args.create else "pass --create to create it"
     )
     if db_path is None:
         return EXECUTION_ERROR
 
     try:
         queue = SqliteQueue({"db_path": db_path})
-        if args.once:
-            # Any status counts as queued for the CLI, so a finished item is not
-            # added again by a rerun.
-            results = queue.add_many_once(items, active_statuses=None)
-        else:
-            queue.add_many(items)
-            results = (True,) * len(items)
+        # With --once any status counts as queued, so a finished item is not
+        # added again by a rerun; without it, an empty selection skips nothing.
+        results = queue.add_many_once(items, active_statuses=None if args.once else ())
     except Exception as exc:
         _print_error(
             f"Could not add queue items ({type(exc).__name__}); check storage "
@@ -192,25 +233,13 @@ def _add_and_report(
         )
         return EXECUTION_ERROR
 
-    triples = list(zip(line_numbers, items, results, strict=True))
-    stored = [(line, item) for line, item, added_flag in triples if added_flag]
-    skipped_pairs = [(line, item) for line, item, added_flag in triples if not added_flag]
-    added = [
-        {"line": line, "id": item.id, "reference": item.reference}
-        for line, item in stored
-    ]
-    skipped = [{"line": line, "reference": item.reference} for line, item in skipped_pairs]
-    if args.from_file is not None:
-        lines = [f"Added {len(added)} queue items; skipped {len(skipped)}."]
-        lines.extend(
-            f"skipped line {line}: reference '{item.reference}' is already queued"
-            for line, item in skipped_pairs
-        )
-    elif skipped_pairs:
-        lines = [f"Skipped reference '{skipped_pairs[0][1].reference}': already queued"]
-    else:
-        item = items[0]
-        lines = [f"Added queue item '{item.id}' with reference '{item.reference}'"]
+    added: list[dict[str, object]] = []
+    skipped: list[dict[str, object]] = []
+    for line, item, was_added in zip(line_numbers, items, results, strict=True):
+        if was_added:
+            added.append({"line": line, "id": item.id, "reference": item.reference})
+        else:
+            skipped.append({"line": line, "reference": item.reference})
 
     try:
         _write_output(
@@ -221,7 +250,7 @@ def _add_and_report(
                 "added": added,
                 "skipped": skipped,
             },
-            lines=lines,
+            lines=_report_lines(added, skipped, from_file=args.from_file is not None),
         )
     except Exception:
         _print_error(
@@ -230,6 +259,25 @@ def _add_and_report(
         )
         return EXECUTION_ERROR
     return SUCCESS
+
+
+def _report_lines(
+    added: list[dict[str, object]], skipped: list[dict[str, object]], *, from_file: bool
+) -> list[str]:
+    """Human output: a file summary with its skipped lines, or the single item's outcome."""
+    if from_file:
+        return [
+            f"Added {len(added)} queue items; skipped {len(skipped)}.",
+            *(
+                f"skipped line {record['line']}: reference "
+                f"'{_printable(str(record['reference']))}' is already queued"
+                for record in skipped
+            ),
+        ]
+    if skipped:
+        return [f"Skipped reference '{_printable(str(skipped[0]['reference']))}': already queued"]
+    record = added[0]
+    return [f"Added queue item '{record['id']}' with reference '{_printable(str(record['reference']))}'"]
 
 
 def _add_items_from_file(args: argparse.Namespace) -> int:
@@ -244,9 +292,7 @@ def _add_items_from_file(args: argparse.Namespace) -> int:
         _print_error(str(exc))
         return USAGE_ERROR
 
-    return _add_and_report(
-        args, items, line_numbers=[line for line, _ in lines]
-    )
+    return _add_and_report(args, items, line_numbers=[line for line, _ in lines])
 
 
 def _add_queue_items(args: argparse.Namespace) -> int:
@@ -256,53 +302,51 @@ def _add_queue_items(args: argparse.Namespace) -> int:
         if args.reference is not None:
             _print_error("queue add accepts either --from-file or --reference, not both")
             return USAGE_ERROR
-        for option, given in (
-            ("--payload-json", args.payload_json is not None),
-            ("--priority", args.priority is not None),
-            ("--deadline", args.deadline is not None),
+        for option, value in (
+            ("--payload-json", args.payload_json),
+            ("--priority", args.priority),
+            ("--deadline", args.deadline),
         ):
-            if given:
+            if value is not None:
                 _print_error(f"{option} cannot be used with --from-file")
                 return USAGE_ERROR
-    elif args.reference is None:
+        return _add_items_from_file(args)
+    if args.reference is None:
         _print_error("queue add requires --reference or --from-file")
         return USAGE_ERROR
 
-    if args.from_file is not None:
-        return _add_items_from_file(args)
-
-    # Single-item values: every refusal names its option and never its value.
-    reference = args.reference
-    if not isinstance(reference, str) or not reference.strip():
-        _print_error("Invalid --reference: use a non-blank reference")
-        return USAGE_ERROR
-
-    payload: dict[str, object] = {}
-    if args.payload_json is not None:
-        try:
-            decoded = _strict_json(args.payload_json)
-        except (ValueError, RecursionError):
-            _print_error("Invalid --payload-json: use a strict JSON object")
-            return USAGE_ERROR
-        if not isinstance(decoded, dict):
-            _print_error("Invalid --payload-json: use a JSON object")
-            return USAGE_ERROR
-        payload = decoded
-
     try:
-        priority = checked_priority(0 if args.priority is None else int(args.priority))
-    except (TypeError, ValueError):
-        _print_error("Invalid --priority: use an integer from -100 to 100")
+        item = _item_from_options(args)
+    except _InputError as exc:
+        _print_error(str(exc))
         return USAGE_ERROR
-
-    try:
-        deadline = parse_aware_timestamp(args.deadline)
-    except (TypeError, ValueError, OverflowError):
-        _print_error("Invalid --deadline: use an ISO-8601 timestamp with an offset or Z")
-        return USAGE_ERROR
-
-    item = QueueItem(
-        reference=reference, payload=payload, priority=priority, deadline=deadline,
-    )
-
     return _add_and_report(args, [item], line_numbers=[None])
+
+
+def _item_from_options(args: argparse.Namespace) -> QueueItem:
+    """Build the single item; every refusal names its option and never its value."""
+    return QueueItem(
+        reference=_checked(
+            _checked_reference, args.reference, "Invalid --reference: use a non-blank reference"
+        ),
+        payload=(
+            {}
+            if args.payload_json is None
+            else _checked(
+                _checked_payload_text, args.payload_json,
+                "Invalid --payload-json: use a strict JSON object",
+            )
+        ),
+        priority=(
+            0
+            if args.priority is None
+            else _checked(
+                _checked_priority_text, args.priority,
+                "Invalid --priority: use an integer from -100 to 100",
+            )
+        ),
+        deadline=_checked(
+            _checked_deadline, args.deadline,
+            "Invalid --deadline: use an ISO-8601 timestamp with an offset or Z",
+        ),
+    )

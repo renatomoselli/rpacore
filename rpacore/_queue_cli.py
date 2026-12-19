@@ -12,7 +12,7 @@ from __future__ import annotations
 import argparse
 import json
 import sys
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
 from rpacore._doctor_errors import input_error_details
@@ -136,6 +136,7 @@ def _queue_stats_command(args: argparse.Namespace) -> int:
             "readability/locks, current schemas, rollback journal, and stored records"
         )
         return EXECUTION_ERROR
+    # Format before the write guard so a formatting bug is not reported as output failure.
     envelope = _stats_projection(stats)
     lines = _stats_lines(stats)
     try:
@@ -208,7 +209,8 @@ def _age_seconds(timestamp: datetime | None, now: datetime) -> int | None:
     """Whole seconds from a timestamp to now, floored and never negative."""
     if timestamp is None:
         return None
-    return max(0, int((now - timestamp).total_seconds()))
+    # Integer division of timedeltas floors exactly; float seconds could round.
+    return max(0, (now - timestamp) // timedelta(seconds=1))
 
 
 def _age_text(timestamp: datetime | None, now: datetime) -> str | None:
@@ -239,12 +241,13 @@ def _queue_db_path(args: argparse.Namespace) -> str:
 
 
 def _select_queue_storage(
-    args: argparse.Namespace, *, requirement: str | None = None
+    args: argparse.Namespace, *, missing_file_hint: str | None = None
 ) -> str | None:
     """Resolve queue storage, or print the shared failure and return None.
 
-    ``requirement`` states what the selected storage must satisfy; when the
-    database file does not exist, its text is appended to the failure.
+    With ``missing_file_hint``, the selected database file must already exist:
+    a missing file is refused and the hint ends the failure message. Without
+    it, existence is left to the caller's storage access.
     """
     try:
         db_path = _queue_db_path(args)
@@ -255,11 +258,11 @@ def _select_queue_storage(
             f"or the nearest {MANIFEST_NAME} and its sibling {CONFIG_NAME}"
         )
         return None
-    if requirement is not None and not Path(db_path).is_file():
+    if missing_file_hint is not None and not Path(db_path).is_file():
         _print_error(
             "Could not select queue storage (the database file does not exist); "
             f"check --db, --config, or the nearest {MANIFEST_NAME} and its sibling "
-            f"{CONFIG_NAME}; {requirement}"
+            f"{CONFIG_NAME}; {missing_file_hint}"
         )
         return None
     return db_path

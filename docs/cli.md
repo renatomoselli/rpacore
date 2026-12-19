@@ -310,8 +310,10 @@ again run without `--once`; to retry a failed item instead, return it with
 `queue requeue`. Because `--once` matches any status, an item that ends between
 two runs does not let the second run add its reference again.
 
-`--db` selects a queue database; a missing file is refused unless `--create` is
-given, which creates the queue database and adds the items. Constructing the
+Storage is selected like the other queue commands (`--db`, then `--config`,
+then the nearest `rpacore.toml`). A selected database file that does not exist
+is refused unless `--create` is given, which creates the queue database and
+adds the items. Constructing the
 writable queue can initialize a queue component in an existing compatible file,
 migrate a supported older queue schema, and convert WAL to the supported
 rollback journal. Back up storage and stop workers before that. A database
@@ -319,8 +321,12 @@ recording a future schema version is refused unchanged.
 
 Exit codes: `2` for argument and file-content errors before storage selection;
 `1` for selection, storage, insert and output failures; `0` on success,
-including skipped items. Human output names the added item or the skipped
-reference; `--json` writes the `queue:add` envelope below.
+including skipped items. For one item, human output names the added item or
+the skipped reference; for a file, it prints the added and skipped counts and
+one line per skipped line number and reference. A reference holding control
+characters is shown with Python-style escapes (`\n`, `\x1b`) so each record
+stays on one line; `--json` writes the `queue:add` envelope below with the
+exact reference.
 
 On Windows PowerShell 5.1, `--payload-json '{"a": 1}'` loses its double quotes
 before the program receives it, so the value is refused as invalid JSON. Use
