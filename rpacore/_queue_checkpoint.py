@@ -4,24 +4,10 @@ import sqlite3
 from pathlib import Path
 
 import rpacore.persistence as persistence
-from rpacore._sqlite import QUEUE_SCHEMA_VERSION, SCHEMA_VERSION_TABLE
+from rpacore._sqlite import QUEUE_SCHEMA_VERSION, qualified_schema_version
 from rpacore.exceptions import ExecutionValidationError
 from rpacore.persistence import TransactionFenceError
 from rpacore.transaction import Transaction
-
-
-def _qualified_queue_schema_version(conn: sqlite3.Connection, schema: str) -> int:
-    table = conn.execute(
-        f"SELECT 1 FROM {schema}.sqlite_master "
-        "WHERE type = 'table' AND name = ?",
-        (SCHEMA_VERSION_TABLE,),
-    ).fetchone()
-    if table is None:
-        return 0
-    row = conn.execute(
-        f"SELECT version FROM {schema}.{SCHEMA_VERSION_TABLE} WHERE component = 'queue'"
-    ).fetchone()
-    return 0 if row is None else int(row["version"])
 
 
 def _require_delete_journal_mode(
@@ -165,7 +151,7 @@ def _save_queue_transaction_fenced(
             conn.execute("ATTACH DATABASE ? AS queue_guard", (str(queue_path),))
             queue_schema = "queue_guard"
 
-        queue_version = _qualified_queue_schema_version(conn, queue_schema)
+        queue_version = qualified_schema_version(conn, queue_schema, "queue")
         if queue_version != QUEUE_SCHEMA_VERSION:
             raise RuntimeError(
                 f"Unsupported queue schema version {queue_version}; "

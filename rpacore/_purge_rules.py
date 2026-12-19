@@ -16,12 +16,32 @@ QUEUE_TABLES = (
     "queue_poison_events",
 )
 
+TRANSACTION_TABLES = (
+    "transactions",
+    "steps",
+    "exceptions",
+    "transaction_history",
+    "transaction_metadata",
+    "transaction_artifacts",
+)
+
 # Children before the parent: queue child tables have no ON DELETE CASCADE.
 _QUEUE_DELETE_ORDER = (
     "queue_attempts",
     "queue_admin_events",
     "queue_poison_events",
     "queue_items",
+)
+
+_FINISHED_TRANSACTION_STATUSES = ("successful", "failed")
+
+# ``exceptions`` goes first through its step ids; then these, children first.
+_TRANSACTION_DELETE_ORDER = (
+    "steps",
+    "transaction_history",
+    "transaction_metadata",
+    "transaction_artifacts",
+    "transactions",
 )
 
 
@@ -51,6 +71,93 @@ def queue_candidates(
     return conn.execute(query, params).fetchall()
 
 
+def bound_transaction_plan(
+    conn: sqlite3.Connection,
+    ts: str,
+    qs: str,
+    *,
+    transaction_ids: Iterable[str],
+    batch_item_ids: Iterable[str],
+) -> tuple[tuple[str, ...], int, int]:
+    """Split a batch's bound transactions into deletable and kept transactions.
+
+    Returns ``(deletable, kept_unfinished, kept_referenced)``. A transaction
+    that no longer exists counts nothing; only a successful or failed one is
+    deletable, and only when no queue item outside the batch still names it by
+    ``queue_item_id`` or ``transaction_id``.
+    """
+    ids = tuple(sorted({value for value in transaction_ids if value}))
+    if not ids:
+        return (), 0, 0
+    placeholders = ", ".join("?" for _ in ids)
+    rows = conn.execute(
+        f"SELECT id, status, queue_item_id FROM {ts}.transactions "
+        f"WHERE id IN ({placeholders})",
+        ids,
+    ).fetchall()
+    if not rows:
+        return (), 0, 0
+    finished = tuple(
+        str(row[0]) for row in rows if str(row[1]) in _FINISHED_TRANSACTION_STATUSES
+    )
+    unfinished = len(rows) - len(finished)
+    if not finished:
+        return (), unfinished, 0
+
+    batch = set(batch_item_ids)
+    finished_set = set(finished)
+    item_bindings = tuple(
+        str(row[2]) for row in rows if row[2] and str(row[0]) in finished_set
+    )
+    referenced: set[str] = set()
+
+    # One IN list per statement: the batch exclusion happens in Python.
+    query = (
+        f"SELECT transaction_id, id FROM {qs}.queue_items WHERE "
+        f"transaction_id IN ({', '.join('?' for _ in finished)})"
+    )
+    referenced.update(
+        str(transaction_id)
+        for transaction_id, item_id in conn.execute(query, finished)
+        if str(item_id) not in batch
+    )
+    if item_bindings:
+        query = (
+            f"SELECT DISTINCT t.id, qi.id FROM {ts}.transactions t "
+            f"JOIN {qs}.queue_items qi ON qi.id = t.queue_item_id WHERE "
+            f"t.queue_item_id IN ({', '.join('?' for _ in item_bindings)})"
+        )
+        referenced.update(
+            str(transaction_id)
+            for transaction_id, item_id in conn.execute(query, item_bindings)
+            if str(item_id) not in batch
+        )
+
+    deletable = tuple(tx for tx in finished if tx not in referenced)
+    return deletable, unfinished, len(finished) - len(deletable)
+
+
+def _count_or_delete(
+    conn: sqlite3.Connection,
+    qualified_table: str,
+    where: str,
+    params: Iterable[object],
+    *,
+    count_only: bool,
+) -> int:
+    """Count or delete the rows matching ``where`` with one identical predicate."""
+    if count_only:
+        (count,) = conn.execute(
+            f"SELECT COUNT(*) FROM {qualified_table} WHERE {where}", tuple(params)
+        ).fetchone()
+        return int(count)
+    return int(
+        conn.execute(
+            f"DELETE FROM {qualified_table} WHERE {where}", tuple(params)
+        ).rowcount
+    )
+
+
 def delete_queue_rows(
     conn: sqlite3.Connection,
     qs: str,
@@ -66,14 +173,45 @@ def delete_queue_rows(
     counts: dict[str, int] = {}
     for table in _QUEUE_DELETE_ORDER:
         column = "id" if table == "queue_items" else "item_id"
-        where = f"{column} IN ({placeholders})"
-        if count_only:
-            (count,) = conn.execute(
-                f"SELECT COUNT(*) FROM {qs}.{table} WHERE {where}", ids
-            ).fetchone()
-        else:
-            count = conn.execute(
-                f"DELETE FROM {qs}.{table} WHERE {where}", ids
-            ).rowcount
-        counts[table] = int(count)
+        counts[table] = _count_or_delete(
+            conn,
+            f"{qs}.{table}",
+            f"{column} IN ({placeholders})",
+            ids,
+            count_only=count_only,
+        )
     return counts
+
+
+def delete_transaction_rows(
+    conn: sqlite3.Connection,
+    ts: str,
+    transaction_ids: Iterable[str],
+    *,
+    count_only: bool,
+) -> dict[str, int]:
+    """Delete (or count) one transaction set's child rows then the transactions."""
+    ids = tuple(transaction_ids)
+    if not ids:
+        return {table: 0 for table in TRANSACTION_TABLES}
+    placeholders = ", ".join("?" for _ in ids)
+    counts: dict[str, int] = {}
+    # ``steps`` has no ON DELETE CASCADE, so exceptions go through their step ids.
+    counts["exceptions"] = _count_or_delete(
+        conn,
+        f"{ts}.exceptions",
+        f"step_id IN (SELECT id FROM {ts}.steps "
+        f"WHERE transaction_id IN ({placeholders}))",
+        ids,
+        count_only=count_only,
+    )
+    for table in _TRANSACTION_DELETE_ORDER:
+        column = "id" if table == "transactions" else "transaction_id"
+        counts[table] = _count_or_delete(
+            conn,
+            f"{ts}.{table}",
+            f"{column} IN ({placeholders})",
+            ids,
+            count_only=count_only,
+        )
+    return {table: counts[table] for table in TRANSACTION_TABLES}

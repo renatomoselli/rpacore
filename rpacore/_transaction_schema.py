@@ -426,6 +426,23 @@ def _migrate_transactions_to_v11(conn: sqlite3.Connection) -> None:
     _record_component_schema_version(conn, _TRANSACTION_SCHEMA_COMPONENT, 11)
 
 
+def _migrate_transactions_to_v12(conn: sqlite3.Connection) -> None:
+    """Add durable purge records for transaction retention."""
+    conn.execute("""
+        CREATE TABLE IF NOT EXISTS transaction_purges (
+            sequence        INTEGER PRIMARY KEY AUTOINCREMENT,
+            started_at      TEXT NOT NULL,
+            finished_at     TEXT,
+            finished_before TEXT NOT NULL,
+            statuses        TEXT NOT NULL,
+            operator        TEXT NOT NULL,
+            reason          TEXT NOT NULL,
+            deleted         TEXT NOT NULL
+        )
+    """)
+    _record_component_schema_version(conn, _TRANSACTION_SCHEMA_COMPONENT, 12)
+
+
 def _ensure_schema(conn: sqlite3.Connection) -> bool:
     """Confirm a current transaction schema, or migrate it in one write transaction.
 
@@ -499,6 +516,9 @@ def _ensure_schema(conn: sqlite3.Connection) -> bool:
         if current_version < 11:
             _migrate_transactions_to_v11(conn)
             current_version = 11
+        if current_version < 12:
+            _migrate_transactions_to_v12(conn)
+            current_version = 12
         if current_version != _TRANSACTION_SCHEMA_VERSION:
             raise RuntimeError(
                 "Unsupported transaction schema version "

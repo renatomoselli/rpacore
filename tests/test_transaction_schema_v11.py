@@ -40,6 +40,7 @@ _EXPECTED_TABLES = {
     "transaction_artifacts",
     "transaction_history",
     "transaction_metadata",
+    "transaction_purges",
     "transactions",
 }
 
@@ -84,7 +85,7 @@ def _raw_exception_columns(db_path: str) -> list[tuple]:
         pytest.param("v10", id="EXC-13-v10"),
     ],
 )
-def test_EXC_13_v11_adds_two_exception_columns_and_no_table(tmp_path, source) -> None:
+def test_EXC_13_v11_adds_two_exception_columns(tmp_path, source) -> None:
     db_path = str(tmp_path / "tx.db")
     if source == "v10":
         create_versioned_db(db_path, 10)
@@ -94,7 +95,7 @@ def test_EXC_13_v11_adds_two_exception_columns_and_no_table(tmp_path, source) ->
 
     query_transactions(db_path, readonly=False)
 
-    assert _schema_version(db_path) == 11
+    assert _schema_version(db_path) == 12
     columns = _exception_columns(db_path)
     assert [row[1] for row in columns] == _V10_EXCEPTION_COLUMNS + [
         "original_exception_class",
@@ -105,7 +106,7 @@ def test_EXC_13_v11_adds_two_exception_columns_and_no_table(tmp_path, source) ->
     assert (original[2], original[3], original[4]) == ("TEXT", 1, "''")
     assert (causes[2], causes[3], causes[4]) == ("TEXT", 1, "'[]'")
     if source == "v10":
-        assert _table_names(db_path) == tables_before
+        assert _table_names(db_path) == tables_before | {"transaction_purges"}
     else:
         assert _table_names(db_path) == _EXPECTED_TABLES
 
@@ -117,23 +118,23 @@ def test_EXC_16_future_schema_marker_refuses_all_paths_without_writing(_exc_id, 
     conn = sqlite3.connect(db_path)
     try:
         conn.execute(
-            "UPDATE rpacore_schema_versions SET version = 12 WHERE component = 'transactions'"
+            "UPDATE rpacore_schema_versions SET version = 13 WHERE component = 'transactions'"
         )
         conn.commit()
     finally:
         conn.close()
-    assert _schema_version(db_path) == 12
+    assert _schema_version(db_path) == 13
     file_hash = hashlib.sha256(Path(db_path).read_bytes()).hexdigest()
 
-    with pytest.raises(RuntimeError, match="Unsupported transaction schema version 12"):
+    with pytest.raises(RuntimeError, match="Unsupported transaction schema version 13"):
         save_transaction(Transaction(reference="ref"), db_path)
     assert hashlib.sha256(Path(db_path).read_bytes()).hexdigest() == file_hash
 
-    with pytest.raises(RuntimeError, match="Unsupported transaction schema version 12"):
+    with pytest.raises(RuntimeError, match="Unsupported transaction schema version 13"):
         load_transaction("tx-1", db_path, readonly=False)
     assert hashlib.sha256(Path(db_path).read_bytes()).hexdigest() == file_hash
 
-    with pytest.raises(RuntimeError, match="Unsupported transaction schema version 12"):
+    with pytest.raises(RuntimeError, match="Unsupported transaction schema version 13"):
         load_transaction("tx-1", db_path, readonly=True)
     assert hashlib.sha256(Path(db_path).read_bytes()).hexdigest() == file_hash
 
@@ -280,8 +281,8 @@ def test_EXC_14_v10_migration_preserves_every_row(tmp_path) -> None:
 
     query_transactions(db_path, readonly=False)
 
-    assert _schema_version(db_path) == 11
-    assert _table_names(db_path) == tables_before
+    assert _schema_version(db_path) == 12
+    assert _table_names(db_path) == tables_before | {"transaction_purges"}
     assert _dump_data_tables(db_path) == before
     assert _raw_exception_columns(db_path) == [("", "[]")] * len(before["exceptions"])
 
@@ -303,7 +304,7 @@ def test_EXC_14_earlier_sources_reach_v11(tmp_path, version) -> None:
 
     query_transactions(db_path, readonly=False)
 
-    assert _schema_version(db_path) == 11
+    assert _schema_version(db_path) == 12
 
 
 def test_EXC_14_rich_v9_source_loads_with_empty_classes(tmp_path) -> None:
@@ -315,7 +316,7 @@ def test_EXC_14_rich_v9_source_loads_with_empty_classes(tmp_path) -> None:
 
     query_transactions(db_path, readonly=False)
 
-    assert _schema_version(db_path) == 11
+    assert _schema_version(db_path) == 12
     loaded = load_transaction("exc14-failed", db_path, readonly=True)
     loaded_exceptions = loaded.steps[0].exceptions
     assert [(str(exc), exc.code) for exc in loaded_exceptions] == [
@@ -359,7 +360,7 @@ def test_EXC_15_failed_v11_migration_rolls_back(_exc_id, tmp_path, monkeypatch) 
     monkeypatch.undo()
     query_transactions(db_path, readonly=False)
 
-    assert _schema_version(db_path) == 11
+    assert _schema_version(db_path) == 12
     assert _raw_exception_columns(db_path) == [("", "[]")] * len(before["exceptions"])
     assert load_transaction("exc14-failed", db_path, readonly=True).steps[0].exceptions
 
@@ -370,7 +371,7 @@ def test_EXC_17_v10_inspection_refuses_without_writing(_exc_id, tmp_path, capsys
     transaction_id = create_versioned_db(db_path, 10)
     assert _schema_version(db_path) == 10
     unsupported = (
-        "Unsupported transaction schema version 10; expected 11; "
+        "Unsupported transaction schema version 10; expected 12; "
         "inspection does not migrate databases"
     )
     file_hash = hashlib.sha256(Path(db_path).read_bytes()).hexdigest()

@@ -10,7 +10,7 @@ from rpacore._validation import type_error, value_error
 
 
 SCHEMA_VERSION_TABLE = "rpacore_schema_versions"
-TRANSACTION_SCHEMA_VERSION = 11
+TRANSACTION_SCHEMA_VERSION = 12
 QUEUE_SCHEMA_VERSION = 8
 _SUPPORTED_SCHEMA_COMPONENTS = {
     "transactions": (TRANSACTION_SCHEMA_VERSION, "transaction"),
@@ -90,17 +90,30 @@ def component_schema_version(
     component: str,
 ) -> int:
     """Read a component version without creating or changing schema objects."""
+    return qualified_schema_version(connection, "main", component)
+
+
+def qualified_schema_version(
+    connection: sqlite3.Connection,
+    schema: str,
+    component: str,
+) -> int:
+    """Read a component version from ``main`` or an attached schema.
+
+    Never creates or changes schema objects; a schema without the shared
+    version table reports 0.
+    """
     table_exists = connection.execute(
-        "SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = ?",
+        f"SELECT 1 FROM {schema}.sqlite_master WHERE type = 'table' AND name = ?",
         (SCHEMA_VERSION_TABLE,),
     ).fetchone()
     if table_exists is None:
         return 0
     row = connection.execute(
-        f"SELECT version FROM {SCHEMA_VERSION_TABLE} WHERE component = ?",
+        f"SELECT version FROM {schema}.{SCHEMA_VERSION_TABLE} WHERE component = ?",
         (component,),
     ).fetchone()
-    return 0 if row is None else int(row["version"])
+    return 0 if row is None else int(row[0])
 
 
 def ensure_database_compatibility(connection: sqlite3.Connection) -> None:

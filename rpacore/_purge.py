@@ -1,24 +1,40 @@
 """Storage purge: validate, delete old finished records, keep durable audit.
 
 One batch of at most ``_BATCH_SIZE`` queue items is deleted per write
-transaction. A queue purge that also deletes bound transactions is not part of
-this slice.
+transaction. With a transaction database the batch runs on one connection whose
+main database is the transaction file and which attaches the queue file, so an
+item and its finished bound transaction commit together or not at all.
 """
 
 from __future__ import annotations
 
 import getpass
 import json
+import os
+import sqlite3
 from collections.abc import Iterable, Mapping
 from dataclasses import dataclass
 from datetime import datetime, timezone
 from pathlib import Path
 from types import MappingProxyType
 
+import rpacore.persistence as persistence
 from rpacore._clock import _SYSTEM_CLOCK, _Clock
-from rpacore._purge_rules import QUEUE_TABLES, delete_queue_rows, queue_candidates
+from rpacore._purge_rules import (
+    QUEUE_TABLES,
+    TRANSACTION_TABLES,
+    bound_transaction_plan,
+    delete_queue_rows,
+    delete_transaction_rows,
+    queue_candidates,
+)
 from rpacore._queue_retry import finished_at_text, utc_text
-from rpacore._sqlite import connect_sqlite
+from rpacore._sqlite import (
+    QUEUE_SCHEMA_VERSION,
+    TRANSACTION_SCHEMA_VERSION,
+    connect_sqlite,
+    qualified_schema_version,
+)
 from rpacore._validation import type_error, value_error
 from rpacore.queue import QueueStatus, _admin_reason, _prepare_queue_database
 
@@ -74,82 +90,248 @@ def purge_queue_items(
         raise NotImplementedError("queue purge dry runs are not implemented")
     if vacuum:
         raise NotImplementedError("queue purge VACUUM is not implemented")
-    if transaction_db_path is not None:
-        raise NotImplementedError("queue purge with a transaction database is not implemented")
     reason_text = _admin_reason(reason)
     operator_text = _operator_text(operator)
-    path = Path(db_path).resolve()
-    if not path.is_file():
-        raise FileNotFoundError(f"Queue database not found: {path}")
+    queue_path = Path(db_path).resolve()
+    if not queue_path.is_file():
+        raise FileNotFoundError(f"Queue database not found: {queue_path}")
+    transaction_path: Path | None = None
+    if transaction_db_path is not None:
+        transaction_path = Path(transaction_db_path).resolve()
+        if not transaction_path.is_file():
+            raise FileNotFoundError(
+                f"Transaction database not found: {transaction_path}"
+            )
 
-    _prepare_queue_database(str(path))
-    conn = connect_sqlite(str(path), field="queue.db_path")
+    _prepare_queue_database(str(queue_path))
+    if transaction_path is not None:
+        transaction_conn = persistence._connect(str(transaction_path))
+        try:
+            persistence._ensure_schema(transaction_conn)
+        finally:
+            transaction_conn.close()
+
+    same_file = False
+    if transaction_path is not None:
+        try:
+            same_file = os.path.samefile(queue_path, transaction_path)
+        except OSError:
+            same_file = transaction_path == queue_path
+    if transaction_path is not None:
+        conn = persistence._connect(str(transaction_path))
+        queue_schema = "main"
+        if not same_file:
+            conn.execute(
+                "ATTACH DATABASE ? AS queue_store", (str(queue_path),)
+            )
+            queue_schema = "queue_store"
+    else:
+        conn = connect_sqlite(str(queue_path), field="queue.db_path")
+        queue_schema = "main"
     try:
         cutoff_text = finished_at_text(cutoff)
         assert cutoff_text is not None
+        _require_current_components(
+            conn,
+            queue_schema=queue_schema,
+            has_transaction_file=transaction_path is not None,
+        )
+        if transaction_path is not None:
+            _require_delete_journal(conn, "main")
         started_at = utc_text(_clock.now_utc())
         conn.execute("BEGIN IMMEDIATE")
         try:
-            cursor = conn.execute(
-                "INSERT INTO queue_purges "
-                "(started_at, finished_at, finished_before, statuses, operator, reason, deleted) "
-                "VALUES (?, NULL, ?, ?, ?, ?, ?)",
-                (
-                    started_at,
-                    cutoff_text,
-                    json.dumps(list(selected), sort_keys=True),
-                    operator_text,
-                    reason_text,
-                    json.dumps({table: 0 for table in QUEUE_TABLES}, sort_keys=True),
-                ),
+            queue_purge_id = _insert_purge_record(
+                conn,
+                f"{queue_schema}.queue_purges",
+                started_at=started_at,
+                cutoff_text=cutoff_text,
+                selected=selected,
+                operator_text=operator_text,
+                reason_text=reason_text,
+                tables=QUEUE_TABLES,
             )
-            purge_id = cursor.lastrowid
-            assert purge_id is not None
+            transaction_purge_id: int | None = None
+            if transaction_path is not None:
+                transaction_purge_id = _insert_purge_record(
+                    conn,
+                    "main.transaction_purges",
+                    started_at=started_at,
+                    cutoff_text=cutoff_text,
+                    selected=selected,
+                    operator_text=operator_text,
+                    reason_text=reason_text,
+                    tables=TRANSACTION_TABLES,
+                )
             rows = queue_candidates(
                 conn,
-                "main",
+                queue_schema,
                 statuses=selected,
                 cutoff_text=cutoff_text,
                 after=None,
                 limit=_BATCH_SIZE,
             )
             deleted = delete_queue_rows(
-                conn, "main", (row["id"] for row in rows), count_only=False
+                conn, queue_schema, (row["id"] for row in rows), count_only=False
             )
+            transaction_deleted = {table: 0 for table in TRANSACTION_TABLES}
+            kept_unverified = 0
+            kept_unfinished = 0
+            kept_referenced = 0
             if rows:
-                conn.execute(
-                    "UPDATE queue_purges SET deleted = ? WHERE sequence = ?",
-                    (json.dumps(deleted, sort_keys=True), purge_id),
+                bound_ids = [
+                    str(row["transaction_id"])
+                    for row in rows
+                    if row["transaction_id"]
+                ]
+                if transaction_path is None:
+                    kept_unverified = len(set(bound_ids))
+                else:
+                    deletable, kept_unfinished, kept_referenced = (
+                        bound_transaction_plan(
+                            conn,
+                            "main",
+                            queue_schema,
+                            transaction_ids=bound_ids,
+                            batch_item_ids=(row["id"] for row in rows),
+                        )
+                    )
+                    if deletable:
+                        transaction_deleted = delete_transaction_rows(
+                            conn, "main", deletable, count_only=False
+                        )
+            _update_purge_record(conn, f"{queue_schema}.queue_purges", queue_purge_id, deleted)
+            if transaction_purge_id is not None:
+                _update_purge_record(
+                    conn,
+                    "main.transaction_purges",
+                    transaction_purge_id,
+                    transaction_deleted,
                 )
             conn.execute("COMMIT")
         except Exception:
             if conn.in_transaction:
                 conn.execute("ROLLBACK")
             raise
-        conn.execute(
-            "UPDATE queue_purges SET finished_at = ? WHERE sequence = ?",
-            (utc_text(_clock.now_utc()), purge_id),
+        finished_at = utc_text(_clock.now_utc())
+        _finish_purge_record(
+            conn, f"{queue_schema}.queue_purges", queue_purge_id, finished_at
         )
-        conn.commit()
-        free_bytes = _free_bytes(conn)
+        if transaction_purge_id is not None:
+            _finish_purge_record(
+                conn, "main.transaction_purges", transaction_purge_id, finished_at
+            )
+        conn.execute("COMMIT")
+        queue_free_bytes = _free_bytes(conn, queue_schema)
+        transaction_free_bytes = (
+            _free_bytes(conn, "main") if transaction_path is not None else 0
+        )
     finally:
         conn.close()
 
+    databases = [
+        PurgedDatabase(
+            component="queue",
+            deleted=MappingProxyType(dict(deleted)),
+            purge_id=queue_purge_id,
+            free_bytes=queue_free_bytes,
+        )
+    ]
+    if transaction_purge_id is not None:
+        databases.append(
+            PurgedDatabase(
+                component="transactions",
+                deleted=MappingProxyType(dict(transaction_deleted)),
+                purge_id=transaction_purge_id,
+                free_bytes=transaction_free_bytes,
+            )
+        )
     return PurgeResult(
         dry_run=False,
         finished_before=cutoff,
         statuses=selected,
-        databases=(
-            PurgedDatabase(
-                component="queue",
-                deleted=MappingProxyType(dict(deleted)),
-                purge_id=purge_id,
-                free_bytes=free_bytes,
-            ),
+        databases=tuple(databases),
+        kept_referenced=kept_referenced,
+        kept_unverified=kept_unverified,
+        kept_unfinished=kept_unfinished,
+    )
+
+
+def _require_current_components(
+    conn: sqlite3.Connection,
+    *,
+    queue_schema: str,
+    has_transaction_file: bool,
+) -> None:
+    queue_version = qualified_schema_version(conn, queue_schema, "queue")
+    if queue_version != QUEUE_SCHEMA_VERSION:
+        raise RuntimeError(
+            f"Unsupported queue schema version {queue_version}; "
+            f"expected {QUEUE_SCHEMA_VERSION}"
+        )
+    if has_transaction_file:
+        transaction_version = qualified_schema_version(conn, "main", "transactions")
+        if transaction_version != TRANSACTION_SCHEMA_VERSION:
+            raise RuntimeError(
+                f"Unsupported transaction schema version {transaction_version}; "
+                f"expected {TRANSACTION_SCHEMA_VERSION}"
+            )
+
+
+def _require_delete_journal(conn: sqlite3.Connection, schema: str) -> None:
+    journal_mode = str(
+        conn.execute(f"PRAGMA {schema}.journal_mode").fetchone()[0]
+    ).lower()
+    if journal_mode != "delete":
+        raise RuntimeError(
+            f"Purge across files requires a rollback journal; got {journal_mode!r}"
+        )
+
+
+def _insert_purge_record(
+    conn: sqlite3.Connection,
+    table: str,
+    *,
+    started_at: str,
+    cutoff_text: str,
+    selected: tuple[str, ...],
+    operator_text: str,
+    reason_text: str,
+    tables: tuple[str, ...],
+) -> int:
+    cursor = conn.execute(
+        f"INSERT INTO {table} "
+        "(started_at, finished_at, finished_before, statuses, operator, reason, deleted) "
+        "VALUES (?, NULL, ?, ?, ?, ?, ?)",
+        (
+            started_at,
+            cutoff_text,
+            json.dumps(list(selected), sort_keys=True),
+            operator_text,
+            reason_text,
+            json.dumps({name: 0 for name in tables}, sort_keys=True),
         ),
-        kept_referenced=0,
-        kept_unverified=0,
-        kept_unfinished=0,
+    )
+    purge_id = cursor.lastrowid
+    assert purge_id is not None
+    return int(purge_id)
+
+
+def _update_purge_record(
+    conn: sqlite3.Connection, table: str, purge_id: int, deleted: Mapping[str, int]
+) -> None:
+    conn.execute(
+        f"UPDATE {table} SET deleted = ? WHERE sequence = ?",
+        (json.dumps(dict(deleted), sort_keys=True), purge_id),
+    )
+
+
+def _finish_purge_record(
+    conn: sqlite3.Connection, table: str, purge_id: int, finished_at: str
+) -> None:
+    conn.execute(
+        f"UPDATE {table} SET finished_at = ? WHERE sequence = ?",
+        (finished_at, purge_id),
     )
 
 
@@ -191,7 +373,9 @@ def _operator_text(operator: str | None) -> str:
         return ""
 
 
-def _free_bytes(conn) -> int:
-    freelist_count = int(conn.execute("PRAGMA freelist_count").fetchone()[0])
-    page_size = int(conn.execute("PRAGMA page_size").fetchone()[0])
+def _free_bytes(conn: sqlite3.Connection, schema: str = "main") -> int:
+    freelist_count = int(
+        conn.execute(f"PRAGMA {schema}.freelist_count").fetchone()[0]
+    )
+    page_size = int(conn.execute(f"PRAGMA {schema}.page_size").fetchone()[0])
     return freelist_count * page_size
