@@ -5,6 +5,7 @@ from __future__ import annotations
 import hashlib
 import re
 from dataclasses import dataclass
+from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
 
@@ -116,3 +117,13 @@ def value_error(key: str, expected: str, value: object) -> ValueError:
     return ValueError(
         f"{key} expected {expected}; got {type(value).__name__} value={value!r}"
     )
+
+
+def parse_aware_timestamp(value: str | None) -> datetime | None:
+    """Parse an ISO-8601 timestamp that carries an offset, normalized to UTC."""
+    if value is None:
+        return None
+    result = datetime.fromisoformat(value)
+    if result.tzinfo is None or result.utcoffset() is None:
+        raise ValueError("timestamp requires an offset")
+    return result.astimezone(timezone.utc)

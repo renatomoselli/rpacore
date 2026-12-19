@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import argparse
 import json
+import math
 
 from rpacore._queue_cli import (
     CLI_QUEUE_FORMAT_VERSION,
@@ -14,38 +15,104 @@ from rpacore._queue_cli import (
     _select_queue_storage,
     _write_output,
 )
+from rpacore._queue_retry import checked_priority
+from rpacore._validation import parse_aware_timestamp
 from rpacore.queue import QueueItem, SqliteQueue
 
 _ADD_COMMAND = "queue:add"
 
 
+def _strict_json(text: str) -> object:
+    """Parse JSON refusing repeated keys, NaN/Infinity constants and non-finite floats."""
+
+    def object_pairs(pairs: list[tuple[str, object]]) -> dict[str, object]:
+        result: dict[str, object] = {}
+        for key, value in pairs:
+            if key in result:
+                raise ValueError(f"repeated key: {key}")
+            result[key] = value
+        return result
+
+    def constant(name: str) -> object:
+        raise ValueError(f"non-standard constant: {name}")
+
+    def finite_float(number: str) -> float:
+        value = float(number)
+        if not math.isfinite(value):
+            raise ValueError(f"non-finite number: {number}")
+        return value
+
+    return json.loads(
+        text,
+        object_pairs_hook=object_pairs,
+        parse_constant=constant,
+        parse_float=finite_float,
+    )
+
+
 def _add_queue_items(args: argparse.Namespace) -> int:
     """Add one item from the options and print the added record."""
-    # shortcut: these options are parsed now and wired in S2/S6/S7; refuse them
+    # Argument shape first: refuse before reading a file or selecting storage.
+    if args.from_file is not None:
+        if args.reference is not None:
+            _print_error("queue add accepts either --from-file or --reference, not both")
+            return USAGE_ERROR
+        for option, given in (
+            ("--payload-json", args.payload_json is not None),
+            ("--priority", args.priority is not None),
+            ("--deadline", args.deadline is not None),
+        ):
+            if given:
+                _print_error(f"{option} cannot be used with --from-file")
+                return USAGE_ERROR
+    elif args.reference is None:
+        _print_error("queue add requires --reference or --from-file")
+        return USAGE_ERROR
+
+    # shortcut: these options are parsed now and wired in S6/S7; refuse them
     # until then so no option is silently ignored.
-    for option, given in (
-        ("--from-file", args.from_file is not None),
-        ("--deadline", args.deadline is not None),
-        ("--once", args.once),
-        ("--create", args.create),
-    ):
+    for option, given in (("--once", args.once), ("--create", args.create)):
         if given:
             _print_error(f"{option} is not supported yet")
             return USAGE_ERROR
-    if args.reference is None:
-        _print_error("queue add requires --reference")
+    # shortcut: the file path is implemented in S3.
+    if args.from_file is not None:
+        _print_error("--from-file is not supported yet")
+        return USAGE_ERROR
+
+    # Single-item values: every refusal names its option and never its value.
+    reference = args.reference
+    if not isinstance(reference, str) or not reference.strip():
+        _print_error("Invalid --reference: use a non-blank reference")
+        return USAGE_ERROR
+
+    payload: dict[str, object] = {}
+    if args.payload_json is not None:
+        try:
+            decoded = _strict_json(args.payload_json)
+        except (ValueError, RecursionError):
+            _print_error("Invalid --payload-json: use a strict JSON object")
+            return USAGE_ERROR
+        if not isinstance(decoded, dict):
+            _print_error("Invalid --payload-json: use a JSON object")
+            return USAGE_ERROR
+        payload = decoded
+
+    try:
+        priority = checked_priority(0 if args.priority is None else int(args.priority))
+    except (TypeError, ValueError):
+        _print_error("Invalid --priority: use an integer from -100 to 100")
         return USAGE_ERROR
 
     try:
-        payload = {} if args.payload_json is None else json.loads(args.payload_json)
-    except (json.JSONDecodeError, RecursionError):
-        _print_error("Invalid --payload-json: use a JSON object")
-        return USAGE_ERROR
-    if not isinstance(payload, dict):
-        _print_error("Invalid --payload-json: use a JSON object")
+        deadline = parse_aware_timestamp(args.deadline)
+    except (TypeError, ValueError, OverflowError):
+        _print_error("Invalid --deadline: use an ISO-8601 timestamp with an offset or Z")
         return USAGE_ERROR
 
-    item = QueueItem(reference=args.reference, payload=payload, priority=args.priority)
+    item = QueueItem(
+        reference=reference, payload=payload, priority=priority, deadline=deadline,
+    )
 
     db_path = _select_queue_storage(args)
     if db_path is None:

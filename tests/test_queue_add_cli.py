@@ -1,11 +1,13 @@
-"""``rpacore queue add`` single-item path (QOP-01, QOP-03, QOP-16)."""
+"""``rpacore queue add`` single-item path (QOP-01, QOP-02, QOP-03, QOP-09, QOP-10, QOP-16)."""
 
 from __future__ import annotations
 
 import json
+from datetime import datetime, timezone
 
 import pytest
 
+import rpacore._queue_add_cli as queue_add_cli
 from rpacore import QueueItem, SqliteQueue
 from rpacore.cli import main
 
@@ -15,6 +17,19 @@ def db_path(tmp_path):
     path = tmp_path / "queue.db"
     SqliteQueue({"db_path": str(path)})
     return path
+
+
+@pytest.fixture
+def storage_selections(monkeypatch):
+    """Record storage selection; returning None makes the command exit 1 if it runs."""
+    calls = []
+
+    def select(args):
+        calls.append(args)
+        return None
+
+    monkeypatch.setattr(queue_add_cli, "_select_queue_storage", select)
+    return calls
 
 
 def _stored(db_path) -> list[QueueItem]:
@@ -117,15 +132,7 @@ def test_qop_16_selection_failure_is_bounded(tmp_path, monkeypatch, capsys) -> N
     assert not (tmp_path / "queue.db").exists()
 
 
-@pytest.mark.parametrize(
-    "option",
-    [
-        ["--from-file", "items.jsonl"],
-        ["--deadline", "2026-01-01T00:00:00Z"],
-        ["--once"],
-        ["--create"],
-    ],
-)
+@pytest.mark.parametrize("option", [["--once"], ["--create"]])
 def test_unwired_options_are_refused(db_path, capsys, option) -> None:
     assert main([
         "queue", "add", "--reference", "R", "--db", str(db_path), *option,
@@ -135,6 +142,133 @@ def test_unwired_options_are_refused(db_path, capsys, option) -> None:
     assert result.out == ""
     assert option[0] in result.err
     assert _stored(db_path) == []
+
+
+def test_from_file_is_still_unsupported(db_path, capsys) -> None:
+    assert main(["queue", "add", "--from-file", "items.jsonl", "--db", str(db_path)]) == 2
+    result = capsys.readouterr()
+
+    assert result.out == ""
+    assert "--from-file" in result.err
+    assert _stored(db_path) == []
+
+
+@pytest.mark.parametrize("priority", [-100, 100])
+def test_qop_02_priority_boundaries_are_accepted(db_path, capsys, priority) -> None:
+    assert main([
+        "queue", "add", "--reference", "R", "--priority", str(priority), "--db", str(db_path),
+    ]) == 0
+    capsys.readouterr()
+
+    [item] = _stored(db_path)
+    assert item.priority == priority
+
+
+def test_qop_01_nested_payload_is_stored_unchanged(db_path, capsys) -> None:
+    payload = {"outer": {"inner": [1, 2, {"a": True}]}, "text": "value"}
+
+    assert main([
+        "queue", "add", "--reference", "R",
+        "--payload-json", json.dumps(payload), "--db", str(db_path),
+    ]) == 0
+    capsys.readouterr()
+
+    [item] = _stored(db_path)
+    assert item.payload == payload
+
+
+def test_qop_10_deeply_nested_payload_is_refused(
+    tmp_path, capsys, storage_selections
+) -> None:
+    nested = "[" * 100_000 + "]" * 100_000
+
+    assert main([
+        "queue", "add", "--reference", "R",
+        "--payload-json", nested, "--db", str(tmp_path / "queue.db"),
+    ]) == 2
+    result = capsys.readouterr()
+
+    assert result.out == ""
+    assert "--payload-json" in result.err
+    assert storage_selections == []
+    assert not (tmp_path / "queue.db").exists()
+
+
+@pytest.mark.parametrize(
+    ("deadline", "expected"),
+    [
+        ("2026-01-01T05:00:00+02:00", datetime(2026, 1, 1, 3, tzinfo=timezone.utc)),
+        ("2026-01-01T00:00:00Z", datetime(2026, 1, 1, tzinfo=timezone.utc)),
+    ],
+)
+def test_qop_02_priority_and_deadline_are_stored(db_path, capsys, deadline, expected) -> None:
+    assert main([
+        "queue", "add", "--reference", "CASE-2",
+        "--priority", "5", "--deadline", deadline, "--db", str(db_path),
+    ]) == 0
+    capsys.readouterr()
+
+    [item] = _stored(db_path)
+    assert item.priority == 5
+    assert item.deadline == expected
+    assert item.payload == {}
+
+
+@pytest.mark.parametrize(
+    ("options", "named"),
+    [
+        (["--from-file", "items.jsonl", "--reference", "R"], "--from-file"),
+        ([], "--reference"),
+        (["--from-file", "items.jsonl", "--payload-json", "{}"], "--payload-json"),
+        (["--from-file", "items.jsonl", "--priority", "5"], "--priority"),
+        (["--from-file", "items.jsonl", "--deadline", "2026-01-01T00:00:00Z"], "--deadline"),
+    ],
+)
+def test_qop_09_argument_shape_is_refused_before_selection(
+    tmp_path, capsys, storage_selections, options, named
+) -> None:
+    assert main(["queue", "add", *options, "--db", str(tmp_path / "queue.db")]) == 2
+    result = capsys.readouterr()
+
+    assert result.out == ""
+    assert named in result.err
+    assert storage_selections == []
+    assert not (tmp_path / "queue.db").exists()
+
+
+@pytest.mark.parametrize(
+    ("options", "named", "offending"),
+    [
+        (["--reference", ""], "--reference", None),
+        (["--reference", "   "], "--reference", None),
+        (["--reference", "R", "--payload-json", '{"a": 1, "a": 2}'], "--payload-json", '{"a": 1, "a": 2}'),
+        (["--reference", "R", "--payload-json", '{"outer": {"a": 1, "a": "private-marker"}}'], "--payload-json", "private-marker"),
+        (["--reference", "R", "--payload-json", '{"a": NaN, "b": "private-marker"}'], "--payload-json", "private-marker"),
+        (["--reference", "R", "--payload-json", '{"a": Infinity, "b": "private-marker"}'], "--payload-json", "private-marker"),
+        (["--reference", "R", "--payload-json", '{"a": -Infinity}'], "--payload-json", "Infinity"),
+        (["--reference", "R", "--payload-json", '{"a": 1e400, "b": "private-marker"}'], "--payload-json", "private-marker"),
+        (["--reference", "R", "--payload-json", '{"a": "private-marker"'], "--payload-json", "private-marker"),
+        (["--reference", "R", "--payload-json", '["private-marker"]'], "--payload-json", "private-marker"),
+        (["--reference", "R", "--priority", "101"], "--priority", "101"),
+        (["--reference", "R", "--priority", "-101"], "--priority", "-101"),
+        (["--reference", "R", "--priority", "private-marker"], "--priority", "private-marker"),
+        (["--reference", "R", "--deadline", "2026-01-01T00:00:00"], "--deadline", "2026-01-01T00:00:00"),
+        (["--reference", "R", "--deadline", "0001-01-01T00:00:00+01:00"], "--deadline", "0001-01-01T00:00:00+01:00"),
+        (["--reference", "R", "--deadline", "private-marker"], "--deadline", "private-marker"),
+    ],
+)
+def test_qop_10_invalid_value_is_refused_without_echo(
+    tmp_path, capsys, storage_selections, options, named, offending
+) -> None:
+    assert main(["queue", "add", *options, "--db", str(tmp_path / "queue.db")]) == 2
+    result = capsys.readouterr()
+
+    assert result.out == ""
+    assert named in result.err
+    if offending is not None:
+        assert offending not in result.err
+    assert storage_selections == []
+    assert not (tmp_path / "queue.db").exists()
 
 
 def test_qop_16_config_without_project(tmp_path, monkeypatch, capsys) -> None:

@@ -12,6 +12,7 @@ from datetime import datetime, timezone
 
 from rpacore import __version__
 from rpacore._json_state import validate_json_safe
+from rpacore._validation import parse_aware_timestamp
 from rpacore.exceptions import BusinessException, _exception_class_lines
 from rpacore.manifest import load_project_manifest
 from rpacore.persistence import TransactionPage, load_transaction, query_transactions
@@ -37,7 +38,7 @@ def _inspect_transactions(args: argparse.Namespace) -> int:
         try:
             statuses = [Status(value) for value in args.status]
             filter_error = "Invalid --since/--until: use aware ISO-8601 timestamps in chronological order"
-            since, until = _aware_timestamp(args.since), _aware_timestamp(args.until)
+            since, until = parse_aware_timestamp(args.since), parse_aware_timestamp(args.until)
             if since is not None and until is not None and since > until:
                 raise ValueError("since must be earlier than or equal to until")
             filter_error = "Invalid --metadata/--run-id: use unique metadata keys and JSON-safe KEY=JSON values"
@@ -311,15 +312,6 @@ def _outcome(transaction: Transaction) -> dict[str, str]:
         "retry_disposition": str(transaction.retry_disposition),
         "failure_code": transaction.failure_code,
     }
-
-
-def _aware_timestamp(value: str | None) -> datetime | None:
-    if value is None:
-        return None
-    result = datetime.fromisoformat(value)
-    if result.tzinfo is None or result.utcoffset() is None:
-        raise ValueError("timestamp requires an offset")
-    return result.astimezone(timezone.utc)
 
 
 def _metadata_filters(values: list[str], run_ids: list[str]) -> dict[str, object]:

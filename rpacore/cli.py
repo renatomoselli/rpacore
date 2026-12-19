@@ -140,7 +140,7 @@ def build_parser() -> argparse.ArgumentParser:
     )
     add_parser.add_argument("--from-file", dest="from_file", help="JSON-lines file of items.")
     add_parser.add_argument(
-        "--priority", type=int, default=0, help="Claim priority from -100 to 100. Defaults to 0."
+        "--priority", help="Claim priority from -100 to 100. Defaults to 0."
     )
     add_parser.add_argument("--deadline", help="ISO-8601 deadline with offset or Z.")
     add_parser.add_argument("--once", action="store_true", help="Skip references already queued.")
