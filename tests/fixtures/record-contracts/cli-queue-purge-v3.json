@@ -1,0 +1,45 @@
+{
+  "schema_version": 3,
+  "command": "queue:purge",
+  "dry_run": false,
+  "finished_before": "2026-11-19T12:00:00.000000+00:00",
+  "statuses": [
+    "failed",
+    "successful"
+  ],
+  "databases": [
+    {
+      "component": "queue",
+      "deleted": {
+        "queue_admin_events": 1,
+        "queue_attempts": 2,
+        "queue_items": 1,
+        "queue_poison_events": 0
+      },
+      "purge_id": 1,
+      "free_bytes": 4096,
+      "vacuumed": false,
+      "vacuum_error": null
+    },
+    {
+      "component": "transactions",
+      "deleted": {
+        "exceptions": 1,
+        "steps": 1,
+        "transaction_artifacts": 0,
+        "transaction_history": 2,
+        "transaction_metadata": 1,
+        "transactions": 1
+      },
+      "purge_id": 2,
+      "free_bytes": 8192,
+      "vacuumed": false,
+      "vacuum_error": null
+    }
+  ],
+  "kept": {
+    "referenced": 1,
+    "unverified": 0,
+    "unfinished": 1
+  }
+}

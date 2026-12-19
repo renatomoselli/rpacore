@@ -22,6 +22,7 @@ from rpacore._queue_cli import (
     _select_queue_storage,
     _write_output,
 )
+from rpacore._queue_retry import utc_text
 from rpacore._transaction_cli import (
     CLI_TRANSACTION_SCHEMA_VERSION,
     _transaction_db_path,
@@ -80,14 +81,12 @@ def _queue_purge_command(args: argparse.Namespace) -> int:
         )
         return EXECUTION_ERROR
 
-    _write_output(
+    return _write_purge_result(
+        result,
         as_json=args.json,
-        envelope=_purge_projection(
-            result, command="queue:purge", schema_version=CLI_QUEUE_FORMAT_VERSION
-        ),
-        lines=_purge_lines(result),
+        command="queue:purge",
+        schema_version=CLI_QUEUE_FORMAT_VERSION,
     )
-    return SUCCESS
 
 
 def _transaction_purge_command(args: argparse.Namespace) -> int:
@@ -125,16 +124,12 @@ def _transaction_purge_command(args: argparse.Namespace) -> int:
         )
         return EXECUTION_ERROR
 
-    _write_output(
+    return _write_purge_result(
+        result,
         as_json=args.json,
-        envelope=_purge_projection(
-            result,
-            command="transaction:purge",
-            schema_version=CLI_TRANSACTION_SCHEMA_VERSION,
-        ),
-        lines=_purge_lines(result),
+        command="transaction:purge",
+        schema_version=CLI_TRANSACTION_SCHEMA_VERSION,
     )
-    return SUCCESS
 
 
 def _validated_purge_options(
@@ -304,6 +299,32 @@ def _parse_older_than(text: str) -> timedelta:
     return timedelta(hours=amount)
 
 
+def _write_purge_result(
+    result: PurgeResult, *, as_json: bool, command: str, schema_version: int
+) -> int:
+    """Print one purge result; a failed VACUUM is reported after it as exit 1."""
+    _write_output(
+        as_json=as_json,
+        envelope=_purge_projection(
+            result, command=command, schema_version=schema_version
+        ),
+        lines=_purge_lines(result),
+    )
+    failures = [
+        f"{database.component} ({database.vacuum_error})"
+        for database in result.databases
+        if database.vacuum_error is not None
+    ]
+    if failures:
+        _print_error(
+            "Purge finished, but VACUUM failed for "
+            + ", ".join(failures)
+            + "; the purge is committed"
+        )
+        return EXECUTION_ERROR
+    return SUCCESS
+
+
 def _purge_projection(
     result: PurgeResult, *, command: str, schema_version: int
 ) -> dict[str, object]:
@@ -311,8 +332,8 @@ def _purge_projection(
         "schema_version": schema_version,
         "command": command,
         "dry_run": result.dry_run,
-        "finished_before": result.finished_before.isoformat(timespec="microseconds"),
-        "statuses": list(result.statuses),
+        "finished_before": utc_text(result.finished_before),
+        "statuses": sorted(result.statuses),
         "databases": [
             {
                 "component": database.component,

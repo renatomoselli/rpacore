@@ -8,15 +8,18 @@ import logging
 import sqlite3
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
-from types import SimpleNamespace
+from types import MappingProxyType, SimpleNamespace
 
 import pytest
 
+import rpacore._purge_cli as purge_cli
 import rpacore._queue_stats as queue_stats
 import rpacore.cli as cli_module
 import rpacore._transaction_cli as transaction_cli
 from rpacore import (
     ExecutionTransition,
+    PurgedDatabase,
+    PurgeResult,
     QueueItem,
     QueueStatus,
     SqliteQueue,
@@ -311,6 +314,113 @@ def test_queue_stats_v3_fixture_matches_live_output(
     payload["pending"]["oldest_age_seconds"] = "fixture-age"
     payload["in_progress"]["oldest_age_seconds"] = "fixture-age"
     assert payload == _json_fixture("cli-queue-stats-v3.json")
+
+
+def _purge_result(
+    *,
+    dry_run: bool,
+    statuses: tuple[str, ...],
+    databases: tuple[PurgedDatabase, ...],
+    kept: tuple[int, int, int],
+) -> PurgeResult:
+    return PurgeResult(
+        dry_run=dry_run,
+        finished_before=datetime(2026, 11, 19, 12, tzinfo=timezone.utc),
+        statuses=statuses,
+        databases=databases,
+        kept_referenced=kept[0],
+        kept_unverified=kept[1],
+        kept_unfinished=kept[2],
+    )
+
+
+def test_queue_purge_v3_fixture_matches_live_output(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    db_path = tmp_path / "queue.db"
+    db_path.write_bytes(b"")
+    result = _purge_result(
+        dry_run=False,
+        statuses=("successful", "failed"),
+        databases=(
+            PurgedDatabase(
+                component="queue",
+                deleted=MappingProxyType({
+                    "queue_items": 1,
+                    "queue_attempts": 2,
+                    "queue_admin_events": 1,
+                    "queue_poison_events": 0,
+                }),
+                purge_id=1,
+                free_bytes=4096,
+            ),
+            PurgedDatabase(
+                component="transactions",
+                deleted=MappingProxyType({
+                    "transactions": 1,
+                    "steps": 1,
+                    "exceptions": 1,
+                    "transaction_history": 2,
+                    "transaction_metadata": 1,
+                    "transaction_artifacts": 0,
+                }),
+                purge_id=2,
+                free_bytes=8192,
+            ),
+        ),
+        kept=(1, 0, 1),
+    )
+    monkeypatch.setattr(purge_cli, "purge_queue_items", lambda *args, **kwargs: result)
+
+    assert cli_module.main([
+        "queue", "purge", "--older-than", "1d", "--confirm", "--reason", "retention",
+        "--db", str(db_path), "--json",
+    ]) == 0
+
+    output = capsys.readouterr()
+    assert not output.err
+    fixture = _json_fixture("cli-queue-purge-v3.json")
+    assert json.loads(output.out) == fixture
+    assert output.out.strip() == json.dumps(fixture, sort_keys=True, separators=(",", ":"))
+
+
+def test_transaction_purge_v4_fixture_matches_live_output(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    db_path = tmp_path / "transactions.db"
+    db_path.write_bytes(b"")
+    result = _purge_result(
+        dry_run=True,
+        statuses=("successful",),
+        databases=(
+            PurgedDatabase(
+                component="transactions",
+                deleted=MappingProxyType({
+                    "transactions": 1,
+                    "steps": 1,
+                    "exceptions": 0,
+                    "transaction_history": 2,
+                    "transaction_metadata": 1,
+                    "transaction_artifacts": 1,
+                }),
+                purge_id=None,
+                free_bytes=0,
+            ),
+        ),
+        kept=(2, 1, 0),
+    )
+    monkeypatch.setattr(purge_cli, "purge_transactions", lambda *args, **kwargs: result)
+
+    assert cli_module.main([
+        "transaction", "purge", "--older-than", "1d", "--dry-run",
+        "--status", "successful", "--db", str(db_path), "--no-queue", "--json",
+    ]) == 0
+
+    output = capsys.readouterr()
+    assert not output.err
+    fixture = _json_fixture("cli-transaction-purge-v4.json")
+    assert json.loads(output.out) == fixture
+    assert output.out.strip() == json.dumps(fixture, sort_keys=True, separators=(",", ":"))
 
 
 def test_report_v4_complete_and_incomplete_fixtures_match_live_output() -> None:

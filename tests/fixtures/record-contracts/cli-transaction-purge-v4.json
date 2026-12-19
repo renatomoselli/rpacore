@@ -1,0 +1,31 @@
+{
+  "schema_version": 4,
+  "command": "transaction:purge",
+  "dry_run": true,
+  "finished_before": "2026-11-19T12:00:00.000000+00:00",
+  "statuses": [
+    "successful"
+  ],
+  "databases": [
+    {
+      "component": "transactions",
+      "deleted": {
+        "exceptions": 0,
+        "steps": 1,
+        "transaction_artifacts": 1,
+        "transaction_history": 2,
+        "transaction_metadata": 1,
+        "transactions": 1
+      },
+      "purge_id": null,
+      "free_bytes": 0,
+      "vacuumed": false,
+      "vacuum_error": null
+    }
+  ],
+  "kept": {
+    "referenced": 2,
+    "unverified": 1,
+    "unfinished": 0
+  }
+}
