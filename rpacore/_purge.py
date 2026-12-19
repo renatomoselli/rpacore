@@ -1,9 +1,15 @@
 """Storage purge: validate, delete old finished records, keep durable audit.
 
-One batch of at most ``_BATCH_SIZE`` queue items is deleted per write
-transaction. With a transaction database the batch runs on one connection whose
-main database is the transaction file and which attaches the queue file, so an
-item and its finished bound transaction commit together or not at all.
+A real run deletes in short write transactions: at most ``_BATCH_SIZE`` queue
+items, or ``_BATCH_SIZE`` transactions, per batch, with eligibility read again
+inside each batch and a pause without the write lock between batches. With a
+transaction database a queue purge runs on one connection whose main database
+is the transaction file and which attaches the queue file, so an item and its
+finished bound transaction commit together or not at all.
+
+A dry run walks the same candidates through the same batch classes on
+read-only connections, counting instead of deleting, so both runs apply one
+set of eligibility and reference rules.
 """
 
 from __future__ import annotations
@@ -12,16 +18,18 @@ import getpass
 import json
 import os
 import sqlite3
-from collections.abc import Iterable, Iterator, Mapping
-from contextlib import contextmanager
+from collections.abc import Callable, Iterable, Iterator, Mapping, Sequence
+from contextlib import closing, contextmanager
 from dataclasses import dataclass
 from datetime import datetime, timezone
 from pathlib import Path
 from types import MappingProxyType
+from typing import NamedTuple
 
 import rpacore.persistence as persistence
 from rpacore._clock import _SYSTEM_CLOCK, _Clock
 from rpacore._purge_rules import (
+    FINISHED_STATUSES,
     QUEUE_TABLES,
     TRANSACTION_TABLES,
     bound_transaction_plan,
@@ -33,7 +41,7 @@ from rpacore._purge_rules import (
     transaction_finish_time,
 )
 from rpacore._queue_read import open_readonly_queue
-from rpacore._queue_retry import finished_at_text, utc_text
+from rpacore._queue_retry import utc_text
 from rpacore._sqlite import (
     QUEUE_SCHEMA_VERSION,
     TRANSACTION_SCHEMA_VERSION,
@@ -41,20 +49,579 @@ from rpacore._sqlite import (
     database_header_journal_mode,
     ensure_database_compatibility,
     qualified_schema_version,
-    require_current_schema,
     require_delete_journal_mode,
 )
 from rpacore._validation import type_error, value_error
 from rpacore.queue import QueueStatus, _admin_reason, _prepare_queue_database
 from rpacore.status import Status
 
+# Rows deleted per write transaction; measured so one full batch of fully
+# populated items with bound transactions holds the write lock under 100 ms.
 _BATCH_SIZE = 31
+# Finished transactions judged per write transaction; deletes stay capped at
+# _BATCH_SIZE. Transaction finish times are compared in Python, so recent rows
+# are read before they are skipped; a wide window keeps them from costing a
+# pause every _BATCH_SIZE rows. Measured against 100,000 fully populated
+# transactions: a window that judges 500 eligible rows, looks up their
+# references and deletes 31 held the write lock under 40 ms.
+_TRANSACTION_SCAN_LIMIT = 500
 _BATCH_PAUSE_SECONDS = 0.1
 _clock: _Clock = _SYSTEM_CLOCK
 
+_TRANSACTION_RECORD = "main.transaction_purges"
+_COMPONENT_VERSIONS = {
+    "queue": ("queue", QUEUE_SCHEMA_VERSION),
+    "transactions": ("transaction", TRANSACTION_SCHEMA_VERSION),
+}
+
+# Looks up which of the given transaction ids a queue item still names; the
+# second argument pairs each transaction's ``queue_item_id`` with its id.
+_ReferenceLookup = Callable[[Sequence[str], Sequence[tuple[str, str]]], set[str]]
+
 
 def _after_batch_deletes() -> None:
-    """Test seam: runs after a batch's deletes and record update, before COMMIT."""
+    """Test seam: runs in every batch that judged rows, before COMMIT.
+
+    By then the batch's deletes, possibly none, and its record update are done.
+    """
+
+
+@dataclass(frozen=True)
+class PurgedDatabase:
+    """What one purge did to one database file."""
+
+    component: str
+    deleted: Mapping[str, int]
+    purge_id: int | None
+    free_bytes: int
+    vacuumed: bool = False
+    vacuum_error: str | None = None
+
+
+@dataclass(frozen=True)
+class PurgeResult:
+    """One purge run's durable record ids and per-database counts."""
+
+    dry_run: bool
+    finished_before: datetime
+    statuses: tuple[str, ...]
+    databases: tuple[PurgedDatabase, ...]
+    kept_referenced: int
+    kept_unverified: int
+    kept_unfinished: int
+    format_version: int = 1
+
+
+@dataclass(frozen=True)
+class _Request:
+    """Validated purge arguments, checked before any storage is touched."""
+
+    cutoff: datetime
+    statuses: tuple[str, ...]
+    operator: str
+    reason: str | None
+
+    @property
+    def cutoff_text(self) -> str:
+        return utc_text(self.cutoff)
+
+
+class _Kept(NamedTuple):
+    """Transactions a run kept, by reason."""
+
+    referenced: int
+    unverified: int
+    unfinished: int
+
+
+@dataclass(frozen=True)
+class _Section:
+    """One database's share of a run, before VACUUM outcomes are known."""
+
+    component: str
+    file: Path
+    deleted: Mapping[str, int]
+    purge_id: int | None
+    free_bytes: int
+
+
+def purge_queue_items(
+    db_path: str,
+    *,
+    finished_before: datetime,
+    statuses: Iterable[QueueStatus] = (QueueStatus.SUCCESSFUL, QueueStatus.FAILED),
+    transaction_db_path: str | None = None,
+    dry_run: bool = False,
+    reason: str | None = None,
+    operator: str | None = None,
+    vacuum: bool = False,
+) -> PurgeResult:
+    """Delete finished queue items older than ``finished_before`` in batches.
+
+    Deletes at most ``_BATCH_SIZE`` items per write transaction and writes one
+    ``queue_purges`` record in the queue database, plus one ``transaction_purges``
+    record when a transaction database is given; each record is updated with the
+    rows its batches deleted. Returns the kept counts for transactions left
+    unfinished, referenced by remaining items, or unverifiable without a
+    transaction database.
+    """
+    request = _validated_request(
+        finished_before, statuses, dry_run=dry_run, vacuum=vacuum,
+        operator=operator, reason=reason,
+    )
+    queue_path, transaction_path, same_file = _resolve_database_pair(
+        db_path, transaction_db_path, label="Queue", other_label="Transaction"
+    )
+    if dry_run:
+        return _dry_run_queue(request, queue_path, transaction_path, same_file)
+
+    _prepare_queue_database(str(queue_path))
+    if transaction_path is not None:
+        _prepare_transaction_database(transaction_path)
+
+    with _queue_purge_connection(
+        queue_path, transaction_path, same_file, readonly=False
+    ) as (conn, queue_schema):
+        if transaction_path is not None:
+            require_delete_journal_mode(conn, "main", label="Purge across files")
+        batches = _QueueBatches(
+            conn,
+            queue_schema,
+            with_transactions=transaction_path is not None,
+            count_only=False,
+        )
+        queue_record = f"{queue_schema}.queue_purges"
+        record_counts = {queue_record: batches.deleted}
+        if transaction_path is not None:
+            record_counts[_TRANSACTION_RECORD] = batches.transaction_deleted
+        records = _PurgeRecords.start(conn, request, record_counts)
+
+        def run_batch() -> bool:
+            rows = queue_candidates(
+                conn,
+                queue_schema,
+                statuses=request.statuses,
+                cutoff_text=request.cutoff_text,
+                after=None,
+                limit=_BATCH_SIZE,
+            )
+            if not rows:
+                return False
+            # The rows are deleted under this BEGIN IMMEDIATE, so the next
+            # batch's candidates cannot include them again.
+            batches.apply(rows)
+            records.update()
+            _after_batch_deletes()
+            return len(rows) == _BATCH_SIZE
+
+        _run_batches(conn, run_batch)
+        records.finish()
+        sections = [
+            _Section(
+                "queue", queue_path, batches.deleted, records.ids[queue_record],
+                _free_bytes(conn, queue_schema),
+            )
+        ]
+        if transaction_path is not None:
+            sections.append(
+                _Section(
+                    "transactions",
+                    queue_path if same_file else transaction_path,
+                    batches.transaction_deleted,
+                    records.ids[_TRANSACTION_RECORD],
+                    _free_bytes(conn, "main"),
+                )
+            )
+
+    return _result(request, sections, batches.kept(), dry_run=False, vacuum=vacuum)
+
+
+def purge_transactions(
+    db_path: str,
+    *,
+    finished_before: datetime,
+    queue_db_path: str | None,
+    statuses: Iterable[Status] = (Status.SUCCESSFUL, Status.FAILED),
+    dry_run: bool = False,
+    reason: str | None = None,
+    operator: str | None = None,
+    vacuum: bool = False,
+) -> PurgeResult:
+    """Delete finished transactions older than ``finished_before``.
+
+    ``queue_db_path`` is required: the queue database whose items may still
+    reference a transaction, or ``None`` to declare there is no SQLite queue.
+    A transaction a queue item references, or whose binding cannot be checked,
+    is kept. A separate queue file is only read, never prepared or written.
+    """
+    request = _validated_request(
+        finished_before, statuses, dry_run=dry_run, vacuum=vacuum,
+        operator=operator, reason=reason,
+    )
+    transaction_path, queue_path, same_file = _resolve_database_pair(
+        db_path, queue_db_path, label="Transaction", other_label="Queue"
+    )
+    if dry_run:
+        return _dry_run_transactions(request, transaction_path, queue_path, same_file)
+
+    _prepare_transaction_database(transaction_path)
+    with closing(persistence._connect(str(transaction_path))) as conn:
+        references: _ReferenceLookup | None = None
+        queue_conn: sqlite3.Connection | None = None
+        if queue_path is not None and same_file:
+            _require_current(conn, "main", "queue")
+            references = _reference_lookup(conn, "main")
+        elif queue_path is not None:
+            # Items bind only transactions they create, so a finished
+            # transaction does not normally gain references; each batch still
+            # reads them inside its write transaction, so one added before
+            # that batch keeps the transaction. Reading the separate queue
+            # file needs only a read-only connection.
+            queue_conn = open_readonly_queue(str(queue_path))
+            references = _separate_reference_lookup(queue_conn)
+        try:
+            batches = _TransactionBatches(
+                conn, request, references=references, count_only=False
+            )
+            records = _PurgeRecords.start(
+                conn, request, {_TRANSACTION_RECORD: batches.deleted}
+            )
+
+            def run_batch() -> bool:
+                more = batches.step()
+                if batches.last_examined:
+                    records.update()
+                    _after_batch_deletes()
+                return more
+
+            _run_batches(conn, run_batch)
+            records.finish()
+            section = _Section(
+                "transactions", transaction_path, batches.deleted,
+                records.ids[_TRANSACTION_RECORD], _free_bytes(conn, "main"),
+            )
+        finally:
+            if queue_conn is not None:
+                queue_conn.close()
+
+    # The queue file is only read, so only the transaction file is vacuumed.
+    return _result(request, [section], batches.kept(), dry_run=False, vacuum=vacuum)
+
+
+def _dry_run_queue(
+    request: _Request,
+    queue_path: Path,
+    transaction_path: Path | None,
+    same_file: bool,
+) -> PurgeResult:
+    """Count what a queue purge would delete, reading every file read-only."""
+    with _queue_purge_connection(
+        queue_path, transaction_path, same_file, readonly=True
+    ) as (conn, queue_schema):
+        batches = _QueueBatches(
+            conn,
+            queue_schema,
+            with_transactions=transaction_path is not None,
+            count_only=True,
+        )
+        with _read_transaction(conn):
+            after: tuple[str, str] | None = None
+            while rows := queue_candidates(
+                conn,
+                queue_schema,
+                statuses=request.statuses,
+                cutoff_text=request.cutoff_text,
+                after=after,
+                limit=_BATCH_SIZE,
+            ):
+                after = (str(rows[-1]["finished_at"]), str(rows[-1]["id"]))
+                batches.apply(rows)
+            sections = [
+                _Section(
+                    "queue", queue_path, batches.deleted, None,
+                    _free_bytes(conn, queue_schema),
+                )
+            ]
+            if transaction_path is not None:
+                sections.append(
+                    _Section(
+                        "transactions", transaction_path,
+                        batches.transaction_deleted, None, _free_bytes(conn, "main"),
+                    )
+                )
+    return _result(request, sections, batches.kept(), dry_run=True, vacuum=False)
+
+
+def _dry_run_transactions(
+    request: _Request,
+    transaction_path: Path,
+    queue_path: Path | None,
+    same_file: bool,
+) -> PurgeResult:
+    """Count what a transaction purge would delete, reading every file read-only."""
+    with closing(_open_readonly_database(transaction_path, "transactions")) as conn:
+        references: _ReferenceLookup | None = None
+        if queue_path is not None and same_file:
+            _require_current(conn, "main", "queue")
+            references = _reference_lookup(conn, "main")
+        elif queue_path is not None:
+            _attach_readonly(conn, queue_path, schema="queue_store", component="queue")
+            references = _reference_lookup(conn, "queue_store")
+        batches = _TransactionBatches(
+            conn, request, references=references, count_only=True
+        )
+        with _read_transaction(conn):
+            while batches.step():
+                pass
+            section = _Section(
+                "transactions", transaction_path, batches.deleted, None,
+                _free_bytes(conn, "main"),
+            )
+    return _result(request, [section], batches.kept(), dry_run=True, vacuum=False)
+
+
+class _QueueBatches:
+    """Delete, or only count, queue item batches and their bound transactions.
+
+    One instance serves a real run (``count_only=False``) or a dry run
+    (``count_only=True``) with the same rules. A dry run deletes nothing, so it
+    treats every item it already walked, and every transaction it already
+    counted, as deleted: the state a real run reaches batch by batch.
+    """
+
+    def __init__(
+        self,
+        conn: sqlite3.Connection,
+        queue_schema: str,
+        *,
+        with_transactions: bool,
+        count_only: bool,
+    ) -> None:
+        self._conn = conn
+        self._queue_schema = queue_schema
+        self._with_transactions = with_transactions
+        self._count_only = count_only
+        self._walked_items: set[str] = set()
+        self._walked_transactions: set[str] = set()
+        self.deleted = dict.fromkeys(QUEUE_TABLES, 0)
+        self.transaction_deleted = dict.fromkeys(TRANSACTION_TABLES, 0)
+        # Transaction ids, so a transaction kept by several batches counts once.
+        self.kept_referenced: set[str] = set()
+        self.kept_unverified: set[str] = set()
+        self.kept_unfinished: set[str] = set()
+
+    def apply(self, rows: Sequence[sqlite3.Row]) -> None:
+        item_ids = [str(row["id"]) for row in rows]
+        _add_counts(
+            self.deleted,
+            delete_queue_rows(
+                self._conn, self._queue_schema, item_ids, count_only=self._count_only
+            ),
+        )
+        bound = [str(row["transaction_id"]) for row in rows if row["transaction_id"]]
+        if not self._with_transactions:
+            self.kept_unverified.update(bound)
+            return
+        if self._count_only:
+            self._walked_items.update(item_ids)
+            bound = [tx for tx in bound if tx not in self._walked_transactions]
+            deleted_items: set[str] = self._walked_items
+        else:
+            deleted_items = set(item_ids)
+        deletable, unfinished, referenced = bound_transaction_plan(
+            self._conn,
+            "main",
+            self._queue_schema,
+            transaction_ids=bound,
+            batch_item_ids=deleted_items,
+        )
+        self.kept_unfinished |= unfinished
+        self.kept_referenced |= referenced
+        if not deletable:
+            return
+        # A transaction an earlier batch kept but this one deletes is no longer kept.
+        self.kept_unfinished.difference_update(deletable)
+        self.kept_referenced.difference_update(deletable)
+        if self._count_only:
+            self._walked_transactions.update(deletable)
+        _add_counts(
+            self.transaction_deleted,
+            delete_transaction_rows(
+                self._conn, "main", deletable, count_only=self._count_only
+            ),
+        )
+
+    def kept(self) -> _Kept:
+        return _Kept(
+            len(self.kept_referenced),
+            len(self.kept_unverified),
+            len(self.kept_unfinished),
+        )
+
+
+class _TransactionBatches:
+    """Delete, or only count, finished transactions in id order.
+
+    Each step reads at most ``_TRANSACTION_SCAN_LIMIT`` finished rows after the
+    previous step's last examined id and deletes at most ``_BATCH_SIZE`` of them.
+    Kept and recent rows stay in the table, so the id keyset moves past every
+    examined row and each is judged once per run.
+    """
+
+    def __init__(
+        self,
+        conn: sqlite3.Connection,
+        request: _Request,
+        *,
+        references: _ReferenceLookup | None,
+        count_only: bool,
+    ) -> None:
+        self._conn = conn
+        self._request = request
+        self._references = references
+        self._count_only = count_only
+        self._after_id: str | None = None
+        self.last_examined = 0
+        self.deleted = dict.fromkeys(TRANSACTION_TABLES, 0)
+        self.kept_referenced = 0
+        self.kept_unverified = 0
+        self.kept_unfinished = 0
+
+    def step(self) -> bool:
+        """Judge the next rows and return whether more may remain.
+
+        ``last_examined`` then holds how many rows this step judged.
+        """
+        rows = transaction_candidates(
+            self._conn,
+            "main",
+            statuses=self._request.statuses,
+            after_id=self._after_id,
+            limit=_TRANSACTION_SCAN_LIMIT,
+        )
+        self.last_examined = 0
+        if not rows:
+            return False
+        cutoff = self._request.cutoff
+        finish_times = [transaction_finish_time(row) for row in rows]
+        eligible = [
+            row
+            for row, finish in zip(rows, finish_times)
+            if finish is not None and finish < cutoff
+        ]
+        referenced: set[str] = set()
+        if eligible and self._references is not None:
+            referenced = self._references(
+                [str(row["id"]) for row in eligible],
+                [
+                    (str(row["queue_item_id"]), str(row["id"]))
+                    for row in eligible
+                    if row["queue_item_id"]
+                ],
+            )
+
+        deletable: list[str] = []
+        examined = 0
+        for row, finish in zip(rows, finish_times):
+            examined += 1
+            transaction_id = str(row["id"])
+            if finish is None:
+                self.kept_unfinished += 1
+            elif finish >= cutoff:
+                continue
+            elif transaction_id in referenced:
+                self.kept_referenced += 1
+            elif self._references is None and row["queue_item_id"]:
+                # No SQLite queue was declared, so this binding cannot be checked.
+                self.kept_unverified += 1
+            else:
+                deletable.append(transaction_id)
+                if len(deletable) == _BATCH_SIZE:
+                    break
+        self._after_id = str(rows[examined - 1]["id"])
+        if deletable:
+            _add_counts(
+                self.deleted,
+                delete_transaction_rows(
+                    self._conn, "main", deletable, count_only=self._count_only
+                ),
+            )
+        self.last_examined = examined
+        return examined < len(rows) or len(rows) == _TRANSACTION_SCAN_LIMIT
+
+    def kept(self) -> _Kept:
+        return _Kept(self.kept_referenced, self.kept_unverified, self.kept_unfinished)
+
+
+class _PurgeRecords:
+    """The durable ``*_purges`` rows of one real run, one per database written.
+
+    Each record is bound to the live counts mapping its batches add to, so an
+    update writes every record's own counts.
+    """
+
+    def __init__(
+        self,
+        conn: sqlite3.Connection,
+        counts: Mapping[str, Mapping[str, int]],
+        ids: Mapping[str, int],
+    ) -> None:
+        self._conn = conn
+        self._counts = counts
+        self.ids = ids
+
+    @classmethod
+    def start(
+        cls,
+        conn: sqlite3.Connection,
+        request: _Request,
+        counts: Mapping[str, Mapping[str, int]],
+    ) -> _PurgeRecords:
+        """Insert one record per table in ``counts`` and commit them."""
+        reason = request.reason
+        if reason is None:
+            raise RuntimeError("A real purge run needs a validated reason")
+        started_at = utc_text(_clock.now_utc())
+        with _write_transaction(conn):
+            ids = {
+                table: _insert_purge_record(
+                    conn,
+                    table,
+                    started_at=started_at,
+                    cutoff_text=request.cutoff_text,
+                    selected=request.statuses,
+                    operator_text=request.operator,
+                    reason_text=reason,
+                    tables=tuple(table_counts),
+                )
+                for table, table_counts in counts.items()
+            }
+        return cls(conn, counts, ids)
+
+    def update(self) -> None:
+        """Store every record's running counts; called inside the batch's commit."""
+        for table, table_counts in self._counts.items():
+            _update_purge_record(self._conn, table, self.ids[table], table_counts)
+
+    def finish(self) -> None:
+        finished_at = utc_text(_clock.now_utc())
+        with _write_transaction(self._conn):
+            for table, purge_id in self.ids.items():
+                _finish_purge_record(self._conn, table, purge_id, finished_at)
+
+
+def _run_batches(conn: sqlite3.Connection, run_batch: Callable[[], bool]) -> None:
+    """Run one write transaction per batch until a batch reports nothing left.
+
+    Between batches no transaction is open, and the pause lets a waiting
+    worker take the write lock well inside its busy timeout.
+    """
+    while True:
+        with _write_transaction(conn):
+            more = run_batch()
+        if not more:
+            return
+        _clock.sleep(_BATCH_PAUSE_SECONDS)
 
 
 @contextmanager
@@ -69,6 +636,78 @@ def _write_transaction(conn: sqlite3.Connection) -> Iterator[None]:
         raise
     else:
         conn.execute("COMMIT")
+
+
+@contextmanager
+def _read_transaction(conn: sqlite3.Connection) -> Iterator[None]:
+    """Hold one read snapshot; a dry run never commits anything."""
+    conn.execute("BEGIN")
+    try:
+        yield
+    finally:
+        conn.execute("ROLLBACK")
+
+
+@contextmanager
+def _queue_purge_connection(
+    queue_path: Path,
+    transaction_path: Path | None,
+    same_file: bool,
+    *,
+    readonly: bool,
+) -> Iterator[tuple[sqlite3.Connection, str]]:
+    """Open the queue purge connection and yield it with the queue schema name.
+
+    With a separate transaction file, main is the transaction file and the
+    queue file is attached as ``queue_store`` - the checkpoint fence's order,
+    so one commit covers both files. Every component the run touches must be
+    at the current schema version.
+    """
+    if readonly:
+        conn = (
+            _open_readonly_database(queue_path, "queue")
+            if transaction_path is None
+            else _open_readonly_database(transaction_path, "transactions")
+        )
+    elif transaction_path is None:
+        conn = connect_sqlite(str(queue_path), field="queue.db_path")
+    else:
+        conn = persistence._connect(str(transaction_path))
+    with closing(conn):
+        queue_schema = "main"
+        if transaction_path is not None and not same_file:
+            queue_schema = "queue_store"
+            if readonly:
+                _attach_readonly(conn, queue_path, schema=queue_schema, component="queue")
+            else:
+                conn.execute(f"ATTACH DATABASE ? AS {queue_schema}", (str(queue_path),))
+        _require_current(conn, queue_schema, "queue")
+        if transaction_path is not None:
+            _require_current(conn, "main", "transactions")
+        yield conn, queue_schema
+
+
+def _reference_lookup(conn: sqlite3.Connection, queue_schema: str) -> _ReferenceLookup:
+    """Look references up on a connection that already sees the queue tables."""
+
+    def lookup(
+        ids: Sequence[str], bindings: Sequence[tuple[str, str]]
+    ) -> set[str]:
+        return referenced_transactions(conn, queue_schema, ids, bindings)
+
+    return lookup
+
+
+def _separate_reference_lookup(queue_conn: sqlite3.Connection) -> _ReferenceLookup:
+    """Look references up in one short read transaction on the queue connection."""
+
+    def lookup(
+        ids: Sequence[str], bindings: Sequence[tuple[str, str]]
+    ) -> set[str]:
+        with _read_transaction(queue_conn):
+            return referenced_transactions(queue_conn, "main", ids, bindings)
+
+    return lookup
 
 
 def _resolve_database_pair(
@@ -98,745 +737,24 @@ def _resolve_database_pair(
     return path, other, same_file
 
 
-@dataclass(frozen=True)
-class PurgedDatabase:
-    """What one purge did to one database file."""
-
-    component: str
-    deleted: Mapping[str, int]
-    purge_id: int | None
-    free_bytes: int
-    vacuumed: bool = False
-    vacuum_error: str | None = None
+def _prepare_transaction_database(path: Path) -> None:
+    """Migrate an existing transaction database to the current schema."""
+    with closing(persistence._connect(str(path))) as conn:
+        persistence._ensure_schema(conn)
 
 
-@dataclass(frozen=True)
-class PurgeResult:
-    """One purge run's durable record ids and per-database counts."""
-
-    dry_run: bool
-    finished_before: datetime
-    statuses: tuple[str, ...]
-    databases: tuple[PurgedDatabase, ...]
-    kept_referenced: int
-    kept_unverified: int
-    kept_unfinished: int
-    format_version: int = 1
-
-
-def purge_queue_items(
-    db_path: str,
-    *,
-    finished_before: datetime,
-    statuses: Iterable[QueueStatus] = (QueueStatus.SUCCESSFUL, QueueStatus.FAILED),
-    transaction_db_path: str | None = None,
-    dry_run: bool = False,
-    reason: str | None = None,
-    operator: str | None = None,
-    vacuum: bool = False,
-) -> PurgeResult:
-    """Delete finished queue items older than ``finished_before`` in batches.
-
-    Deletes at most ``_BATCH_SIZE`` items per write transaction and writes one
-    ``queue_purges`` record in the queue database, plus one ``transaction_purges``
-    record when a transaction database is given; each record is updated with the
-    rows its batches deleted. Returns the kept counts for transactions left
-    unfinished, referenced by remaining items, or unverifiable without a queue.
-    """
-    cutoff = _validated_cutoff(finished_before)
-    selected = _validated_statuses(statuses)
-    if vacuum and dry_run:
-        raise value_error("vacuum", "False when dry_run is True", vacuum)
-    operator_text = _operator_text(operator)
-    if dry_run:
-        return _dry_run_queue(
-            db_path,
-            cutoff=cutoff,
-            selected=selected,
-            transaction_db_path=transaction_db_path,
-        )
-    reason_text = _admin_reason(reason)
-    queue_path, transaction_path, same_file = _resolve_database_pair(
-        db_path, transaction_db_path, label="Queue", other_label="Transaction"
-    )
-
-    _prepare_queue_database(str(queue_path))
-    if transaction_path is not None:
-        transaction_conn = persistence._connect(str(transaction_path))
-        try:
-            persistence._ensure_schema(transaction_conn)
-        finally:
-            transaction_conn.close()
-
-    if transaction_path is not None:
-        conn = persistence._connect(str(transaction_path))
-        queue_schema = "main"
-        if not same_file:
-            conn.execute(
-                "ATTACH DATABASE ? AS queue_store", (str(queue_path),)
-            )
-            queue_schema = "queue_store"
-    else:
-        conn = connect_sqlite(str(queue_path), field="queue.db_path")
-        queue_schema = "main"
-    try:
-        cutoff_text = finished_at_text(cutoff)
-        assert cutoff_text is not None
-        _require_current_components(
-            conn,
-            queue_schema=queue_schema,
-            has_transaction_file=transaction_path is not None,
-        )
-        if transaction_path is not None:
-            require_delete_journal_mode(conn, "main", label="Purge across files")
-        started_at = utc_text(_clock.now_utc())
-        with _write_transaction(conn):
-            queue_purge_id = _insert_purge_record(
-                conn,
-                f"{queue_schema}.queue_purges",
-                started_at=started_at,
-                cutoff_text=cutoff_text,
-                selected=selected,
-                operator_text=operator_text,
-                reason_text=reason_text,
-                tables=QUEUE_TABLES,
-            )
-            transaction_purge_id: int | None = None
-            if transaction_path is not None:
-                transaction_purge_id = _insert_purge_record(
-                    conn,
-                    "main.transaction_purges",
-                    started_at=started_at,
-                    cutoff_text=cutoff_text,
-                    selected=selected,
-                    operator_text=operator_text,
-                    reason_text=reason_text,
-                    tables=TRANSACTION_TABLES,
-                )
-
-        deleted = {table: 0 for table in QUEUE_TABLES}
-        transaction_deleted = {table: 0 for table in TRANSACTION_TABLES}
-        kept_unverified: set[str] = set()
-        kept_unfinished: set[str] = set()
-        kept_referenced: set[str] = set()
-        while True:
-            # A non-empty batch deletes exactly the rows it selected under
-            # BEGIN IMMEDIATE, so the next probe cannot select them again.
-            with _write_transaction(conn):
-                rows = queue_candidates(
-                    conn,
-                    queue_schema,
-                    statuses=selected,
-                    cutoff_text=cutoff_text,
-                    after=None,
-                    limit=_BATCH_SIZE,
-                )
-                if not rows:
-                    # The final probe selected nothing; an empty transaction
-                    # commits nothing, so breaking out is safe.
-                    break
-                for table, count in delete_queue_rows(
-                    conn, queue_schema, (row["id"] for row in rows), count_only=False
-                ).items():
-                    deleted[table] += count
-                bound_ids = [
-                    str(row["transaction_id"])
-                    for row in rows
-                    if row["transaction_id"]
-                ]
-                if transaction_path is None:
-                    kept_unverified.update(bound_ids)
-                else:
-                    deletable, batch_unfinished, batch_referenced = (
-                        bound_transaction_plan(
-                            conn,
-                            "main",
-                            queue_schema,
-                            transaction_ids=bound_ids,
-                            batch_item_ids=(row["id"] for row in rows),
-                        )
-                    )
-                    kept_unfinished |= batch_unfinished
-                    kept_referenced |= batch_referenced
-                    if deletable:
-                        # A transaction an earlier batch kept but this one
-                        # deletes is no longer kept.
-                        kept_unfinished.difference_update(deletable)
-                        kept_referenced.difference_update(deletable)
-                        for table, count in delete_transaction_rows(
-                            conn, "main", deletable, count_only=False
-                        ).items():
-                            transaction_deleted[table] += count
-                _update_purge_record(
-                    conn, f"{queue_schema}.queue_purges", queue_purge_id, deleted
-                )
-                if transaction_purge_id is not None:
-                    _update_purge_record(
-                        conn,
-                        "main.transaction_purges",
-                        transaction_purge_id,
-                        transaction_deleted,
-                    )
-                _after_batch_deletes()
-            if len(rows) == _BATCH_SIZE:
-                # No lock is held here; a full final batch pauses once before
-                # the empty probe, which is accepted.
-                _clock.sleep(_BATCH_PAUSE_SECONDS)
-        finished_at = utc_text(_clock.now_utc())
-        with _write_transaction(conn):
-            _finish_purge_record(
-                conn, f"{queue_schema}.queue_purges", queue_purge_id, finished_at
-            )
-            if transaction_purge_id is not None:
-                _finish_purge_record(
-                    conn, "main.transaction_purges", transaction_purge_id, finished_at
-                )
-        free_bytes_by_path = {queue_path: _free_bytes(conn, queue_schema)}
-        if transaction_path is not None:
-            free_bytes_by_path[transaction_path] = _free_bytes(conn, "main")
-    finally:
-        conn.close()
-
-    # VACUUM cannot run inside the purge transaction: each file is vacuumed on
-    # its own fresh connection after the purge connection is closed. A failure
-    # is reported per file and never undoes the committed purge. Only a file
-    # the run deleted rows from is vacuumed; free_bytes is still read for all.
-    vacuum_paths: list[Path] = []
-    if transaction_path is not None and same_file:
-        if any(deleted.values()) or any(transaction_deleted.values()):
-            vacuum_paths.append(queue_path)
-    else:
-        if any(deleted.values()):
-            vacuum_paths.append(queue_path)
-        if transaction_path is not None and any(transaction_deleted.values()):
-            vacuum_paths.append(transaction_path)
-
-    vacuum_outcomes: dict[Path, tuple[bool, str | None]] = {}
-    if vacuum:
-        for path in vacuum_paths:
-            vacuumed, vacuum_error, free_after = _vacuum_database(path)
-            vacuum_outcomes[path] = (vacuumed, vacuum_error)
-            if free_after is not None:
-                free_bytes_by_path[path] = free_after
-
-    queue_vacuumed, queue_vacuum_error = vacuum_outcomes.get(queue_path, (False, None))
-    databases = [
-        PurgedDatabase(
-            component="queue",
-            deleted=MappingProxyType(dict(deleted)),
-            purge_id=queue_purge_id,
-            free_bytes=free_bytes_by_path[queue_path],
-            vacuumed=queue_vacuumed,
-            vacuum_error=queue_vacuum_error,
-        )
-    ]
-    if transaction_purge_id is not None:
-        assert transaction_path is not None
-        transaction_key = queue_path if same_file else transaction_path
-        transaction_vacuumed, transaction_vacuum_error = vacuum_outcomes.get(
-            transaction_key, (False, None)
-        )
-        databases.append(
-            PurgedDatabase(
-                component="transactions",
-                deleted=MappingProxyType(dict(transaction_deleted)),
-                purge_id=transaction_purge_id,
-                free_bytes=free_bytes_by_path[transaction_path],
-                vacuumed=transaction_vacuumed,
-                vacuum_error=transaction_vacuum_error,
-            )
-        )
-    return PurgeResult(
-        dry_run=False,
-        finished_before=cutoff,
-        statuses=selected,
-        databases=tuple(databases),
-        kept_referenced=len(kept_referenced),
-        kept_unverified=len(kept_unverified),
-        kept_unfinished=len(kept_unfinished),
-    )
-
-
-def _dry_run_queue(
-    db_path: str,
-    *,
-    cutoff: datetime,
-    selected: tuple[str, ...],
-    transaction_db_path: str | None,
-) -> PurgeResult:
-    """Count what a queue purge would delete, on read-only connections.
-
-    The keyset walk never deletes, so references are judged as if every item
-    already walked had been deleted - the state the real run reaches batch by
-    batch - and an already-counted bound transaction is not counted again.
-    """
-    cutoff_text = finished_at_text(cutoff)
-    assert cutoff_text is not None
-    queue_path, transaction_path, same_file = _resolve_database_pair(
-        db_path, transaction_db_path, label="Queue", other_label="Transaction"
-    )
-
-    if transaction_path is not None:
-        conn = _open_readonly_database(
-            transaction_path,
-            component="transactions",
-            label="transaction",
-            supported_version=TRANSACTION_SCHEMA_VERSION,
-        )
-        queue_schema = "main"
-    else:
-        conn = _open_readonly_database(
-            queue_path,
-            component="queue",
-            label="queue",
-            supported_version=QUEUE_SCHEMA_VERSION,
-        )
-        queue_schema = "main"
-    try:
-        if transaction_path is not None and not same_file:
-            _attach_readonly(
-                conn,
-                queue_path,
-                schema="queue_store",
-                component="queue",
-                label="queue",
-                supported_version=QUEUE_SCHEMA_VERSION,
-            )
-            queue_schema = "queue_store"
-        if transaction_path is not None:
-            _require_current_components(
-                conn, queue_schema=queue_schema, has_transaction_file=True
-            )
-        deleted = {table: 0 for table in QUEUE_TABLES}
-        transaction_deleted = {table: 0 for table in TRANSACTION_TABLES}
-        kept_unverified: set[str] = set()
-        kept_unfinished: set[str] = set()
-        kept_referenced: set[str] = set()
-        # Transactions already counted (deleted in this simulated walk): a
-        # transaction kept by an earlier batch can become deletable in a later
-        # one, so the kept counters below hold the final state, not a running sum.
-        counted_transactions: set[str] = set()
-        processed_item_ids: set[str] = set()
-        after: tuple[str, str] | None = None
-        conn.execute("BEGIN")
-        try:
-            while True:
-                rows = queue_candidates(
-                    conn,
-                    queue_schema,
-                    statuses=selected,
-                    cutoff_text=cutoff_text,
-                    after=after,
-                    limit=_BATCH_SIZE,
-                )
-                if not rows:
-                    break
-                after = (str(rows[-1]["finished_at"]), str(rows[-1]["id"]))
-                item_ids = [str(row["id"]) for row in rows]
-                for table, count in delete_queue_rows(
-                    conn, queue_schema, item_ids, count_only=True
-                ).items():
-                    deleted[table] += count
-                bound_ids = [
-                    str(row["transaction_id"])
-                    for row in rows
-                    if row["transaction_id"]
-                    and str(row["transaction_id"]) not in counted_transactions
-                ]
-                if transaction_path is None:
-                    kept_unverified.update(bound_ids)
-                else:
-                    processed_item_ids.update(item_ids)
-                    deletable, batch_unfinished, batch_referenced = (
-                        bound_transaction_plan(
-                            conn,
-                            "main",
-                            queue_schema,
-                            transaction_ids=bound_ids,
-                            batch_item_ids=processed_item_ids,
-                        )
-                    )
-                    kept_unfinished |= batch_unfinished
-                    kept_referenced |= batch_referenced
-                    if deletable:
-                        kept_unfinished.difference_update(deletable)
-                        kept_referenced.difference_update(deletable)
-                        counted_transactions.update(deletable)
-                        for table, count in delete_transaction_rows(
-                            conn, "main", deletable, count_only=True
-                        ).items():
-                            transaction_deleted[table] += count
-            queue_free_bytes = _free_bytes(conn, queue_schema)
-            transaction_free_bytes = (
-                _free_bytes(conn, "main") if transaction_path is not None else 0
-            )
-        finally:
-            conn.execute("ROLLBACK")
-    finally:
-        conn.close()
-
-    databases = [
-        PurgedDatabase(
-            component="queue",
-            deleted=MappingProxyType(dict(deleted)),
-            purge_id=None,
-            free_bytes=queue_free_bytes,
-        )
-    ]
-    if transaction_path is not None:
-        databases.append(
-            PurgedDatabase(
-                component="transactions",
-                deleted=MappingProxyType(dict(transaction_deleted)),
-                purge_id=None,
-                free_bytes=transaction_free_bytes,
-            )
-        )
-    return PurgeResult(
-        dry_run=True,
-        finished_before=cutoff,
-        statuses=selected,
-        databases=tuple(databases),
-        kept_referenced=len(kept_referenced),
-        kept_unverified=len(kept_unverified),
-        kept_unfinished=len(kept_unfinished),
-    )
-
-
-def _plan_transaction_batch(
-    rows: Iterable[sqlite3.Row],
-    cutoff: datetime,
-    referenced: set[str],
-    queue_declared: bool,
-) -> tuple[list[str], int, int, int]:
-    """Split one transaction batch into deletable ids and kept counts.
-
-    Returns ``(deletable, kept_unfinished, kept_referenced, kept_unverified)``.
-    A row with no readable finish time is unfinished; a finished row before the
-    cutoff is kept when a queue item references it, and without a declared queue
-    when it still carries a queue binding that cannot be checked.
-    """
-    deletable: list[str] = []
-    kept_unfinished = 0
-    kept_referenced = 0
-    kept_unverified = 0
-    for row in rows:
-        finish = transaction_finish_time(row)
-        if finish is None:
-            kept_unfinished += 1
-        elif finish < cutoff:
-            transaction_id = str(row["id"])
-            if transaction_id in referenced:
-                kept_referenced += 1
-            elif not queue_declared and row["queue_item_id"]:
-                kept_unverified += 1
-            else:
-                deletable.append(transaction_id)
-    return deletable, kept_unfinished, kept_referenced, kept_unverified
-
-
-def purge_transactions(
-    db_path: str,
-    *,
-    finished_before: datetime,
-    queue_db_path: str | None,
-    statuses: Iterable[Status] = (Status.SUCCESSFUL, Status.FAILED),
-    dry_run: bool = False,
-    reason: str | None = None,
-    operator: str | None = None,
-    vacuum: bool = False,
-) -> PurgeResult:
-    """Delete finished transactions older than ``finished_before``.
-
-    ``queue_db_path`` is required: the queue database whose items may still
-    reference a transaction, or ``None`` to declare there is no SQLite queue.
-    A transaction a queue item references, or whose binding cannot be checked,
-    is kept.
-    """
-    cutoff = _validated_cutoff(finished_before)
-    selected = _validated_statuses(statuses)
-    if vacuum and dry_run:
-        raise value_error("vacuum", "False when dry_run is True", vacuum)
-    operator_text = _operator_text(operator)
-    if dry_run:
-        return _dry_run_transactions(
-            db_path,
-            cutoff=cutoff,
-            selected=selected,
-            queue_db_path=queue_db_path,
-        )
-    reason_text = _admin_reason(reason)
-    transaction_path, queue_path, same_file = _resolve_database_pair(
-        db_path, queue_db_path, label="Transaction", other_label="Queue"
-    )
-
-    prepare_conn = persistence._connect(str(transaction_path))
-    try:
-        persistence._ensure_schema(prepare_conn)
-    finally:
-        prepare_conn.close()
-
-    conn = persistence._connect(str(transaction_path))
-    queue_conn: sqlite3.Connection | None = None
-    try:
-        if queue_path is not None and not same_file:
-            queue_conn = open_readonly_queue(str(queue_path))
-        if same_file:
-            _require_current_components(
-                conn, queue_schema="main", has_transaction_file=True
-            )
-        cutoff_text = finished_at_text(cutoff)
-        assert cutoff_text is not None
-        started_at = utc_text(_clock.now_utc())
-        with _write_transaction(conn):
-            purge_id = _insert_purge_record(
-                conn,
-                "main.transaction_purges",
-                started_at=started_at,
-                cutoff_text=cutoff_text,
-                selected=selected,
-                operator_text=operator_text,
-                reason_text=reason_text,
-                tables=TRANSACTION_TABLES,
-            )
-
-        deleted = {table: 0 for table in TRANSACTION_TABLES}
-        kept_referenced = 0
-        kept_unverified = 0
-        kept_unfinished = 0
-        after_id: str | None = None
-        while True:
-            with _write_transaction(conn):
-                rows = transaction_candidates(
-                    conn,
-                    "main",
-                    statuses=selected,
-                    after_id=after_id,
-                    limit=_BATCH_SIZE,
-                )
-                if not rows:
-                    break
-                # Kept rows stay in the table, so the id keyset moves past them.
-                after_id = str(rows[-1]["id"])
-                eligible = []
-                for row in rows:
-                    finish = transaction_finish_time(row)
-                    if finish is not None and finish < cutoff:
-                        eligible.append(row)
-                referenced: set[str] = set()
-                if eligible and queue_path is not None:
-                    bindings = [
-                        (str(row["queue_item_id"]), str(row["id"]))
-                        for row in eligible
-                        if row["queue_item_id"]
-                    ]
-                    eligible_ids = [str(row["id"]) for row in eligible]
-                    if queue_conn is None:
-                        referenced = referenced_transactions(
-                            conn, "main", eligible_ids, bindings
-                        )
-                    else:
-                        queue_conn.execute("BEGIN")
-                        try:
-                            referenced = referenced_transactions(
-                                queue_conn, "main", eligible_ids, bindings
-                            )
-                        finally:
-                            queue_conn.execute("ROLLBACK")
-                (
-                    deletable,
-                    batch_unfinished,
-                    batch_referenced,
-                    batch_unverified,
-                ) = _plan_transaction_batch(
-                    rows, cutoff, referenced, queue_path is not None
-                )
-                kept_unfinished += batch_unfinished
-                kept_referenced += batch_referenced
-                kept_unverified += batch_unverified
-                if deletable:
-                    for table, count in delete_transaction_rows(
-                        conn, "main", deletable, count_only=False
-                    ).items():
-                        deleted[table] += count
-                    _update_purge_record(
-                        conn, "main.transaction_purges", purge_id, deleted
-                    )
-                _after_batch_deletes()
-            if len(rows) == _BATCH_SIZE:
-                _clock.sleep(_BATCH_PAUSE_SECONDS)
-
-        finished_at = utc_text(_clock.now_utc())
-        with _write_transaction(conn):
-            _finish_purge_record(
-                conn, "main.transaction_purges", purge_id, finished_at
-            )
-        free_bytes = _free_bytes(conn, "main")
-    finally:
-        conn.close()
-        if queue_conn is not None:
-            queue_conn.close()
-
-    vacuumed = False
-    vacuum_error = None
-    if vacuum and any(deleted.values()):
-        # The queue file is only read, so only the transaction file is vacuumed.
-        vacuumed, vacuum_error, free_after = _vacuum_database(transaction_path)
-        if free_after is not None:
-            free_bytes = free_after
-
-    return PurgeResult(
-        dry_run=False,
-        finished_before=cutoff,
-        statuses=selected,
-        databases=(
-            PurgedDatabase(
-                component="transactions",
-                deleted=MappingProxyType(dict(deleted)),
-                purge_id=purge_id,
-                free_bytes=free_bytes,
-                vacuumed=vacuumed,
-                vacuum_error=vacuum_error,
-            ),
-        ),
-        kept_referenced=kept_referenced,
-        kept_unverified=kept_unverified,
-        kept_unfinished=kept_unfinished,
-    )
-
-
-def _dry_run_transactions(
-    db_path: str,
-    *,
-    cutoff: datetime,
-    selected: tuple[str, ...],
-    queue_db_path: str | None,
-) -> PurgeResult:
-    """Count what a transaction purge would delete, reading every file read-only."""
-    transaction_path, queue_path, same_file = _resolve_database_pair(
-        db_path, queue_db_path, label="Transaction", other_label="Queue"
-    )
-
-    conn = _open_readonly_database(
-        transaction_path,
-        component="transactions",
-        label="transaction",
-        supported_version=TRANSACTION_SCHEMA_VERSION,
-    )
-    try:
-        queue_schema = "main"
-        if queue_path is not None and not same_file:
-            _attach_readonly(
-                conn,
-                queue_path,
-                schema="queue_store",
-                component="queue",
-                label="queue",
-                supported_version=QUEUE_SCHEMA_VERSION,
-            )
-            queue_schema = "queue_store"
-        elif same_file:
-            _require_current_components(
-                conn, queue_schema="main", has_transaction_file=True
-            )
-        deleted = {table: 0 for table in TRANSACTION_TABLES}
-        kept_referenced = 0
-        kept_unverified = 0
-        kept_unfinished = 0
-        after_id: str | None = None
-        conn.execute("BEGIN")
-        try:
-            while True:
-                rows = transaction_candidates(
-                    conn,
-                    "main",
-                    statuses=selected,
-                    after_id=after_id,
-                    limit=_BATCH_SIZE,
-                )
-                if not rows:
-                    break
-                after_id = str(rows[-1]["id"])
-                eligible = []
-                for row in rows:
-                    finish = transaction_finish_time(row)
-                    if finish is not None and finish < cutoff:
-                        eligible.append(row)
-                referenced: set[str] = set()
-                if eligible and queue_path is not None:
-                    bindings = [
-                        (str(row["queue_item_id"]), str(row["id"]))
-                        for row in eligible
-                        if row["queue_item_id"]
-                    ]
-                    referenced = referenced_transactions(
-                        conn,
-                        queue_schema,
-                        [str(row["id"]) for row in eligible],
-                        bindings,
-                    )
-                (
-                    deletable,
-                    batch_unfinished,
-                    batch_referenced,
-                    batch_unverified,
-                ) = _plan_transaction_batch(
-                    rows, cutoff, referenced, queue_path is not None
-                )
-                kept_unfinished += batch_unfinished
-                kept_referenced += batch_referenced
-                kept_unverified += batch_unverified
-                if deletable:
-                    for table, count in delete_transaction_rows(
-                        conn, "main", deletable, count_only=True
-                    ).items():
-                        deleted[table] += count
-            free_bytes = _free_bytes(conn, "main")
-        finally:
-            conn.execute("ROLLBACK")
-    finally:
-        conn.close()
-
-    return PurgeResult(
-        dry_run=True,
-        finished_before=cutoff,
-        statuses=selected,
-        databases=(
-            PurgedDatabase(
-                component="transactions",
-                deleted=MappingProxyType(dict(deleted)),
-                purge_id=None,
-                free_bytes=free_bytes,
-            ),
-        ),
-        kept_referenced=kept_referenced,
-        kept_unverified=kept_unverified,
-        kept_unfinished=kept_unfinished,
-    )
-
-
-def _open_readonly_database(
-    path: Path,
-    *,
-    component: str,
-    label: str,
-    supported_version: int,
-) -> sqlite3.Connection:
+def _open_readonly_database(path: Path, component: str) -> sqlite3.Connection:
     """Probe the header, then open one current-schema database read-only.
 
     The header is read before SQLite opens the file, so a WAL database is
     refused without creating or touching its sidecars.
     """
+    label, _ = _COMPONENT_VERSIONS[component]
     _require_readable_header(path, label=label)
     conn = connect_sqlite(str(path), field=f"{label}_db_path", readonly=True)
     try:
         ensure_database_compatibility(conn)
-        require_current_schema(
-            conn,
-            component=component,
-            supported_version=supported_version,
-            label=label,
-        )
+        _require_current(conn, "main", component)
     except BaseException:
         conn.close()
         raise
@@ -844,25 +762,13 @@ def _open_readonly_database(
 
 
 def _attach_readonly(
-    conn: sqlite3.Connection,
-    path: Path,
-    *,
-    schema: str,
-    component: str,
-    label: str,
-    supported_version: int,
+    conn: sqlite3.Connection, path: Path, *, schema: str, component: str
 ) -> None:
     """Attach another database read-only after probing its header."""
+    label, _ = _COMPONENT_VERSIONS[component]
     _require_readable_header(path, label=label)
-    conn.execute(
-        f"ATTACH DATABASE ? AS {schema}", (f"{path.as_uri()}?mode=ro",)
-    )
-    version = qualified_schema_version(conn, schema, component)
-    if version != supported_version:
-        raise RuntimeError(
-            f"Unsupported {label} schema version {version}; expected "
-            f"{supported_version}; a dry run does not migrate databases"
-        )
+    conn.execute(f"ATTACH DATABASE ? AS {schema}", (f"{path.as_uri()}?mode=ro",))
+    _require_current(conn, schema, component)
 
 
 def _require_readable_header(path: Path, *, label: str) -> None:
@@ -870,7 +776,9 @@ def _require_readable_header(path: Path, *, label: str) -> None:
         str(path), field=f"{label}_db_path"
     )
     if header_journal_mode == "not_sqlite":
-        raise RuntimeError(f"{label.capitalize()} database is not an SQLite database: {path}")
+        raise RuntimeError(
+            f"{label.capitalize()} database is not an SQLite database: {path}"
+        )
     if header_journal_mode == "wal":
         raise RuntimeError(
             f"{label.capitalize()} database uses the WAL journal, which a dry run "
@@ -878,25 +786,19 @@ def _require_readable_header(path: Path, *, label: str) -> None:
         )
 
 
-def _require_current_components(
-    conn: sqlite3.Connection,
-    *,
-    queue_schema: str,
-    has_transaction_file: bool,
-) -> None:
-    queue_version = qualified_schema_version(conn, queue_schema, "queue")
-    if queue_version != QUEUE_SCHEMA_VERSION:
+def _require_current(conn: sqlite3.Connection, schema: str, component: str) -> None:
+    """Refuse a component that is not at the current schema version.
+
+    A purge migrates only the files it writes, before this check; a file it
+    only reads, and every file of a dry run, must already be current.
+    """
+    label, supported = _COMPONENT_VERSIONS[component]
+    version = qualified_schema_version(conn, schema, component)
+    if version != supported:
         raise RuntimeError(
-            f"Unsupported queue schema version {queue_version}; "
-            f"expected {QUEUE_SCHEMA_VERSION}"
+            f"Unsupported {label} schema version {version}; expected {supported}; "
+            "a purge does not migrate a database it only reads"
         )
-    if has_transaction_file:
-        transaction_version = qualified_schema_version(conn, "main", "transactions")
-        if transaction_version != TRANSACTION_SCHEMA_VERSION:
-            raise RuntimeError(
-                f"Unsupported transaction schema version {transaction_version}; "
-                f"expected {TRANSACTION_SCHEMA_VERSION}"
-            )
 
 
 def _insert_purge_record(
@@ -920,7 +822,7 @@ def _insert_purge_record(
             json.dumps(list(selected), sort_keys=True),
             operator_text,
             reason_text,
-            json.dumps({name: 0 for name in tables}, sort_keys=True),
+            json.dumps(dict.fromkeys(tables, 0), sort_keys=True),
         ),
     )
     purge_id = cursor.lastrowid
@@ -946,6 +848,25 @@ def _finish_purge_record(
     )
 
 
+def _validated_request(
+    finished_before: object,
+    statuses: Iterable[object],
+    *,
+    dry_run: bool,
+    vacuum: bool,
+    operator: str | None,
+    reason: str | None,
+) -> _Request:
+    """Check every argument without I/O; a real run also needs a reason."""
+    cutoff = _validated_cutoff(finished_before)
+    selected = _validated_statuses(statuses)
+    if vacuum and dry_run:
+        raise value_error("vacuum", "False when dry_run is True", vacuum)
+    operator_text = _operator_text(operator)
+    reason_text = None if dry_run else _admin_reason(reason)
+    return _Request(cutoff, selected, operator_text, reason_text)
+
+
 def _validated_cutoff(finished_before: object) -> datetime:
     if not isinstance(finished_before, datetime):
         raise type_error("finished_before", "aware datetime", finished_before)
@@ -960,12 +881,11 @@ def _validated_statuses(statuses: Iterable[object]) -> tuple[str, ...]:
     Shared with the transaction purge: both status enums carry the same
     ``successful``/``failed`` values.
     """
-    allowed = {"successful", "failed"}
     items = tuple(statuses)
     selected: set[str] = set()
     for status in items:
         value = getattr(status, "value", status)
-        if not isinstance(value, str) or value not in allowed:
+        if not isinstance(value, str) or value not in FINISHED_STATUSES:
             raise value_error("statuses", "successful or failed", status)
         selected.add(value)
     if not selected:
@@ -982,6 +902,60 @@ def _operator_text(operator: str | None) -> str:
         return getpass.getuser()
     except Exception:
         return ""
+
+
+def _add_counts(target: dict[str, int], counts: Mapping[str, int]) -> None:
+    for table, count in counts.items():
+        target[table] += count
+
+
+def _result(
+    request: _Request,
+    sections: Sequence[_Section],
+    kept: _Kept,
+    *,
+    dry_run: bool,
+    vacuum: bool,
+) -> PurgeResult:
+    """Build the result, running the requested VACUUM once per purged file.
+
+    VACUUM cannot run inside the purge transaction: each file is vacuumed on a
+    fresh connection after the purge connection closed. A failure is reported
+    per file and never undoes the committed purge. Only a file the run deleted
+    rows from is vacuumed; two components in one file share its outcome.
+    """
+    outcomes: dict[Path, tuple[bool, str | None, int | None]] = {}
+    if vacuum:
+        for section in sections:
+            if section.file not in outcomes and any(
+                other.file == section.file and any(other.deleted.values())
+                for other in sections
+            ):
+                outcomes[section.file] = _vacuum_database(section.file)
+    databases = []
+    for section in sections:
+        vacuumed, vacuum_error, free_after = outcomes.get(
+            section.file, (False, None, None)
+        )
+        databases.append(
+            PurgedDatabase(
+                component=section.component,
+                deleted=MappingProxyType(dict(section.deleted)),
+                purge_id=section.purge_id,
+                free_bytes=section.free_bytes if free_after is None else free_after,
+                vacuumed=vacuumed,
+                vacuum_error=vacuum_error,
+            )
+        )
+    return PurgeResult(
+        dry_run=dry_run,
+        finished_before=request.cutoff,
+        statuses=request.statuses,
+        databases=tuple(databases),
+        kept_referenced=kept.referenced,
+        kept_unverified=kept.unverified,
+        kept_unfinished=kept.unfinished,
+    )
 
 
 def _free_bytes(conn: sqlite3.Connection, schema: str = "main") -> int:

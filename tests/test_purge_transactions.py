@@ -488,25 +488,59 @@ def test_prg_28_transaction_purge_runs_full_batches(
 
     clock = _RecordingClock(NOW)
     monkeypatch.setattr(purge_module, "_clock", clock)
-    batch_sizes: list[int] = []
-    original_candidates = purge_module.transaction_candidates
-
-    def recording_candidates(conn, ts, **kwargs):
-        rows = original_candidates(conn, ts, **kwargs)
-        if rows:
-            batch_sizes.append(len(rows))
-        return rows
-
-    monkeypatch.setattr(purge_module, "transaction_candidates", recording_candidates)
+    batch_sizes = _record_transaction_deletes(monkeypatch)
 
     result = purge_transactions(
         path, finished_before=CUTOFF, queue_db_path=queue.db_path, reason="retention"
     )
 
-    assert batch_sizes == [batch_size, batch_size, 1]
-    assert clock.sleeps == [purge_module._BATCH_PAUSE_SECONDS] * 2
+    # The referenced tx-000 is judged in the first batch and never deleted.
+    assert batch_sizes == [batch_size, batch_size]
+    assert clock.sleeps == [purge_module._BATCH_PAUSE_SECONDS]
     assert result.kept_referenced == 1
     assert _remaining(path) == {"tx-000"}
+
+
+@pytest.mark.parametrize("_prg_id", [0], ids=["PRG-28"])
+def test_prg_28_transaction_purge_pauses_per_scan_window_not_per_batch_size(
+    tmp_path, monkeypatch, _prg_id
+):
+    """Recent finished rows are read in wide windows, so they cost few pauses."""
+    path = _transaction_db(tmp_path)
+    recent = CUTOFF + timedelta(days=1)
+    for index in range(25):
+        _seed(path, f"tx-recent-{index:02d}", finished_at=recent)
+    _seed(path, "tx-old")
+    monkeypatch.setattr(purge_module, "_BATCH_SIZE", 2)
+    monkeypatch.setattr(purge_module, "_TRANSACTION_SCAN_LIMIT", 10)
+    clock = _RecordingClock(NOW)
+    monkeypatch.setattr(purge_module, "_clock", clock)
+    batch_sizes = _record_transaction_deletes(monkeypatch)
+
+    result = purge_transactions(
+        path, finished_before=CUTOFF, queue_db_path=None, reason="retention"
+    )
+
+    # 26 rows read 10 at a time: three windows, two pauses, one delete.
+    assert batch_sizes == [1]
+    assert clock.sleeps == [purge_module._BATCH_PAUSE_SECONDS] * 2
+    assert result.databases[0].deleted["transactions"] == 1
+    assert _remaining(path) == {f"tx-recent-{index:02d}" for index in range(25)}
+
+
+def _record_transaction_deletes(monkeypatch) -> list[int]:
+    """Record how many transactions each real delete batch removes."""
+    batch_sizes: list[int] = []
+    original_delete = purge_module.delete_transaction_rows
+
+    def recording_delete(conn, ts, transaction_ids, *, count_only):
+        ids = tuple(transaction_ids)
+        if not count_only:
+            batch_sizes.append(len(ids))
+        return original_delete(conn, ts, ids, count_only=count_only)
+
+    monkeypatch.setattr(purge_module, "delete_transaction_rows", recording_delete)
+    return batch_sizes
 
 
 @pytest.mark.parametrize("_prg_id", [0], ids=["PRG-18"])

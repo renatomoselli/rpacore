@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import argparse
 import re
+from collections.abc import Callable
 from datetime import timedelta
 from pathlib import Path
 from typing import NamedTuple
@@ -11,6 +12,7 @@ from typing import NamedTuple
 from rpacore._clock import _SYSTEM_CLOCK
 from rpacore._doctor_errors import input_error_details
 from rpacore._purge import PurgeResult, purge_queue_items, purge_transactions
+from rpacore._purge_rules import FINISHED_STATUSES
 from rpacore._queue_cli import (
     CLI_QUEUE_FORMAT_VERSION,
     CONFIG_NAME,
@@ -35,7 +37,6 @@ from rpacore.status import Status
 _clock = _SYSTEM_CLOCK
 _MAX_DAYS = 36_500
 _MAX_HOURS = 876_000
-_PURGEABLE_STATUSES = ("successful", "failed")
 
 
 class _QueuePurgeStorage(NamedTuple):
@@ -64,8 +65,9 @@ def _queue_purge_command(args: argparse.Namespace) -> int:
         QueueStatus.SUCCESSFUL,
         QueueStatus.FAILED,
     )
-    try:
-        result = purge_queue_items(
+    return _execute_purge(
+        args,
+        lambda: purge_queue_items(
             selection.queue_db_path,
             finished_before=finished_before,
             statuses=selected,
@@ -73,17 +75,8 @@ def _queue_purge_command(args: argparse.Namespace) -> int:
             dry_run=args.dry_run,
             reason=None if args.dry_run else args.reason,
             vacuum=args.vacuum,
-        )
-    except Exception as exc:
-        _print_error(
-            f"Could not purge queue storage ({type(exc).__name__}); earlier batches "
-            "may already be deleted and recorded; rerunning the same command is safe"
-        )
-        return EXECUTION_ERROR
-
-    return _write_purge_result(
-        result,
-        as_json=args.json,
+        ),
+        storage_label="queue storage",
         command="queue:purge",
         schema_version=CLI_QUEUE_FORMAT_VERSION,
     )
@@ -107,8 +100,9 @@ def _transaction_purge_command(args: argparse.Namespace) -> int:
         Status.SUCCESSFUL,
         Status.FAILED,
     )
-    try:
-        result = purge_transactions(
+    return _execute_purge(
+        args,
+        lambda: purge_transactions(
             selection.transaction_db_path,
             finished_before=finished_before,
             queue_db_path=selection.queue_db_path,
@@ -116,19 +110,36 @@ def _transaction_purge_command(args: argparse.Namespace) -> int:
             dry_run=args.dry_run,
             reason=None if args.dry_run else args.reason,
             vacuum=args.vacuum,
-        )
+        ),
+        storage_label="transactions",
+        command="transaction:purge",
+        schema_version=CLI_TRANSACTION_SCHEMA_VERSION,
+    )
+
+
+def _execute_purge(
+    args: argparse.Namespace,
+    purge: Callable[[], PurgeResult],
+    *,
+    storage_label: str,
+    command: str,
+    schema_version: int,
+) -> int:
+    """Run one purge call and print its result.
+
+    Any failure is reported by exception type only: its message could quote
+    stored values, and the reason is never echoed.
+    """
+    try:
+        result = purge()
     except Exception as exc:
         _print_error(
-            f"Could not purge transactions ({type(exc).__name__}); earlier batches "
+            f"Could not purge {storage_label} ({type(exc).__name__}); earlier batches "
             "may already be deleted and recorded; rerunning the same command is safe"
         )
         return EXECUTION_ERROR
-
     return _write_purge_result(
-        result,
-        as_json=args.json,
-        command="transaction:purge",
-        schema_version=CLI_TRANSACTION_SCHEMA_VERSION,
+        result, as_json=args.json, command=command, schema_version=schema_version
     )
 
 
@@ -148,7 +159,7 @@ def _validated_purge_options(
         _print_error(f"{command} requires a nonblank --reason with --confirm")
         return None
     statuses = list(dict.fromkeys(args.status))
-    invalid = [value for value in statuses if value not in _PURGEABLE_STATUSES]
+    invalid = [value for value in statuses if value not in FINISHED_STATUSES]
     if invalid:
         _print_error(
             f"{command} --status must be successful or failed; got {invalid[0]!r}"

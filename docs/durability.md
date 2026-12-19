@@ -887,9 +887,12 @@ transaction file as main, the queue file attached, rollback journals), so a
 crash leaves neither file half of a pair. Work is deleted in batches of at most
 31 queue items or 31 transactions, with eligibility decided again inside each
 batch and at least 100 milliseconds without the write lock between batches, so a
-running worker's writes wait well inside their one-second busy timeout. An item
-that is requeued, or a transaction that gains a reference or loses its finish
-time, before its batch commits is not deleted by that batch.
+running worker's writes wait well inside their one-second busy timeout. A
+transaction purge also checks up to 500 finished transactions per batch, so
+finished transactions newer than the cutoff are skipped quickly instead of
+costing a pause every 31 rows. An item that is requeued, or a transaction that
+gains a reference or loses its finish time, before its batch commits is not
+deleted by that batch.
 
 Every real run writes one durable record per database it may delete from:
 `queue_purges` in the queue database (schema v8) and `transaction_purges` in the

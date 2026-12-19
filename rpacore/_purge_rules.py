@@ -8,6 +8,7 @@ from __future__ import annotations
 
 import sqlite3
 from collections.abc import Iterable, Sequence
+from collections.abc import Set as AbstractSet
 from datetime import datetime, timezone
 
 QUEUE_TABLES = (
@@ -34,7 +35,8 @@ _QUEUE_DELETE_ORDER = (
     "queue_items",
 )
 
-_FINISHED_TRANSACTION_STATUSES = ("successful", "failed")
+# The only statuses a purge selects, for queue items and transactions alike.
+FINISHED_STATUSES = ("successful", "failed")
 
 # ``exceptions`` goes first through its step ids; then these, children first.
 _TRANSACTION_DELETE_ORDER = (
@@ -124,15 +126,15 @@ def bound_transaction_plan(
     qs: str,
     *,
     transaction_ids: Iterable[str],
-    batch_item_ids: Iterable[str],
+    batch_item_ids: AbstractSet[str],
 ) -> tuple[tuple[str, ...], set[str], set[str]]:
     """Split a batch's bound transactions into deletable and kept transactions.
 
     Returns ``(deletable, kept_unfinished, kept_referenced)`` as transaction id
     sets, so a caller accumulating across batches counts each transaction once.
     A transaction that no longer exists counts nothing; only a successful or
-    failed one is deletable, and only when no queue item outside the batch still
-    names it by ``queue_item_id`` or ``transaction_id``.
+    failed one is deletable, and only when no queue item outside
+    ``batch_item_ids`` still names it by ``queue_item_id`` or ``transaction_id``.
     """
     ids = tuple(sorted({value for value in transaction_ids if value}))
     if not ids:
@@ -143,37 +145,22 @@ def bound_transaction_plan(
         f"WHERE id IN ({placeholders})",
         ids,
     ).fetchall()
-    if not rows:
-        return (), set(), set()
-    finished = tuple(
-        str(row[0]) for row in rows if str(row[1]) in _FINISHED_TRANSACTION_STATUSES
-    )
+    finished = [row for row in rows if str(row[1]) in FINISHED_STATUSES]
     unfinished = {
-        str(row[0])
-        for row in rows
-        if str(row[1]) not in _FINISHED_TRANSACTION_STATUSES
+        str(row[0]) for row in rows if str(row[1]) not in FINISHED_STATUSES
     }
     if not finished:
         return (), unfinished, set()
-
-    # Batch ids are filtered in Python below, never bound as an SQL IN list.
-    batch = (
-        batch_item_ids
-        if isinstance(batch_item_ids, (set, frozenset))
-        else set(batch_item_ids)
-    )
-    finished_set = set(finished)
-    item_bindings = tuple(
-        (str(row[2]), str(row[0]))
-        for row in rows
-        if row[2] and str(row[0]) in finished_set
-    )
+    finished_ids = tuple(str(row[0]) for row in finished)
     referenced = referenced_transactions(
-        conn, qs, finished, item_bindings, batch_item_ids=batch
+        conn,
+        qs,
+        finished_ids,
+        [(str(row[2]), str(row[0])) for row in finished if row[2]],
+        batch_item_ids=batch_item_ids,
     )
-
-    deletable = tuple(tx for tx in finished if tx not in referenced)
-    return deletable, unfinished, referenced.intersection(finished)
+    deletable = tuple(tx for tx in finished_ids if tx not in referenced)
+    return deletable, unfinished, referenced
 
 
 def referenced_transactions(
@@ -182,18 +169,18 @@ def referenced_transactions(
     ids: Iterable[str],
     queue_item_ids: Iterable[tuple[str, str]],
     *,
-    batch_item_ids: Iterable[str] = (),
+    batch_item_ids: AbstractSet[str] = frozenset(),
 ) -> set[str]:
     """Return the transaction ids a queue item in ``qs`` still names.
 
     ``queue_item_ids`` pairs each queue item id with the transaction whose
     ``queue_item_id`` column names it, because a caller may hold the queue on a
     separate read-only connection from the transactions and two transactions
-    may name the same item. Items in ``batch_item_ids`` are being deleted by the
-    current batch, so they are ignored.
+    may name the same item. Items in ``batch_item_ids`` count as deleted, so
+    they are ignored; the set is only tested for membership, never copied,
+    because a dry run passes every item it has walked so far.
     """
     transaction_ids = tuple(sorted({str(value) for value in ids if value}))
-    excluded = {str(value) for value in batch_item_ids}
     referenced: set[str] = set()
     if transaction_ids:
         placeholders = ", ".join("?" for _ in transaction_ids)
@@ -204,7 +191,7 @@ def referenced_transactions(
                 f"WHERE transaction_id IN ({placeholders})",
                 transaction_ids,
             )
-            if str(item_id) not in excluded
+            if str(item_id) not in batch_item_ids
         )
     bindings = tuple(
         (str(item_id), str(transaction_id))
@@ -212,17 +199,20 @@ def referenced_transactions(
         if item_id
     )
     if bindings:
-        placeholders = ", ".join("?" for _ in bindings)
+        item_ids = tuple(sorted({item_id for item_id, _ in bindings}))
+        placeholders = ", ".join("?" for _ in item_ids)
         existing = {
             str(row[0])
             for row in conn.execute(
                 f"SELECT id FROM {qs}.queue_items WHERE id IN ({placeholders})",
-                [item_id for item_id, _ in bindings],
+                item_ids,
             )
         }
-        for item_id, transaction_id in bindings:
-            if item_id in existing and item_id not in excluded:
-                referenced.add(transaction_id)
+        referenced.update(
+            transaction_id
+            for item_id, transaction_id in bindings
+            if item_id in existing and item_id not in batch_item_ids
+        )
     return referenced
 
 

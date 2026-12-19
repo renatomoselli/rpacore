@@ -176,16 +176,22 @@ def _mixed_transactions(tmp_path, *, queue_declared: bool):
 
 
 @pytest.mark.parametrize(
+    "scan_limit", [500, 3], ids=["wide-window", "narrow-window"]
+)
+@pytest.mark.parametrize(
     "queue_declared", [True, False], ids=["with-queue", "no-queue"]
 )
 @pytest.mark.parametrize("_prg_id", [0], ids=["PRG-22"])
 def test_prg_22_transaction_dry_run_reports_the_real_run_counts(
-    tmp_path, monkeypatch, queue_declared, _prg_id
+    tmp_path, monkeypatch, queue_declared, scan_limit, _prg_id
 ):
     transaction_path, queue_path = _mixed_transactions(
         tmp_path, queue_declared=queue_declared
     )
+    # A narrow window makes kept and recent rows straddle window boundaries
+    # and a batch stop at its delete cap with rows left in its window.
     monkeypatch.setattr(purge_module, "_BATCH_SIZE", 2)
+    monkeypatch.setattr(purge_module, "_TRANSACTION_SCAN_LIMIT", scan_limit)
     arguments = {"finished_before": CUTOFF, "queue_db_path": queue_path}
 
     dry = purge_transactions(transaction_path, dry_run=True, **arguments)
