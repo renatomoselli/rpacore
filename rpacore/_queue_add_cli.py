@@ -35,6 +35,10 @@ class _InputError(Exception):
     """A bounded input failure whose message never carries an input value."""
 
 
+class _RepeatedKeyError(ValueError):
+    """A repeated JSON key; it carries the key name, never a value."""
+
+
 def _strict_json(text: str) -> object:
     """Parse JSON refusing repeated keys, NaN/Infinity constants and non-finite floats."""
 
@@ -42,7 +46,7 @@ def _strict_json(text: str) -> object:
         result: dict[str, object] = {}
         for key, value in pairs:
             if key in result:
-                raise ValueError(f"repeated key: {key}")
+                raise _RepeatedKeyError(key)
             result[key] = value
         return result
 
@@ -149,6 +153,8 @@ def _item_from_record(record: object, line: int, created_at: datetime) -> QueueI
 def _record_at(line: int, text: str, created_at: datetime) -> QueueItem:
     try:
         record = _strict_json(text)
+    except _RepeatedKeyError as exc:
+        raise _InputError(f"line {line}: repeated key '{exc}'") from None
     except (ValueError, RecursionError):
         raise _InputError(f"line {line}: the record is not strict JSON") from None
     return _item_from_record(record, line, created_at)
