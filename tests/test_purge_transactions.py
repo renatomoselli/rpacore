@@ -848,4 +848,3 @@ def test_prg_32_failed_transaction_vacuum_keeps_the_purge(
     assert section.vacuum_error == "OperationalError"
     assert section.free_bytes == file_free_bytes(path)
     assert _remaining(path) == set()
-

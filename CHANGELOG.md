@@ -6,6 +6,17 @@ All notable user-facing changes are recorded here.
 
 ### Added
 
+- `rpacore queue purge` and `rpacore transaction purge` delete finished queue
+  items and finished transactions older than `--older-than <N>d|<N>h`, with
+  `--status`, a `--dry-run` that changes nothing, `--confirm --reason` for a
+  real run and an optional `--vacuum`. The Python API gains
+  `purge_queue_items`, `purge_transactions`, `PurgeResult` and
+  `PurgedDatabase`; `QueueItem.finished_at` records when a terminal item
+  finished and appears in the queue item JSON. No examples-repository update
+  is required.
+- Queue schema v8 adds `queue_items.finished_at`, `queue_purges` and two
+  indexes; transaction schema v12 adds `transaction_purges` and an index on
+  `exceptions.step_id`. A migrated database cannot be opened by older rpacore.
 - `[notification.email]` and `[notification.webhook]` accept `notify_on =
   "always" | "failure" | "never"` (default `"always"`), `summary` (default
   `false`), and the optional `summary_interval` and `summary_every_items`

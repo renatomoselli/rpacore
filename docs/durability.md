@@ -854,10 +854,64 @@ Invalid payloads fail item decoding without quarantine; attempts and poison
 events remain independently readable. Existing `SqliteQueue` construction and
 read methods retain their writable schema-assurance policy and unbounded list
 defaults; use the explicit read-only functions for nonmutating inspection.
-Existing queue databases must be migrated offline to schema v7 with the current
+Existing queue databases must be migrated offline to schema v8 with the current
 writable runtime before these current-schema reads are used. Inspection itself
 never migrates. Queue applications adopting the new retry timing must arrange
 later invocations or explicitly select zero delay.
+
+## Retention and Purge
+
+Finished queue items and transactions can be deleted by `rpacore queue purge`
+and `rpacore transaction purge`, or by the `purge_queue_items` and
+`purge_transactions` functions. Age counts from when work finished, never from
+when it was created: a queue item is eligible only when it is `successful` or
+`failed` and its stored `finished_at` is strictly earlier than the cutoff, and a
+transaction uses its stored finish time, or its creation time when that is
+empty. Pending, in-progress and skipped records are never purged, and a finished
+transaction with neither a finish nor a creation time is kept and counted as
+unfinished.
+
+A transaction referenced by a remaining queue item is never purged: the item's
+`transaction_id` binding, or the transaction's `queue_item_id`, must survive so
+that a later requeue can resume the transaction. A transaction purge therefore
+needs the queue database to check those references, or an explicit `--no-queue`
+(`queue_db_path=None`) declaration that no SQLite queue ever bound work in that
+database; without it, a transaction carrying a nonempty queue item binding is
+kept and counted as unverified. Older transactions saved before transaction
+schema v6 have an empty `queue_item_id` while their item still names them, which
+is why the check reads both sides.
+
+With both databases, a queue purge deletes an item and its finished bound
+transaction in one SQLite transaction across both files (one connection, the
+transaction file as main, the queue file attached, rollback journals), so a
+crash leaves neither file half of a pair. Work is deleted in batches of at most
+31 queue items or 31 transactions, with eligibility decided again inside each
+batch and at least 100 milliseconds without the write lock between batches, so a
+running worker's writes wait well inside their one-second busy timeout. An item
+that is requeued, or a transaction that gains a reference or loses its finish
+time, before its batch commits is not deleted by that batch.
+
+Every real run writes one durable record per database it may delete from:
+`queue_purges` in the queue database (schema v8) and `transaction_purges` in the
+transaction database (schema v12). A record holds the start time, cutoff,
+statuses, operator, reason and the counts deleted per table, updated in the same
+commit as each batch, and its `finished_at` is set when the run ends. A record
+whose `finished_at` is null belongs to a run that is still going or was
+interrupted: its `started_at` and its counts describe what it deleted so far,
+and a later run writes a new record. A dry run writes nothing.
+
+Deleting rows does not shrink a database file. The freed pages go to SQLite's
+freelist (`PRAGMA freelist_count` times `PRAGMA page_size` is the free space a
+purge reports as `free_bytes`) and are reused by later writes, but the file keeps
+its size. To reclaim space, run `VACUUM` (`--vacuum`) after a purge when the
+workers can be stopped: it needs up to twice the size of the file in free disk
+space, cannot run inside a transaction or beside a connection holding the write
+lock, and keeps the database's journal policy. A failed `VACUUM` does not undo
+the purge; it is reported separately. Without stopping the workers, use
+`VACUUM INTO 'copy.db'` to write a compacted copy and then move it into place, or
+leave the free pages to be reused. An interrupted or failed run can be rerun
+safely: committed batches and their record counts stay, and the rerun recomputes
+what is left.
 
 ## Transaction Persistence
 
@@ -1001,14 +1055,14 @@ The current transaction persistence component is recorded as:
 
 ```text
 component = "transactions"
-version   = 11
+version   = 12
 ```
 
 The SQLite queue records its own component version:
 
 ```text
 component = "queue"
-version   = 7
+version   = 8
 ```
 
 This lets transaction and queue tables safely coexist in one SQLite file if a
@@ -1023,7 +1077,7 @@ transaction schema and never migrates.
 ## Migrations
 
 Transaction schema migrations are explicit and sequential. The current latest
-transaction schema is version 11.
+transaction schema is version 12.
 
 Version 1 stores:
 
@@ -1104,8 +1158,18 @@ an un-migrated v10 file without writing it. After migration, a schema version
 11 database cannot be opened by an older rpacore; there is no downgrade path,
 so stop workers and back up before upgrading.
 
+Version 12 adds the durable transaction purge record `transaction_purges`
+(`sequence`, `started_at`, nullable `finished_at`, `finished_before`, `statuses`,
+`operator`, `reason` and JSON `deleted` counts) and an index on
+`exceptions.step_id`, so deleting a step does not scan every exception row. It
+creates only the new table and index; every existing row keeps its values. A v11
+database is migrated by a write-capable call before read-only inspection works,
+and after migration a schema version 12 database cannot be opened by an older
+rpacore; there is no downgrade path, so stop workers and back up before
+upgrading.
+
 Private-development databases created before component schema versions are still
-readable. When opened, they are migrated to transaction schema version 11 by
+readable. When opened, they are migrated to transaction schema version 12 by
 adding missing columns and recording the component version.
 
 Migration defaults must not invent execution history. Current legacy defaults
@@ -1147,10 +1211,16 @@ Version 7 adds `priority` (`INTEGER NOT NULL DEFAULT 0`) and a nullable
 `(status, priority DESC, deadline IS NULL, deadline, created_at, id)` backing
 the claim order; existing items get priority 0 and no deadline, so a queue that
 sets neither keeps its previous `(created_at, id)` claim order, with items,
-attempts, admin events and poison events unchanged. The
+attempts, admin events and poison events unchanged. Version 8 adds
+`queue_items.finished_at` (the terminal item's finish time, backfilled from the
+latest attempt, admin or poison event time, else the creation time, as canonical
+UTC text), the `queue_purges` record table and the
+`idx_queue_items_status_finished_at` and `idx_queue_items_transaction_id`
+indexes; non-finished items stay null, and an unparsable stored event time is
+skipped rather than blocking the upgrade. The
 whole sequential upgrade from any supported version
 (every schema change, data update and version-marker write from the starting
-schema through version 7) commits or rolls back as one transaction. If a
+schema through version 8) commits or rolls back as one transaction. If a
 statement is rejected before execution, an exception occurs between
 statements, or the process is killed before commit, the next writable open can
 retry from the prior schema, rows, and version marker. The queue sets journal

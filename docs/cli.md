@@ -433,6 +433,51 @@ state and use the Python API `SqliteQueue.list_admin_events(item_id)` before
 retrying an unacknowledged call. There is no admin-event CLI command;
 `queue show` alone cannot establish whether that call applied.
 
+### Queue purge
+
+```bash
+rpacore queue purge --older-than 30d --dry-run --db path/to/queue.db
+rpacore queue purge --older-than 30d --confirm --reason "Nightly retention" \
+  --transaction-db path/to/rpacore.db --db path/to/queue.db --json
+```
+
+`purge` deletes finished queue items older than a cutoff, with their attempts,
+administrative events and poison events, and reports what it deleted. It is a
+write path: `--dry-run` reports what would be deleted and changes nothing, and
+`--confirm` performs the deletion.
+
+| Option | Meaning |
+| --- | --- |
+| `--older-than <N>d` or `<N>h` | Required retention duration; N is a positive integer, at most 36500 days or 876000 hours. The cutoff is the start time minus the duration and is printed in the result. |
+| `--status VALUE` | Repeat for a union of `successful` and `failed`, the default when omitted. A `pending` or `in_progress` item is never eligible. |
+| `--dry-run` | Report counts only. Exactly one of `--dry-run` and `--confirm` is required. |
+| `--confirm` | Delete. Requires a nonblank `--reason`. |
+| `--reason TEXT` | Recorded in the durable purge record; required with `--confirm`, unused on a dry run, and never printed. |
+| `--vacuum` | After the last batch, run `VACUUM` on every database the run deleted from. Refused with `--dry-run`. |
+| `--transaction-db PATH` | Transaction database whose finished bound transactions are deleted with their items. |
+| `--db PATH`, `--config PATH` | Queue database selection, as for the other queue commands. |
+| `--json` | Write the `queue:purge` envelope instead of human lines. |
+
+Storage selection: the queue database follows `--db`, then `--config`, then the
+nearest project manifest and its sibling `config.toml`. The transaction database
+is `--transaction-db` when given; otherwise, with `--config`, the config's
+`transaction_db_path`; in project mode, the manifest's
+`[storage].transaction_db_path`; and none when only `--db` is given. Every
+selected database file must already exist; a missing file is refused and none is
+created.
+
+An item is eligible only when its status is `successful` or `failed` and its
+stored finish time is strictly earlier than the cutoff. Its bound transaction is
+deleted in the same commit only when it too is `successful` or `failed` and no
+remaining queue item references it; otherwise it is kept and counted. Without a
+transaction database every bound item's transaction is counted as kept. Work is
+deleted in bounded batches so running workers keep the write lock.
+
+Exit codes: `0` on success; `1` for storage, batch or record failures (earlier
+batches may already be deleted and recorded, and rerunning is safe) and when a
+requested `VACUUM` failed after a committed purge; `2` for invalid arguments,
+before any storage is selected.
+
 ### Queue machine-readable compatibility
 
 Queue JSON has its own `schema_version: 3`, independent of transaction/export
@@ -480,9 +525,26 @@ status counts. The add and stats shapes are checked against
 `tests/fixtures/record-contracts/cli-queue-add-v3.json` and
 `tests/fixtures/record-contracts/cli-queue-stats-v3.json`.
 
+`queue purge` uses the same schema version with its own closed shape:
+
+```json
+{"schema_version":3,"command":"queue:purge","dry_run":false,"finished_before":"2026-11-19T12:00:00.000000+00:00","statuses":["failed","successful"],"databases":[{"component":"queue","deleted":{"queue_admin_events":1,"queue_attempts":2,"queue_items":1,"queue_poison_events":0},"purge_id":1,"free_bytes":4096,"vacuumed":false,"vacuum_error":null}],"kept":{"referenced":1,"unverified":0,"unfinished":1}}
+```
+
+`databases` holds one object per database the run deleted from or, on a dry run,
+would delete from: `component` is `queue` or `transactions`; `deleted` counts
+every table of that component, zero included; `purge_id` is this run's durable
+record id, null on a dry run; `free_bytes` is the file's free space after the
+run; `vacuumed` says whether a requested `VACUUM` succeeded, and `vacuum_error`
+names the exception type when it failed. `kept` counts finished transactions
+left because a remaining item references them (`referenced`), because no queue
+was given to check them (`unverified`), or because they are not finished
+(`unfinished`). The shape is checked against
+`tests/fixtures/record-contracts/cli-queue-purge-v3.json`.
+
 | Record | Exact fields and types |
 | --- | --- |
-| Item (`list` and `show`) | `id`, `reference`, `status`, `created_at`, `claimed_by`, `transaction_id`: strings; `retry_count`, `priority`: integers; `claimed_at`, `available_at`, `deadline`: string or null. `status` is `pending`, `in_progress`, `successful` or `failed`. Empty worker/transaction strings mean unassigned/unbound. `priority` ranges from -100 to 100; `deadline` is an ISO-8601 string or null. |
+| Item (`list` and `show`) | `id`, `reference`, `status`, `created_at`, `claimed_by`, `transaction_id`: strings; `retry_count`, `priority`: integers; `claimed_at`, `available_at`, `deadline`, `finished_at`: string or null. `status` is `pending`, `in_progress`, `successful` or `failed`. Empty worker/transaction strings mean unassigned/unbound. `priority` ranges from -100 to 100; `deadline` and `finished_at` are ISO-8601 strings or null. `finished_at` is the terminal item's finish time, null while pending or in progress. |
 | Attempt | `sequence`: integer; `item_id`, `claimed_by`, `started_at`: strings; `finished_at`: string or null; `outcome`: string or null. Outcomes are `successful`, `retry_scheduled`, `failed`, `lease_expired`, `admin_override`; null denotes an open attempt. |
 | Poison event | `sequence`: integer; `item_id`, `error_type`, `created_at`: strings. `error_type` is the recorded parser error type, not an error message. |
 
@@ -505,7 +567,8 @@ saved under schema 2 (cursor format v1) are still accepted, `queue list` keeps
 Human list/show output includes `available_at` (the next eligible UTC instant),
 `priority`, and `deadline`, with `(none)` when no delay or deadline is
 outstanding (`Priority:`/`Deadline:` lines in `queue show`; `priority=`/
-`deadline=` on each `queue list` line). A pending item can be delayed: it is
+`deadline=` on each `queue list` line). `queue show` also prints a `Finished:`
+line, `(none)` for an item that has not finished. A pending item can be delayed: it is
 still listed and does not become claimed merely because inspection observes it.
 A drain-once worker may have returned normally while delayed work remains;
 invoke it again at or after this instant through your scheduler or supervisor.
@@ -576,6 +639,43 @@ exact match against application metadata; applications choose their own values.
 Human continuation instructions apply whether the database was selected with
 `--db` or resolved from the project manifest.
 
+### Transaction purge
+
+```bash
+rpacore transaction purge --older-than 90d --dry-run --db path/to/rpacore.db --no-queue
+rpacore transaction purge --older-than 90d --confirm --reason "Retention" \
+  --db path/to/rpacore.db --queue-db path/to/queue.db --json
+```
+
+`purge` deletes `successful` and `failed` transactions older than a cutoff,
+with their steps, exceptions, history, metadata and artifacts. A transaction's
+age uses its stored finish time, or its creation time when that is empty. A
+`pending`, `in_progress` or `skipped` transaction, and a finished one with
+neither a finish nor a creation time, is never deleted.
+
+It takes the same `--older-than`, `--status`, `--dry-run`, `--confirm`,
+`--reason`, `--vacuum` and `--json` options as
+[`queue purge`](#queue-purge), plus:
+
+| Option | Meaning |
+| --- | --- |
+| `--db PATH` | Transaction database, as for the other transaction commands. |
+| `--queue-db PATH` | Queue database used to keep a transaction that an item still references. |
+| `--no-queue` | Declare that no SQLite queue ever bound transactions in this database. |
+
+`--queue-db` and `--no-queue` are exclusive, and `--db` requires one of them.
+Without either flag, project mode uses the project's configured queue database.
+The queue matters because a transaction referenced by a remaining item must
+survive so that item's requeue can resume it; with no queue, rpacore cannot
+check that reference, so a transaction carrying a nonempty queue item binding is
+kept and counted as unverified. Use `--no-queue` only when no SQLite queue ever
+bound work in this database. A referenced transaction is kept and counted; an
+orphan that no item names is deleted.
+
+Exit codes are the same as `queue purge`: `0` on success; `1` for storage, batch
+or record failures and for a failed `VACUUM` after a committed purge; `2` for
+invalid arguments, before any storage is selected.
+
 ### Machine-readable compatibility
 
 List and show now emit `schema_version: 4` to expose stored outcome truth
@@ -603,7 +703,13 @@ exception, `original_exception_class` and `cause_exception_classes`. Consumers
 still on CLI v2 must also unwrap list entries as `entry.transaction` and read
 the outcome beside the record. There is no compatibility-mode flag.
 
-The SQLite transaction schema is 11 and export is format v3; query/cursor-v1 is
+`transaction purge` uses the same schema version with the `transaction:purge`
+command and the same envelope fields as `queue purge`, with `databases` holding
+only `transactions` sections (or the shared file's sections when the queue and
+transaction databases are the same file). Its shape is checked against
+`tests/fixtures/record-contracts/cli-transaction-purge-v4.json`.
+
+The SQLite transaction schema is 12 and export is format v3; query/cursor-v1 is
 unchanged. A database still at schema 10 must be migrated by a write-capable
 call before read-only inspection works; see
 [Migrations](durability.md#migrations).

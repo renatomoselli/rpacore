@@ -4112,7 +4112,7 @@ def _set_future_transaction_schema(transaction_db):
     conn = sqlite3.connect(transaction_db)
     try:
         conn.execute(
-            "UPDATE rpacore_schema_versions SET version = 12 "
+            "UPDATE rpacore_schema_versions SET version = 13 "
             "WHERE component = 'transactions'"
         )
         conn.commit()
@@ -4285,7 +4285,7 @@ _DISK_IO_ERROR = sqlite3.OperationalError("disk I/O error")
     ("future_schema", "errors", "expected"),
     [
         (False, [_DISK_IO_ERROR], sqlite3.OperationalError),
-        # No injected error: the real compatibility read rejects version 12.
+        # No injected error: the real compatibility read rejects version 13.
         (True, [], RuntimeError),
     ],
     ids=["disk-io", "future-schema"],
@@ -4305,7 +4305,7 @@ def test_startup_transaction_prepare_non_transient_error_is_not_retried(
         _run_startup(queue, transaction_db, caplog, summaries)
 
     if future_schema:
-        assert "version 12" in str(raised.value)
+        assert "version 13" in str(raised.value)
         assert Path(transaction_db).read_bytes() == before
     else:
         assert raised.value is _DISK_IO_ERROR
@@ -4325,7 +4325,7 @@ def test_startup_transaction_prepare_first_attempt_runs_when_already_stopped(
     stop = threading.Event()
     stop.set()
     summaries = []
-    with pytest.raises(RuntimeError, match="version 12"):
+    with pytest.raises(RuntimeError, match="version 13"):
         _run_startup(queue, transaction_db, caplog, summaries, stop_event=stop)
 
     assert trace.attempts == 1

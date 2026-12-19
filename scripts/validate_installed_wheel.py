@@ -43,7 +43,7 @@ _FROZEN_PUBLIC_EXPORTS = (
     "atomic_output_path", "bind_log_context", "build_credential_provider", "build_notifiers",
     "configure_logger", "dispatch", "execute_transaction", "find_project_manifest",
     "generate_report", "get_logger", "get_queue_item", "list_transactions", "load_config",
-    "load_project_manifest", "load_transaction", "optional_config", "purge_queue_items", "query_queue_attempts",
+    "load_project_manifest", "load_transaction", "optional_config", "purge_queue_items", "purge_transactions", "query_queue_attempts",
     "query_queue_items", "query_queue_poison_events", "query_queue_stats", "query_transactions",
     "render_html", "render_json", "render_text", "require_config", "require_section",
     "resolve_config_path", "resolve_config_paths", "resolve_project_entrypoint",
@@ -144,6 +144,8 @@ from rpacore import (
     OutcomeCategory,
     OutcomeReport,
     ProcessContext,
+    PurgeResult,
+    PurgedDatabase,
     QueueStats,
     ReportRecord,
     RetryDisposition,
@@ -153,6 +155,8 @@ from rpacore import (
     SystemException,
     Transaction,
     generate_report,
+    purge_queue_items,
+    purge_transactions,
     query_queue_stats,
     query_transactions,
     save_transaction,
@@ -421,6 +425,7 @@ import subprocess
 import sys
 import tomllib
 import zipfile
+from datetime import datetime, timezone
 
 # Provisioned tooling and --no-isolation avoid build dependency installation.
 # PIP_NO_INDEX disables pip index lookups; it does not block arbitrary network I/O.
@@ -438,8 +443,10 @@ def run(command, cwd):
 # The installed console script and top-level APIs inspect disposable queue storage.
 from contextlib import closing
 from rpacore import (
-    QueueItem, QueuePage, QueueStats, SqliteQueue, get_queue_item, query_queue_items,
-    query_queue_attempts, query_queue_poison_events, query_queue_stats,
+    PurgeResult, PurgedDatabase, QueueItem, QueuePage, QueueStats, QueueStatus,
+    SqliteQueue, Transaction, get_queue_item, purge_queue_items, purge_transactions,
+    query_queue_items, query_queue_attempts, query_queue_poison_events,
+    query_queue_stats, save_transaction,
 )
 queue_path = root / "inspection-queue.db"
 queue = SqliteQueue({"db_path": str(queue_path)})
@@ -550,6 +557,55 @@ for command, item_id, selector, as_json in (
     assert missing.returncode == 1 and missing.stdout == "" and "not found" in missing.stderr, missing
     assert "reason-secret" not in missing.stderr
 print("Installed confirmed queue administration commands passed")
+
+# Retention: installed purge APIs and console commands, dry run then confirmed.
+old_finish = "2020-01-01T00:00:00.000000+00:00"
+retention_queue_path = root / "retention-queue.db"
+retention_queue = SqliteQueue({"db_path": str(retention_queue_path)})
+retention_queue.add(QueueItem(
+    id="retention-item", reference="retention", payload={}, status=QueueStatus.SUCCESSFUL,
+    finished_at=datetime.fromisoformat(old_finish),
+))
+api_result = purge_queue_items(
+    str(retention_queue_path), finished_before=datetime.now(timezone.utc), dry_run=True,
+)
+assert isinstance(api_result, PurgeResult) and isinstance(api_result.databases[0], PurgedDatabase)
+for confirmed in (False, True):
+    arguments = console + [
+        "queue", "purge", "--older-than", "1d", "--db", str(retention_queue_path), "--json",
+    ] + (["--confirm", "--reason", "installed-wheel retention"] if confirmed else ["--dry-run"])
+    result = run(arguments, root)
+    payload = json.loads(result.stdout)
+    assert payload["command"] == "queue:purge" and payload["schema_version"] == 3, result
+    assert payload["databases"][0]["purge_id"] == (1 if confirmed else None), result
+    assert payload["databases"][0]["deleted"]["queue_items"] == 1, result
+    assert result.stderr == "", result
+
+retention_tx_path = root / "retention-transactions.db"
+retention_tx = Transaction(reference="retention-tx", definition_identity="retention/v1")
+save_transaction(retention_tx, str(retention_tx_path))
+with closing(sqlite3.connect(retention_tx_path)) as connection, connection:
+    connection.execute(
+        "UPDATE transactions SET status = 'successful', finished_at = ? WHERE id = ?",
+        (old_finish, retention_tx.id),
+    )
+api_result = purge_transactions(
+    str(retention_tx_path), finished_before=datetime.now(timezone.utc),
+    queue_db_path=None, dry_run=True,
+)
+assert isinstance(api_result, PurgeResult) and api_result.databases[0].component == "transactions"
+for confirmed in (False, True):
+    arguments = console + [
+        "transaction", "purge", "--older-than", "1d", "--db", str(retention_tx_path),
+        "--no-queue", "--json",
+    ] + (["--confirm", "--reason", "installed-wheel retention"] if confirmed else ["--dry-run"])
+    result = run(arguments, root)
+    payload = json.loads(result.stdout)
+    assert payload["command"] == "transaction:purge" and payload["schema_version"] == 4, result
+    assert payload["databases"][0]["purge_id"] == (1 if confirmed else None), result
+    assert payload["databases"][0]["deleted"]["transactions"] == 1, result
+    assert result.stderr == "", result
+print("Installed queue and transaction purge commands passed: dry run then confirmed")
 
 # Separate drain-once processes, suitable for an external scheduler. No task is
 # registered: the test proves durable timing and bound-transaction recovery.

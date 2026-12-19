@@ -27,6 +27,11 @@ The long-running worker follows the same boundary: `rpacore._worker` is a
 private implementation detail. Import `run_queue_worker`, `QueueWorkerSummary`
 and `QueueWorkerStopReason` from `rpacore`.
 
+Retention follows the same boundary: import `purge_queue_items`,
+`purge_transactions`, `PurgeResult` and `PurgedDatabase` from `rpacore`. The
+`_purge`, `_purge_rules` and `_purge_cli` modules are private implementation
+details, as are the purge record tables behind them.
+
 `rpacore.testing` is a public submodule even though it is not re-exported from
 the top-level package. Import `check_queue_provider` from `rpacore.testing` to
 check a custom `QueueProvider` against the obligations `run_queue_loop` relies
