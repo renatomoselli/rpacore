@@ -60,7 +60,7 @@ def queue_candidates(
         return []
     placeholders = ", ".join("?" for _ in statuses)
     query = (
-        f"SELECT id, transaction_id FROM {qs}.queue_items "
+        f"SELECT id, transaction_id, finished_at FROM {qs}.queue_items "
         f"WHERE status IN ({placeholders}) AND finished_at < ?"
     )
     params: list[object] = [*statuses, cutoff_text]
@@ -156,7 +156,12 @@ def bound_transaction_plan(
     if not finished:
         return (), unfinished, set()
 
-    batch = set(batch_item_ids)
+    # Batch ids are filtered in Python below, never bound as an SQL IN list.
+    batch = (
+        batch_item_ids
+        if isinstance(batch_item_ids, (set, frozenset))
+        else set(batch_item_ids)
+    )
     finished_set = set(finished)
     item_bindings = tuple(
         str(row[2]) for row in rows if row[2] and str(row[0]) in finished_set
