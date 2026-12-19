@@ -191,6 +191,26 @@ def configure_rollback_journal(connection: sqlite3.Connection) -> str:
     return journal_mode
 
 
+def require_delete_journal_mode(
+    connection: sqlite3.Connection,
+    schema: str = "main",
+    *,
+    label: str = "Journal mode check",
+) -> None:
+    """Require SQLite's rollback (DELETE) journal mode on one schema.
+
+    A WAL database is refused: the supported stdlib SQLite runtimes can lose
+    committed data to the multi-connection WAL-reset race.
+    """
+    journal_mode = str(
+        connection.execute(f"PRAGMA {schema}.journal_mode").fetchone()[0]
+    ).lower()
+    if journal_mode != "delete":
+        raise RuntimeError(
+            f"{label} requires rollback journal mode; got {journal_mode!r}"
+        )
+
+
 def database_header_journal_mode(db_path: str, *, field: str) -> str:
     """Read the SQLite header without opening a connection or WAL sidecar."""
     validated = validate_durable_sqlite_path(db_path, field=field)

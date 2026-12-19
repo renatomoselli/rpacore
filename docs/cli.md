@@ -531,8 +531,9 @@ status counts. The add and stats shapes are checked against
 {"schema_version":3,"command":"queue:purge","dry_run":false,"finished_before":"2026-11-19T12:00:00.000000+00:00","statuses":["failed","successful"],"databases":[{"component":"queue","deleted":{"queue_admin_events":1,"queue_attempts":2,"queue_items":1,"queue_poison_events":0},"purge_id":1,"free_bytes":4096,"vacuumed":false,"vacuum_error":null}],"kept":{"referenced":1,"unverified":0,"unfinished":1}}
 ```
 
-`databases` holds one object per database the run deleted from or, on a dry run,
-would delete from: `component` is `queue` or `transactions`; `deleted` counts
+`databases` holds one object per database the run recorded, including a section
+with zero counts when it examined a database but deleted nothing: `component` is
+`queue` or `transactions`; `deleted` counts
 every table of that component, zero included; `purge_id` is this run's durable
 record id, null on a dry run; `free_bytes` is the file's free space after the
 run; `vacuumed` says whether a requested `VACUUM` succeeded, and `vacuum_error`

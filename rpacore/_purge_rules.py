@@ -164,31 +164,13 @@ def bound_transaction_plan(
     )
     finished_set = set(finished)
     item_bindings = tuple(
-        str(row[2]) for row in rows if row[2] and str(row[0]) in finished_set
+        (str(row[2]), str(row[0]))
+        for row in rows
+        if row[2] and str(row[0]) in finished_set
     )
-    referenced: set[str] = set()
-
-    # One IN list per statement: the batch exclusion happens in Python.
-    query = (
-        f"SELECT transaction_id, id FROM {qs}.queue_items WHERE "
-        f"transaction_id IN ({', '.join('?' for _ in finished)})"
+    referenced = referenced_transactions(
+        conn, qs, finished, item_bindings, batch_item_ids=batch
     )
-    referenced.update(
-        str(transaction_id)
-        for transaction_id, item_id in conn.execute(query, finished)
-        if str(item_id) not in batch
-    )
-    if item_bindings:
-        query = (
-            f"SELECT DISTINCT t.id, qi.id FROM {ts}.transactions t "
-            f"JOIN {qs}.queue_items qi ON qi.id = t.queue_item_id WHERE "
-            f"t.queue_item_id IN ({', '.join('?' for _ in item_bindings)})"
-        )
-        referenced.update(
-            str(transaction_id)
-            for transaction_id, item_id in conn.execute(query, item_bindings)
-            if str(item_id) not in batch
-        )
 
     deletable = tuple(tx for tx in finished if tx not in referenced)
     return deletable, unfinished, referenced.intersection(finished)
@@ -200,17 +182,18 @@ def referenced_transactions(
     ids: Iterable[str],
     queue_item_ids: Iterable[tuple[str, str]],
     *,
-    excluding_items: Iterable[str] = (),
+    batch_item_ids: Iterable[str] = (),
 ) -> set[str]:
     """Return the transaction ids a queue item in ``qs`` still names.
 
     ``queue_item_ids`` pairs each queue item id with the transaction whose
     ``queue_item_id`` column names it, because a caller may hold the queue on a
     separate read-only connection from the transactions and two transactions
-    may name the same item. Items in ``excluding_items`` are ignored.
+    may name the same item. Items in ``batch_item_ids`` are being deleted by the
+    current batch, so they are ignored.
     """
     transaction_ids = tuple(sorted({str(value) for value in ids if value}))
-    excluded = {str(value) for value in excluding_items}
+    excluded = {str(value) for value in batch_item_ids}
     referenced: set[str] = set()
     if transaction_ids:
         placeholders = ", ".join("?" for _ in transaction_ids)

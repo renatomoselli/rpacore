@@ -42,6 +42,7 @@ from rpacore._sqlite import (
     ensure_database_compatibility,
     qualified_schema_version,
     require_current_schema,
+    require_delete_journal_mode,
 )
 from rpacore._validation import type_error, value_error
 from rpacore.queue import QueueStatus, _admin_reason, _prepare_queue_database
@@ -68,6 +69,33 @@ def _write_transaction(conn: sqlite3.Connection) -> Iterator[None]:
         raise
     else:
         conn.execute("COMMIT")
+
+
+def _resolve_database_pair(
+    db_path: str,
+    other_path: str | None,
+    *,
+    label: str,
+    other_label: str,
+) -> tuple[Path, Path | None, bool]:
+    """Resolve one or two database files and say whether they are the same file.
+
+    Each given path must name an existing file; the returned other path is None
+    when it was not given, and same_file is False in that case.
+    """
+    path = Path(db_path).resolve()
+    if not path.is_file():
+        raise FileNotFoundError(f"{label} database not found: {path}")
+    if other_path is None:
+        return path, None, False
+    other = Path(other_path).resolve()
+    if not other.is_file():
+        raise FileNotFoundError(f"{other_label} database not found: {other}")
+    try:
+        same_file = os.path.samefile(path, other)
+    except OSError:
+        same_file = other == path
+    return path, other, same_file
 
 
 @dataclass(frozen=True)
@@ -107,10 +135,13 @@ def purge_queue_items(
     operator: str | None = None,
     vacuum: bool = False,
 ) -> PurgeResult:
-    """Delete finished queue items older than ``finished_before``.
+    """Delete finished queue items older than ``finished_before`` in batches.
 
-    Deletes one batch and writes one ``queue_purges`` record with the rows it
-    deleted.
+    Deletes at most ``_BATCH_SIZE`` items per write transaction and writes one
+    ``queue_purges`` record in the queue database, plus one ``transaction_purges``
+    record when a transaction database is given; each record is updated with the
+    rows its batches deleted. Returns the kept counts for transactions left
+    unfinished, referenced by remaining items, or unverifiable without a queue.
     """
     cutoff = _validated_cutoff(finished_before)
     selected = _validated_statuses(statuses)
@@ -125,16 +156,9 @@ def purge_queue_items(
         )
     reason_text = _admin_reason(reason)
     operator_text = _operator_text(operator)
-    queue_path = Path(db_path).resolve()
-    if not queue_path.is_file():
-        raise FileNotFoundError(f"Queue database not found: {queue_path}")
-    transaction_path: Path | None = None
-    if transaction_db_path is not None:
-        transaction_path = Path(transaction_db_path).resolve()
-        if not transaction_path.is_file():
-            raise FileNotFoundError(
-                f"Transaction database not found: {transaction_path}"
-            )
+    queue_path, transaction_path, same_file = _resolve_database_pair(
+        db_path, transaction_db_path, label="Queue", other_label="Transaction"
+    )
 
     _prepare_queue_database(str(queue_path))
     if transaction_path is not None:
@@ -144,12 +168,6 @@ def purge_queue_items(
         finally:
             transaction_conn.close()
 
-    same_file = False
-    if transaction_path is not None:
-        try:
-            same_file = os.path.samefile(queue_path, transaction_path)
-        except OSError:
-            same_file = transaction_path == queue_path
     if transaction_path is not None:
         conn = persistence._connect(str(transaction_path))
         queue_schema = "main"
@@ -170,7 +188,7 @@ def purge_queue_items(
             has_transaction_file=transaction_path is not None,
         )
         if transaction_path is not None:
-            _require_delete_journal(conn, "main")
+            require_delete_journal_mode(conn, "main", label="Purge across files")
         started_at = utc_text(_clock.now_utc())
         with _write_transaction(conn):
             queue_purge_id = _insert_purge_record(
@@ -354,22 +372,9 @@ def _dry_run_queue(
     """
     cutoff_text = finished_at_text(cutoff)
     assert cutoff_text is not None
-    queue_path = Path(db_path).resolve()
-    if not queue_path.is_file():
-        raise FileNotFoundError(f"Queue database not found: {queue_path}")
-    transaction_path: Path | None = None
-    if transaction_db_path is not None:
-        transaction_path = Path(transaction_db_path).resolve()
-        if not transaction_path.is_file():
-            raise FileNotFoundError(
-                f"Transaction database not found: {transaction_path}"
-            )
-    same_file = False
-    if transaction_path is not None:
-        try:
-            same_file = os.path.samefile(queue_path, transaction_path)
-        except OSError:
-            same_file = transaction_path == queue_path
+    queue_path, transaction_path, same_file = _resolve_database_pair(
+        db_path, transaction_db_path, label="Queue", other_label="Transaction"
+    )
 
     if transaction_path is not None:
         conn = _open_readonly_database(
@@ -498,6 +503,38 @@ def _dry_run_queue(
     )
 
 
+def _plan_transaction_batch(
+    rows: Iterable[sqlite3.Row],
+    cutoff: datetime,
+    referenced: set[str],
+    queue_declared: bool,
+) -> tuple[list[str], int, int, int]:
+    """Split one transaction batch into deletable ids and kept counts.
+
+    Returns ``(deletable, kept_unfinished, kept_referenced, kept_unverified)``.
+    A row with no readable finish time is unfinished; a finished row before the
+    cutoff is kept when a queue item references it, and without a declared queue
+    when it still carries a queue binding that cannot be checked.
+    """
+    deletable: list[str] = []
+    kept_unfinished = 0
+    kept_referenced = 0
+    kept_unverified = 0
+    for row in rows:
+        finish = transaction_finish_time(row)
+        if finish is None:
+            kept_unfinished += 1
+        elif finish < cutoff:
+            transaction_id = str(row["id"])
+            if transaction_id in referenced:
+                kept_referenced += 1
+            elif not queue_declared and row["queue_item_id"]:
+                kept_unverified += 1
+            else:
+                deletable.append(transaction_id)
+    return deletable, kept_unfinished, kept_referenced, kept_unverified
+
+
 def purge_transactions(
     db_path: str,
     *,
@@ -529,27 +566,15 @@ def purge_transactions(
         )
     reason_text = _admin_reason(reason)
     operator_text = _operator_text(operator)
-    transaction_path = Path(db_path).resolve()
-    if not transaction_path.is_file():
-        raise FileNotFoundError(f"Transaction database not found: {transaction_path}")
-    queue_path: Path | None = None
-    if queue_db_path is not None:
-        queue_path = Path(queue_db_path).resolve()
-        if not queue_path.is_file():
-            raise FileNotFoundError(f"Queue database not found: {queue_path}")
+    transaction_path, queue_path, same_file = _resolve_database_pair(
+        db_path, queue_db_path, label="Transaction", other_label="Queue"
+    )
 
     prepare_conn = persistence._connect(str(transaction_path))
     try:
         persistence._ensure_schema(prepare_conn)
     finally:
         prepare_conn.close()
-
-    same_file = False
-    if queue_path is not None:
-        try:
-            same_file = os.path.samefile(transaction_path, queue_path)
-        except OSError:
-            same_file = queue_path == transaction_path
 
     conn = persistence._connect(str(transaction_path))
     queue_conn: sqlite3.Connection | None = None
@@ -596,9 +621,7 @@ def purge_transactions(
                 eligible = []
                 for row in rows:
                     finish = transaction_finish_time(row)
-                    if finish is None:
-                        kept_unfinished += 1
-                    elif finish < cutoff:
+                    if finish is not None and finish < cutoff:
                         eligible.append(row)
                 referenced: set[str] = set()
                 if eligible and queue_path is not None:
@@ -620,15 +643,17 @@ def purge_transactions(
                             )
                         finally:
                             queue_conn.execute("ROLLBACK")
-                deletable = []
-                for row in eligible:
-                    transaction_id = str(row["id"])
-                    if transaction_id in referenced:
-                        kept_referenced += 1
-                    elif queue_path is None and row["queue_item_id"]:
-                        kept_unverified += 1
-                    else:
-                        deletable.append(transaction_id)
+                (
+                    deletable,
+                    batch_unfinished,
+                    batch_referenced,
+                    batch_unverified,
+                ) = _plan_transaction_batch(
+                    rows, cutoff, referenced, queue_path is not None
+                )
+                kept_unfinished += batch_unfinished
+                kept_referenced += batch_referenced
+                kept_unverified += batch_unverified
                 if deletable:
                     for table, count in delete_transaction_rows(
                         conn, "main", deletable, count_only=False
@@ -688,20 +713,9 @@ def _dry_run_transactions(
     queue_db_path: str | None,
 ) -> PurgeResult:
     """Count what a transaction purge would delete, reading every file read-only."""
-    transaction_path = Path(db_path).resolve()
-    if not transaction_path.is_file():
-        raise FileNotFoundError(f"Transaction database not found: {transaction_path}")
-    queue_path: Path | None = None
-    if queue_db_path is not None:
-        queue_path = Path(queue_db_path).resolve()
-        if not queue_path.is_file():
-            raise FileNotFoundError(f"Queue database not found: {queue_path}")
-    same_file = False
-    if queue_path is not None:
-        try:
-            same_file = os.path.samefile(transaction_path, queue_path)
-        except OSError:
-            same_file = queue_path == transaction_path
+    transaction_path, queue_path, same_file = _resolve_database_pair(
+        db_path, queue_db_path, label="Transaction", other_label="Queue"
+    )
 
     conn = _open_readonly_database(
         transaction_path,
@@ -746,9 +760,7 @@ def _dry_run_transactions(
                 eligible = []
                 for row in rows:
                     finish = transaction_finish_time(row)
-                    if finish is None:
-                        kept_unfinished += 1
-                    elif finish < cutoff:
+                    if finish is not None and finish < cutoff:
                         eligible.append(row)
                 referenced: set[str] = set()
                 if eligible and queue_path is not None:
@@ -763,15 +775,17 @@ def _dry_run_transactions(
                         [str(row["id"]) for row in eligible],
                         bindings,
                     )
-                deletable = []
-                for row in eligible:
-                    transaction_id = str(row["id"])
-                    if transaction_id in referenced:
-                        kept_referenced += 1
-                    elif queue_path is None and row["queue_item_id"]:
-                        kept_unverified += 1
-                    else:
-                        deletable.append(transaction_id)
+                (
+                    deletable,
+                    batch_unfinished,
+                    batch_referenced,
+                    batch_unverified,
+                ) = _plan_transaction_batch(
+                    rows, cutoff, referenced, queue_path is not None
+                )
+                kept_unfinished += batch_unfinished
+                kept_referenced += batch_referenced
+                kept_unverified += batch_unverified
                 if deletable:
                     for table, count in delete_transaction_rows(
                         conn, "main", deletable, count_only=True
@@ -883,16 +897,6 @@ def _require_current_components(
                 f"Unsupported transaction schema version {transaction_version}; "
                 f"expected {TRANSACTION_SCHEMA_VERSION}"
             )
-
-
-def _require_delete_journal(conn: sqlite3.Connection, schema: str) -> None:
-    journal_mode = str(
-        conn.execute(f"PRAGMA {schema}.journal_mode").fetchone()[0]
-    ).lower()
-    if journal_mode != "delete":
-        raise RuntimeError(
-            f"Purge across files requires a rollback journal; got {journal_mode!r}"
-        )
 
 
 def _insert_purge_record(

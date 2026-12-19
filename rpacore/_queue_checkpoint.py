@@ -4,20 +4,14 @@ import sqlite3
 from pathlib import Path
 
 import rpacore.persistence as persistence
-from rpacore._sqlite import QUEUE_SCHEMA_VERSION, qualified_schema_version
+from rpacore._sqlite import (
+    QUEUE_SCHEMA_VERSION,
+    qualified_schema_version,
+    require_delete_journal_mode,
+)
 from rpacore.exceptions import ExecutionValidationError
 from rpacore.persistence import TransactionFenceError
 from rpacore.transaction import Transaction
-
-
-def _require_delete_journal_mode(
-    conn: sqlite3.Connection, schema: str = "main", *, label: str = "transaction rollback"
-) -> None:
-    journal_mode = str(conn.execute(f"PRAGMA {schema}.journal_mode").fetchone()[0]).lower()
-    if journal_mode != "delete":
-        raise RuntimeError(
-            f"Queue claim fencing requires {label} journal mode; got {journal_mode!r}"
-        )
 
 
 def _validated_fenced_snapshot(
@@ -94,7 +88,7 @@ def _save_local_transaction_fenced(
     transaction_started = False
     try:
         persistence._ensure_schema(conn)
-        _require_delete_journal_mode(conn)
+        require_delete_journal_mode(conn, label="Queue claim fencing")
         conn.execute("BEGIN IMMEDIATE")
         transaction_started = True
         new_revision = _write_fenced_transaction_rows(
@@ -145,7 +139,7 @@ def _save_queue_transaction_fenced(
     transaction_started = False
     try:
         persistence._ensure_schema(conn)
-        _require_delete_journal_mode(conn)
+        require_delete_journal_mode(conn, label="Queue claim fencing")
         queue_schema = "main"
         if queue_path != transaction_path:
             conn.execute("ATTACH DATABASE ? AS queue_guard", (str(queue_path),))
@@ -157,7 +151,9 @@ def _save_queue_transaction_fenced(
                 f"Unsupported queue schema version {queue_version}; "
                 f"expected {QUEUE_SCHEMA_VERSION}; migrate queue and transaction databases offline"
             )
-        _require_delete_journal_mode(conn, queue_schema, label="rollback")
+        require_delete_journal_mode(
+            conn, queue_schema, label="Queue claim fencing on the queue"
+        )
 
         conn.execute("BEGIN IMMEDIATE")
         transaction_started = True

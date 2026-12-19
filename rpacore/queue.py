@@ -1187,7 +1187,7 @@ class SqliteQueue:
                     "AND claim_token = ? AND claim_token != ''",
                     (
                         new_status, new_count, next_claimed_by, due,
-                        finished_at_text(now) if new_status == "failed" else None,
+                        _finished_at_for(new_status, now),
                         item_id, claimed_by, claim_token,
                     ),
                 )
