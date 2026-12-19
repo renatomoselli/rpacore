@@ -1,0 +1,12 @@
+{
+  "schema_version": 3,
+  "command": "queue:add",
+  "added": [
+    {
+      "line": null,
+      "id": "queue-add-fixture",
+      "reference": "fixture-add"
+    }
+  ],
+  "skipped": []
+}

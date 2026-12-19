@@ -57,14 +57,8 @@ def _inspect_queue(args: argparse.Namespace) -> int:
         _print_error("item id must not be blank")
         return USAGE_ERROR
 
-    try:
-        db_path = _queue_db_path(args)
-    except Exception as exc:
-        cause = input_error_details(exc)["cause"]
-        _print_error(
-            f"Could not select queue storage ({cause}); check --db, --config, "
-            f"or the nearest {MANIFEST_NAME} and its sibling {CONFIG_NAME}"
-        )
+    db_path = _select_queue_storage(args)
+    if db_path is None:
         return EXECUTION_ERROR
 
     try:
@@ -136,6 +130,25 @@ def _queue_db_path(args: argparse.Namespace) -> str:
         return _queue_path_from_config(Path(args.config_path))
     manifest = load_project_manifest()
     return _queue_path_from_config(manifest.project_dir / CONFIG_NAME)
+
+
+def _select_queue_storage(
+    args: argparse.Namespace, *, require_existing: bool = False
+) -> str | None:
+    """Resolve queue storage, or print the shared failure and return None."""
+    try:
+        db_path = _queue_db_path(args)
+        if require_existing and not Path(db_path).is_file():
+            raise FileNotFoundError("Queue storage must be an existing file")
+    except Exception as exc:
+        cause = input_error_details(exc)["cause"]
+        requirement = "; an existing database file is required" if require_existing else ""
+        _print_error(
+            f"Could not select queue storage ({cause}); check --db, --config, "
+            f"or the nearest {MANIFEST_NAME} and its sibling {CONFIG_NAME}{requirement}"
+        )
+        return None
+    return db_path
 
 
 def _queue_path_from_config(config_path: Path) -> str:

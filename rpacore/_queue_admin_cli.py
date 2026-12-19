@@ -4,16 +4,14 @@ from __future__ import annotations
 
 import argparse
 import json
-from pathlib import Path
 
-from rpacore._doctor_errors import input_error_details
 from rpacore._queue_cli import (
     CLI_QUEUE_FORMAT_VERSION,
     EXECUTION_ERROR,
     SUCCESS,
     USAGE_ERROR,
     _print_error,
-    _queue_db_path,
+    _select_queue_storage,
 )
 from rpacore.queue import SqliteQueue
 
@@ -41,17 +39,8 @@ def _administer_queue(args: argparse.Namespace) -> int:
         _print_error("Could not prepare queue override acknowledgement; no storage was accessed")
         return EXECUTION_ERROR
 
-    try:
-        db_path = _queue_db_path(args)
-        if not Path(db_path).is_file():
-            raise FileNotFoundError("Queue storage must be an existing file")
-    except Exception as exc:
-        cause = input_error_details(exc)["cause"]
-        _print_error(
-            f"Could not select queue storage ({cause}); check --db, --config, "
-            "or the nearest rpacore.toml and its sibling config.toml; "
-            "an existing database file is required"
-        )
+    db_path = _select_queue_storage(args, require_existing=True)
+    if db_path is None:
         return EXECUTION_ERROR
 
     try:

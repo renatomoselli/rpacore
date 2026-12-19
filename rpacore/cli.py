@@ -12,6 +12,7 @@ from collections.abc import Callable, Sequence
 from pathlib import Path
 
 from rpacore import __version__
+from rpacore._queue_add_cli import _add_queue_items
 from rpacore._queue_admin_cli import _administer_queue
 from rpacore._queue_cli import _inspect_queue
 from rpacore._queue_read import QUERY_DEFAULT_LIMIT
@@ -129,6 +130,27 @@ def build_parser() -> argparse.ArgumentParser:
             else:
                 command_parser.add_argument("item_id", nargs="?", help="Optional exact queue item id selector.")
 
+    add_parser = queue_subparsers.add_parser(
+        "add",
+        help="Add one queue item or a JSON-lines file of items.",
+    )
+    add_parser.add_argument("--reference", help="Business reference for one item.")
+    add_parser.add_argument(
+        "--payload-json", dest="payload_json", help="JSON object payload. Defaults to {}."
+    )
+    add_parser.add_argument("--from-file", dest="from_file", help="JSON-lines file of items.")
+    add_parser.add_argument(
+        "--priority", type=int, default=0, help="Claim priority from -100 to 100. Defaults to 0."
+    )
+    add_parser.add_argument("--deadline", help="ISO-8601 deadline with offset or Z.")
+    add_parser.add_argument("--once", action="store_true", help="Skip references already queued.")
+    add_parser.add_argument(
+        "--create", action="store_true", help="Create the queue database when it is missing."
+    )
+    add_parser.add_argument("--db", dest="db_path", help="Queue database path.")
+    add_parser.add_argument("--config", dest="config_path", help="Configuration file path.")
+    add_parser.add_argument("--json", action="store_true", help="Write JSON to stdout.")
+
     doctor_parser = subparsers.add_parser(
         "doctor",
         help="Inspect local runtime and storage without modifying them.",
@@ -159,6 +181,8 @@ def main(argv: Sequence[str] | None = None) -> int:
     if args.command == "transaction":
         return _inspect_transactions(args)
     if args.command == "queue":
+        if args.queue_command == "add":
+            return _add_queue_items(args)
         if args.queue_command in ("complete", "fail", "requeue"):
             return _administer_queue(args)
         return _inspect_queue(args)

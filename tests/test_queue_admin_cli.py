@@ -43,7 +43,7 @@ def test_refusal_precedes_selection_and_construction(storage, monkeypatch, capsy
     before = snapshot(path.parent)
     def forbidden(*args, **kwargs):
         pytest.fail("unconfirmed command must not select or open storage")
-    monkeypatch.setattr(handler, "_queue_db_path", forbidden)
+    monkeypatch.setattr(handler, "_select_queue_storage", forbidden)
     monkeypatch.setattr(handler, "SqliteQueue", forbidden)
     for target in (path, path.parent / "missing.db"):
         assert invoke(command, target, "--json") == 2
@@ -57,7 +57,7 @@ def test_refusal_precedes_selection_and_construction(storage, monkeypatch, capsy
 def test_invalid_arguments_precede_storage(command, arguments, monkeypatch, capsys):
     def forbidden(*args, **kwargs):
         pytest.fail("invalid usage must not select or open storage")
-    monkeypatch.setattr(handler, "_queue_db_path", forbidden)
+    monkeypatch.setattr(handler, "_select_queue_storage", forbidden)
     monkeypatch.setattr(handler, "SqliteQueue", forbidden)
     try:
         result = main(["queue", command, *arguments, "--confirm", "--json"])
@@ -381,7 +381,7 @@ def test_requeue_usage_errors_never_open_storage(tmp_path, monkeypatch, capsys, 
     def forbidden(*args, **kwargs):
         pytest.fail("invalid requeue usage must not select or open storage")
 
-    monkeypatch.setattr(handler, "_queue_db_path", forbidden)
+    monkeypatch.setattr(handler, "_select_queue_storage", forbidden)
     monkeypatch.setattr(handler, "SqliteQueue", forbidden)
     cases = [
         [failed.id, "--db", str(queue.db_path), "--reason", REASON.strip()],

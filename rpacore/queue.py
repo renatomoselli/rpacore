@@ -410,33 +410,40 @@ def _selected_row_fence_params(row: sqlite3.Row, now: datetime) -> tuple[object,
     return (row["id"], row["available_at"], row["deadline"], row["priority"], available_at_text(now))
 
 
-def _insert_item(conn: sqlite3.Connection, item: QueueItem) -> None:
+_INSERT_ITEM = (
+    "INSERT INTO queue_items "
+    "(id, reference, payload, status, retry_count, created_at, claimed_by, claimed_at, "
+    "claim_token, transaction_id, available_at, fresh_attempt, priority, deadline) "
+    "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)"
+)
+
+
+def _insert_row(item: QueueItem) -> tuple[object, ...]:
+    """Validate one item and build its insert parameters without touching storage."""
     priority = checked_priority(item.priority)
     available_text = available_at_text(item.available_at)
     deadline = deadline_text(item.deadline)
     validate_json_object(item.payload, path="queue item payload")
-    conn.execute(
-        "INSERT INTO queue_items "
-        "(id, reference, payload, status, retry_count, created_at, claimed_by, claimed_at, "
-        "claim_token, transaction_id, available_at, fresh_attempt, priority, deadline) "
-        "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
-        (
-            item.id,
-            item.reference,
-            json.dumps(item.payload),
-            item.status,
-            item.retry_count,
-            item.created_at.isoformat(),
-            item.claimed_by,
-            item.claimed_at.isoformat() if item.claimed_at else None,
-            item.claim_token,
-            item.transaction_id,
-            available_text,
-            1 if item.fresh_attempt else 0,
-            priority,
-            deadline,
-        ),
+    return (
+        item.id,
+        item.reference,
+        json.dumps(item.payload),
+        item.status,
+        item.retry_count,
+        item.created_at.isoformat(),
+        item.claimed_by,
+        item.claimed_at.isoformat() if item.claimed_at else None,
+        item.claim_token,
+        item.transaction_id,
+        available_text,
+        1 if item.fresh_attempt else 0,
+        priority,
+        deadline,
     )
+
+
+def _insert_item(conn: sqlite3.Connection, item: QueueItem) -> None:
+    conn.execute(_INSERT_ITEM, _insert_row(item))
 
 
 def _open_attempt(
@@ -602,6 +609,31 @@ class SqliteQueue:
             with conn:
                 _ensure_schema(conn)
                 _insert_item(conn, item)
+        finally:
+            conn.close()
+
+    def add_many(self, items: Iterable[QueueItem]) -> None:
+        """Insert every item in one transaction; any failure stores none of them."""
+        materialized = tuple(items)
+        if not materialized:
+            return
+        # Validate and build every row before taking the write lock.
+        rows = [_insert_row(item) for item in materialized]
+        conn = _connect(self.db_path)
+        transaction_started = False
+        try:
+            with conn:
+                _ensure_schema(conn)
+            conn.execute("BEGIN IMMEDIATE")
+            transaction_started = True
+            for row in rows:
+                conn.execute(_INSERT_ITEM, row)
+            conn.execute("COMMIT")
+            transaction_started = False
+        except Exception:
+            if transaction_started:
+                conn.execute("ROLLBACK")
+            raise
         finally:
             conn.close()
 

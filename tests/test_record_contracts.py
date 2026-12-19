@@ -239,6 +239,23 @@ def test_queue_admin_v3_fixtures_match_live_output(tmp_path: Path, capsys: pytes
     assert _json_fixture(f"cli-queue-{command}-v2.json")["schema_version"] == 2
 
 
+def test_queue_add_v3_fixture_matches_live_output(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    db_path = tmp_path / "queue.db"
+    SqliteQueue({"db_path": str(db_path)})
+    assert cli_module.main([
+        "queue", "add", "--reference", "fixture-add", "--db", str(db_path), "--json",
+    ]) == 0
+    output = capsys.readouterr()
+    assert not output.err
+    payload = json.loads(output.out)
+    item_id = payload["added"][0]["id"]
+    assert SqliteQueue({"db_path": str(db_path)}).get_item(item_id) is not None
+    payload["added"][0]["id"] = "queue-add-fixture"
+    assert payload == _json_fixture("cli-queue-add-v3.json")
+
+
 def test_report_v4_complete_and_incomplete_fixtures_match_live_output() -> None:
     complete = generate_report(_fixture_failed_transaction()).record
     assert complete is not None
