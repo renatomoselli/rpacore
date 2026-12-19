@@ -200,7 +200,8 @@ def test_prg_34_queue_db_alone_purges_queue_only(tmp_path, monkeypatch, capsys):
     assert calls[0][1]["transaction_db_path"] is None
 
 
-def test_prg_35_queue_db_flag_is_forwarded(tmp_path, monkeypatch, capsys):
+@pytest.mark.parametrize("_prg_id", [0], ids=["PRG-35"])
+def test_prg_35_queue_db_flag_is_forwarded(tmp_path, monkeypatch, capsys, _prg_id):
     transaction_path = tmp_path / "transactions.db"
     queue_path = tmp_path / "queue.db"
     transaction_path.write_bytes(b"")
@@ -224,7 +225,8 @@ def test_prg_35_queue_db_flag_is_forwarded(tmp_path, monkeypatch, capsys):
     assert calls[0][1]["queue_db_path"] == str(queue_path)
 
 
-def test_prg_35_no_queue_flag_selects_no_queue(tmp_path, monkeypatch, capsys):
+@pytest.mark.parametrize("_prg_id", [0], ids=["PRG-35"])
+def test_prg_35_no_queue_flag_selects_no_queue(tmp_path, monkeypatch, capsys, _prg_id):
     transaction_path = tmp_path / "transactions.db"
     transaction_path.write_bytes(b"")
     calls = []
@@ -245,8 +247,9 @@ def test_prg_35_no_queue_flag_selects_no_queue(tmp_path, monkeypatch, capsys):
     assert calls[0][1]["queue_db_path"] is None
 
 
+@pytest.mark.parametrize("_prg_id", [0], ids=["PRG-35"])
 def test_prg_35_project_mode_reads_transaction_manifest_and_queue_config(
-    tmp_path, monkeypatch, capsys
+    tmp_path, monkeypatch, capsys, _prg_id
 ):
     root = tmp_path / "workspace" / "retention-project"
     root.mkdir(parents=True)
@@ -299,7 +302,8 @@ def test_prg_34_missing_selected_transaction_file_exits_1_and_creates_nothing(
     assert not missing.exists()
 
 
-def test_prg_35_missing_transaction_file_exits_1_and_creates_nothing(tmp_path, capsys):
+@pytest.mark.parametrize("_prg_id", [0], ids=["PRG-35"])
+def test_prg_35_missing_transaction_file_exits_1_and_creates_nothing(tmp_path, capsys, _prg_id):
     missing = tmp_path / "absent-transactions.db"
 
     assert main(
@@ -315,7 +319,8 @@ def test_prg_35_missing_transaction_file_exits_1_and_creates_nothing(tmp_path, c
     assert not missing.exists()
 
 
-def test_prg_35_missing_project_queue_file_names_both_flags(tmp_path, monkeypatch, capsys):
+@pytest.mark.parametrize("_prg_id", [0], ids=["PRG-35"])
+def test_prg_35_missing_project_queue_file_names_both_flags(tmp_path, monkeypatch, capsys, _prg_id):
     root = tmp_path / "workspace" / "retention-project"
     root.mkdir(parents=True)
     (root / "rpacore.toml").write_text(
@@ -439,8 +444,9 @@ def test_prg_34_config_without_transaction_db_path_exits_1(
     assert calls == []
 
 
+@pytest.mark.parametrize("_prg_id", [0], ids=["PRG-35"])
 def test_prg_35_project_mode_without_sibling_config_exits_1(
-    tmp_path, monkeypatch, capsys
+    tmp_path, monkeypatch, capsys, _prg_id
 ):
     root = tmp_path / "workspace" / "retention-project"
     root.mkdir(parents=True)
@@ -488,8 +494,9 @@ def test_prg_33_cutoff_is_now_minus_duration(
     assert calls[0][1]["finished_before"] == _NOW - expected
 
 
+@pytest.mark.parametrize("_prg_id", [0], ids=["PRG-35"])
 def test_prg_35_unresolvable_transaction_database_exits_1(
-    tmp_path, monkeypatch, capsys
+    tmp_path, monkeypatch, capsys, _prg_id
 ):
     monkeypatch.chdir(tmp_path)
     calls = _record_transaction_purge(monkeypatch)

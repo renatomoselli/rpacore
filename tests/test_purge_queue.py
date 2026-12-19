@@ -605,6 +605,22 @@ def test_prg_04_argument_refusals_open_no_storage(
     assert not (tmp_path / "queue.db").exists()
 
 
+@pytest.mark.parametrize("_prg_id", [0], ids=["PRG-04"])
+def test_prg_04_dry_run_validates_operator_before_storage(
+    tmp_path, monkeypatch, _prg_id
+):
+    monkeypatch.setattr(purge_module, "connect_sqlite", _fail_if_connected)
+
+    with pytest.raises(ValueError):
+        purge_queue_items(
+            str(tmp_path / "queue.db"),
+            finished_before=NOW,
+            dry_run=True,
+            operator="  ",
+        )
+    assert not (tmp_path / "queue.db").exists()
+
+
 def _finished_item(queue: SqliteQueue, reference: str) -> str:
     item = QueueItem(reference=reference, payload={})
     queue.add(item)

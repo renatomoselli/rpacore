@@ -147,6 +147,7 @@ def purge_queue_items(
     selected = _validated_statuses(statuses)
     if vacuum and dry_run:
         raise value_error("vacuum", "False when dry_run is True", vacuum)
+    operator_text = _operator_text(operator)
     if dry_run:
         return _dry_run_queue(
             db_path,
@@ -155,7 +156,6 @@ def purge_queue_items(
             transaction_db_path=transaction_db_path,
         )
     reason_text = _admin_reason(reason)
-    operator_text = _operator_text(operator)
     queue_path, transaction_path, same_file = _resolve_database_pair(
         db_path, transaction_db_path, label="Queue", other_label="Transaction"
     )
@@ -557,6 +557,7 @@ def purge_transactions(
     selected = _validated_statuses(statuses)
     if vacuum and dry_run:
         raise value_error("vacuum", "False when dry_run is True", vacuum)
+    operator_text = _operator_text(operator)
     if dry_run:
         return _dry_run_transactions(
             db_path,
@@ -565,7 +566,6 @@ def purge_transactions(
             queue_db_path=queue_db_path,
         )
     reason_text = _admin_reason(reason)
-    operator_text = _operator_text(operator)
     transaction_path, queue_path, same_file = _resolve_database_pair(
         db_path, queue_db_path, label="Transaction", other_label="Queue"
     )
