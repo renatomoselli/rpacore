@@ -39,7 +39,8 @@ from rpacore._sqlite import (
 from rpacore._validation import type_error, value_error
 from rpacore.queue import QueueStatus, _admin_reason, _prepare_queue_database
 
-_BATCH_SIZE = 500
+_BATCH_SIZE = 31
+_BATCH_PAUSE_SECONDS = 0.1
 _clock: _Clock = _SYSTEM_CLOCK
 
 
@@ -246,6 +247,10 @@ def purge_queue_items(
                         transaction_deleted,
                     )
                 _after_batch_deletes()
+            if len(rows) == _BATCH_SIZE:
+                # No lock is held here; a full final batch pauses once before
+                # the empty probe, which is accepted.
+                _clock.sleep(_BATCH_PAUSE_SECONDS)
         finished_at = utc_text(_clock.now_utc())
         _finish_purge_record(
             conn, f"{queue_schema}.queue_purges", queue_purge_id, finished_at

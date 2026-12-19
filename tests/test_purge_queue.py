@@ -4,6 +4,8 @@ from __future__ import annotations
 
 import json
 import sqlite3
+import threading
+import time
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
@@ -13,6 +15,8 @@ import rpacore._purge as purge_module
 import rpacore._purge_cli as purge_cli
 from rpacore import QueueItem, QueueStatus, SqliteQueue, purge_queue_items
 from rpacore._purge_rules import QUEUE_TABLES, TRANSACTION_TABLES
+from rpacore._queue_retry import finished_at_text, utc_text
+from rpacore._sqlite import connect_sqlite
 from rpacore.cli import main
 from rpacore.exceptions import BusinessException
 from rpacore.persistence import save_transaction
@@ -917,3 +921,234 @@ def test_prg_39_purge_touches_no_file_outside_the_databases(tmp_path, _prg_id):
     assert after == before
     assert artifact.read_bytes() == b"artifact bytes"
     assert screenshot.read_bytes() == b"screenshot bytes"
+
+
+class _RecordingClock:
+    """A fixed clock that records sleeps and can act between batches."""
+
+    def __init__(self, now: datetime, on_sleep=None) -> None:
+        self.now = now
+        self.sleeps: list[float] = []
+        self._on_sleep = on_sleep
+
+    def now_utc(self) -> datetime:
+        return self.now
+
+    def sleep(self, seconds: float) -> None:
+        self.sleeps.append(seconds)
+        if self._on_sleep is not None:
+            self._on_sleep(len(self.sleeps))
+
+
+def _seed_finished_items(
+    queue: SqliteQueue, count: int, *, first_finished: datetime
+) -> list[str]:
+    """Insert ``count`` failed items, oldest first, each finished one second apart."""
+    items = [QueueItem(reference=f"bulk-{index}", payload={}) for index in range(count)]
+    queue.add_many(items)
+    with sqlite3.connect(queue.db_path) as conn:
+        conn.executemany(
+            "UPDATE queue_items SET status = 'failed', finished_at = ? WHERE id = ?",
+            [
+                (finished_at_text(first_finished + timedelta(seconds=index)), item.id)
+                for index, item in enumerate(items)
+            ],
+        )
+    return [item.id for item in items]
+
+
+@pytest.mark.parametrize("_prg_id", [0], ids=["PRG-28"])
+def test_prg_28_full_batches_pause_between_them(tmp_path, monkeypatch, _prg_id):
+    cutoff = NOW - timedelta(days=30)
+    queue = _queue(tmp_path, NOW)
+    batch_size = purge_module._BATCH_SIZE
+    _seed_finished_items(
+        queue, 2 * batch_size + 1, first_finished=NOW - timedelta(days=100)
+    )
+    clock = _RecordingClock(NOW)
+    monkeypatch.setattr(purge_module, "_clock", clock)
+    batch_sizes: list[int] = []
+    original_delete = purge_module.delete_queue_rows
+
+    def recording_delete(conn, qs, item_ids, *, count_only):
+        ids = tuple(item_ids)
+        batch_sizes.append(len(ids))
+        return original_delete(conn, qs, ids, count_only=count_only)
+
+    monkeypatch.setattr(purge_module, "delete_queue_rows", recording_delete)
+
+    result = purge_queue_items(queue.db_path, finished_before=cutoff, reason="retention")
+
+    assert result.databases[0].deleted["queue_items"] == 2 * batch_size + 1
+    assert batch_sizes == [batch_size, batch_size, 1]
+    assert clock.sleeps == [purge_module._BATCH_PAUSE_SECONDS] * 2
+
+
+def _seed_bound_transactions(
+    queue: SqliteQueue, transaction_path: str, item_ids: list[str]
+) -> None:
+    """Give every item a bound, finished transaction with no child rows."""
+    stamp = NOW - timedelta(days=100)
+    text = utc_text(stamp)
+    save_transaction(
+        Transaction(
+            id="tx-seed",
+            reference="seed",
+            status=Status.SUCCESSFUL,
+            created_at=stamp,
+            finished_at=stamp,
+        ),
+        transaction_path,
+    )
+    with sqlite3.connect(transaction_path) as conn:
+        conn.executemany(
+            "INSERT INTO transactions "
+            "(id, reference, status, retry_count, created_at, created_at_utc, finished_at) "
+            "VALUES (?, 'bulk', 'successful', 0, ?, ?, ?)",
+            [(f"tx-{index}", text, text, text) for index in range(len(item_ids))],
+        )
+    with sqlite3.connect(queue.db_path) as conn:
+        conn.executemany(
+            "UPDATE queue_items SET transaction_id = ? WHERE id = ?",
+            [(f"tx-{index}", item_id) for index, item_id in enumerate(item_ids)],
+        )
+
+
+def _start_concurrent_writer(queue_path: str, transaction_path: str):
+    """Write to both databases every 10 ms until stopped; record every outcome."""
+    for path in (queue_path, transaction_path):
+        with sqlite3.connect(path) as conn:
+            conn.execute(
+                "CREATE TABLE writer_probe ("
+                "sequence INTEGER PRIMARY KEY AUTOINCREMENT, written_at TEXT NOT NULL)"
+            )
+    stop = threading.Event()
+    started = threading.Event()
+    errors: list[str] = []
+    writes = {"queue": 0, "transactions": 0}
+
+    def run() -> None:
+        connections = {
+            "queue": connect_sqlite(queue_path, field="queue.db_path"),
+            "transactions": connect_sqlite(
+                transaction_path, field="transaction_db_path"
+            ),
+        }
+        try:
+            while not stop.is_set():
+                for name, connection in connections.items():
+                    with connection:
+                        connection.execute(
+                            "INSERT INTO writer_probe (written_at) VALUES (?)",
+                            (utc_text(datetime.now(timezone.utc)),),
+                        )
+                    writes[name] += 1
+                started.set()
+                time.sleep(0.01)
+        except BaseException as error:
+            errors.append(f"{type(error).__name__}: {error}")
+        finally:
+            for connection in connections.values():
+                connection.close()
+
+    thread = threading.Thread(target=run, daemon=True)
+    thread.start()
+    assert started.wait(10)
+    return stop, thread, errors, writes
+
+
+@pytest.mark.parametrize("_prg_id", [0], ids=["PRG-29"])
+def test_prg_29_concurrent_writer_completes_without_lock_errors(tmp_path, _prg_id):
+    cutoff = NOW - timedelta(days=30)
+    queue = _queue(tmp_path, NOW)
+    transaction_path = str(tmp_path / "transactions.db")
+    item_ids = _seed_finished_items(
+        queue, 5000, first_finished=NOW - timedelta(days=100)
+    )
+    _seed_bound_transactions(queue, transaction_path, item_ids)
+
+    stop, thread, errors, writes = _start_concurrent_writer(
+        queue.db_path, transaction_path
+    )
+    writes_before_purge = dict(writes)
+    try:
+        result = purge_queue_items(
+            queue.db_path,
+            finished_before=cutoff,
+            transaction_db_path=transaction_path,
+            reason="retention",
+        )
+    finally:
+        stop.set()
+        thread.join(timeout=30)
+
+    assert not thread.is_alive()
+    assert errors == []
+    # A crashed writer would stop writing while the purge still ran.
+    assert writes["queue"] > writes_before_purge["queue"]
+    assert writes["transactions"] > writes_before_purge["transactions"]
+    sections = {section.component: section for section in result.databases}
+    assert sections["queue"].deleted["queue_items"] == 5000
+    assert sections["transactions"].deleted["transactions"] == 5000
+
+
+@pytest.mark.parametrize("_prg_id", [0], ids=["PRG-30"])
+def test_prg_30_changes_between_batches_are_respected(
+    tmp_path, monkeypatch, _prg_id
+):
+    cutoff = NOW - timedelta(days=30)
+    queue = _queue(tmp_path, NOW)
+    transaction_path = str(tmp_path / "transactions.db")
+    item_ids = _seed_finished_items(
+        queue, 1100, first_finished=NOW - timedelta(days=100)
+    )
+    save_transaction(_rich_transaction("tx-ref", Status.SUCCESSFUL), transaction_path)
+    save_transaction(
+        _rich_transaction("tx-unfinished", Status.SUCCESSFUL), transaction_path
+    )
+    _bind_item(queue, item_ids[502], "tx-ref")
+    _bind_item(queue, item_ids[503], "tx-unfinished")
+    requeued_id = item_ids[500]
+    forced_id = item_ids[501]
+    keeper = QueueItem(reference="keeper", payload={}, transaction_id="tx-ref")
+
+    def between_batches(sleep_number: int) -> None:
+        if sleep_number != 1:
+            return
+        queue.requeue(requeued_id, reason="between batches")
+        queue.force_fail(forced_id, reason="between batches", retry=True)
+        queue.add(keeper)
+        with sqlite3.connect(transaction_path) as conn:
+            conn.execute(
+                "UPDATE transactions SET status = 'in_progress' "
+                "WHERE id = 'tx-unfinished'"
+            )
+
+    clock = _RecordingClock(NOW, on_sleep=between_batches)
+    monkeypatch.setattr(purge_module, "_clock", clock)
+
+    result = purge_queue_items(
+        queue.db_path,
+        finished_before=cutoff,
+        transaction_db_path=transaction_path,
+        reason="retention",
+    )
+
+    assert clock.sleeps
+    assert set(clock.sleeps) == {purge_module._BATCH_PAUSE_SECONDS}
+    assert result.kept_referenced == 1
+    assert result.kept_unfinished == 1
+    with sqlite3.connect(queue.db_path) as conn:
+        remaining = {row[0] for row in conn.execute("SELECT id FROM queue_items")}
+    assert requeued_id in remaining
+    assert forced_id in remaining
+    assert keeper.id in remaining
+    assert item_ids[502] not in remaining
+    assert item_ids[503] not in remaining
+    with sqlite3.connect(transaction_path) as conn:
+        assert conn.execute(
+            "SELECT 1 FROM transactions WHERE id = 'tx-ref'"
+        ).fetchone() is not None
+        assert conn.execute(
+            "SELECT 1 FROM transactions WHERE id = 'tx-unfinished'"
+        ).fetchone() is not None

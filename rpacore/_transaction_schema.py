@@ -440,6 +440,11 @@ def _migrate_transactions_to_v12(conn: sqlite3.Connection) -> None:
             deleted         TEXT NOT NULL
         )
     """)
+    # A purge deletes steps; without this index SQLite scans every exception
+    # row once per deleted step to enforce the step_id cascade.
+    conn.execute(
+        "CREATE INDEX IF NOT EXISTS idx_exceptions_step_id ON exceptions (step_id)"
+    )
     _record_component_schema_version(conn, _TRANSACTION_SCHEMA_COMPONENT, 12)
 
 

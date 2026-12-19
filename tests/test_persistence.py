@@ -3617,6 +3617,9 @@ def test_startup_migration_waits_for_write_lock(tmp_path):
 
 
 def test_startup_migration_rechecks_version_under_lock(tmp_path, monkeypatch):
+    db_path = str(tmp_path / "existing.db")
+    create_versioned_db(db_path, 11)
+
     def boom(conn):
         raise AssertionError("migration must not run once version re-reads current")
 
@@ -3633,9 +3636,11 @@ def test_startup_migration_rechecks_version_under_lock(tmp_path, monkeypatch):
     monkeypatch.setattr(
         transaction_schema_module, "_component_schema_version", current_version
     )
-    with closing(sqlite3.connect(str(tmp_path / "new.db"))) as conn:
+    with closing(sqlite3.connect(db_path)) as conn:
+        conn.row_factory = sqlite3.Row
         persistence_module._ensure_schema(conn)
     assert reads == ["transactions"]
+    assert _schema_version(db_path) == 12
 
 
 def test_readonly_paths_never_run_schema_assurance(db_path, monkeypatch):

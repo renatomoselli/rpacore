@@ -34,6 +34,14 @@ def _table_names(db_path: str) -> set[str]:
         }
 
 
+def _index_names(db_path: str) -> set[str]:
+    with sqlite3.connect(db_path) as conn:
+        return {
+            row[0]
+            for row in conn.execute("SELECT name FROM sqlite_master WHERE type = 'index'")
+        }
+
+
 def _transaction_core(db_path: str) -> list[tuple]:
     with sqlite3.connect(db_path) as conn:
         return conn.execute(
@@ -121,6 +129,7 @@ def _dump_data_tables(db_path: str) -> dict[str, list[tuple]]:
 def _downgrade_to_v11(db_path: str) -> None:
     with sqlite3.connect(db_path) as conn:
         conn.execute("DROP TABLE transaction_purges")
+        conn.execute("DROP INDEX IF EXISTS idx_exceptions_step_id")
         conn.execute(
             "UPDATE rpacore_schema_versions SET version = 11 "
             "WHERE component = 'transactions'"
@@ -143,6 +152,7 @@ def test_prg_27_every_source_reaches_v12_with_rows_intact(
 
     assert _schema_version(db_path) == 12
     assert "transaction_purges" in _table_names(db_path)
+    assert "idx_exceptions_step_id" in _index_names(db_path)
     assert _transaction_core(db_path) == transactions_before
     _assert_dump_preserved(dump_before, _normalized_dump(db_path))
     if exact_dump_before is not None:
@@ -174,6 +184,7 @@ def test_prg_27_failed_v12_migration_rolls_back(tmp_path, monkeypatch, _prg_id):
     assert _schema_version(db_path) == 11
     assert _table_names(db_path) == tables_before
     assert "transaction_purges" not in _table_names(db_path)
+    assert "idx_exceptions_step_id" not in _index_names(db_path)
     assert _dump_data_tables(db_path) == dump_before
 
     monkeypatch.undo()
@@ -181,6 +192,7 @@ def test_prg_27_failed_v12_migration_rolls_back(tmp_path, monkeypatch, _prg_id):
 
     assert _schema_version(db_path) == 12
     assert "transaction_purges" in _table_names(db_path)
+    assert "idx_exceptions_step_id" in _index_names(db_path)
     assert _dump_data_tables(db_path) == dump_before
 
 
