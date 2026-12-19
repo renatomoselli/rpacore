@@ -12,7 +12,7 @@ from __future__ import annotations
 import argparse
 import json
 import sys
-from datetime import datetime
+from datetime import datetime, timezone
 from pathlib import Path
 
 from rpacore._doctor_errors import input_error_details
@@ -24,6 +24,7 @@ from rpacore._queue_read import (
     query_queue_items,
     query_queue_poison_events,
 )
+from rpacore._queue_stats import QueueStats, query_queue_stats
 from rpacore.config import load_config
 from rpacore.manifest import MANIFEST_NAME, load_project_manifest
 from rpacore.queue import QueueAttempt, QueueItem, QueuePoisonEvent, QueueStatus
@@ -120,6 +121,111 @@ def _inspect_queue(args: argparse.Namespace) -> int:
             "and cursor/filter compatibility"
         )
         return EXECUTION_ERROR
+
+
+def _queue_stats_command(args: argparse.Namespace) -> int:
+    """Summarize queue storage read-only as labeled lines or the schema-3 envelope."""
+    db_path = _select_queue_storage(args)
+    if db_path is None:
+        return EXECUTION_ERROR
+    try:
+        stats = query_queue_stats(db_path)
+    except Exception as exc:
+        _print_error(
+            f"Could not read queue statistics ({type(exc).__name__}); check file "
+            "readability/locks, current schemas, rollback journal, and stored records"
+        )
+        return EXECUTION_ERROR
+    envelope = _stats_projection(stats)
+    lines = _stats_lines(stats)
+    try:
+        _write_output(as_json=args.json, envelope=envelope, lines=lines)
+    except Exception:
+        _print_error("Could not write queue statistics output")
+        return EXECUTION_ERROR
+    return SUCCESS
+
+
+def _stats_projection(stats: QueueStats) -> dict[str, object]:
+    now = stats.generated_at
+    return {
+        "schema_version": CLI_QUEUE_FORMAT_VERSION,
+        "command": "queue:stats",
+        "generated_at": _timestamp_text(now),
+        "counts": {
+            "pending": stats.pending,
+            "in_progress": stats.in_progress,
+            "successful": stats.successful,
+            "failed": stats.failed,
+            "total": _stats_total(stats),
+        },
+        "pending": {
+            "due": stats.pending_due,
+            "delayed": stats.pending_delayed,
+            "retrying": stats.pending_retrying,
+            "oldest_created_at": _timestamp_text(stats.oldest_pending_created_at),
+            "oldest_age_seconds": _age_seconds(stats.oldest_pending_created_at, now),
+            "next_available_at": _timestamp_text(stats.next_available_at),
+        },
+        "in_progress": {
+            "oldest_claimed_at": _timestamp_text(stats.oldest_in_progress_claimed_at),
+            "oldest_age_seconds": _age_seconds(stats.oldest_in_progress_claimed_at, now),
+        },
+        "failed": {"poisoned": stats.poisoned},
+    }
+
+
+def _stats_lines(stats: QueueStats) -> list[str]:
+    now = stats.generated_at
+    figures: list[tuple[str, object]] = [
+        ("Generated at", _timestamp_text(now)),
+        ("Pending", stats.pending),
+        ("In progress", stats.in_progress),
+        ("Successful", stats.successful),
+        ("Failed", stats.failed),
+        ("Total", _stats_total(stats)),
+        ("Pending due", stats.pending_due),
+        ("Pending delayed", stats.pending_delayed),
+        ("Pending retrying", stats.pending_retrying),
+        ("Oldest pending at", _timestamp_text(stats.oldest_pending_created_at)),
+        ("Oldest pending age", _age_text(stats.oldest_pending_created_at, now)),
+        ("Next available at", _timestamp_text(stats.next_available_at)),
+        ("Oldest in progress at", _timestamp_text(stats.oldest_in_progress_claimed_at)),
+        ("Oldest in progress age", _age_text(stats.oldest_in_progress_claimed_at, now)),
+        ("Poisoned", stats.poisoned),
+    ]
+    return [
+        f"{label + ':':<24}{'(none)' if value is None else value}"
+        for label, value in figures
+    ]
+
+
+def _stats_total(stats: QueueStats) -> int:
+    return stats.pending + stats.in_progress + stats.successful + stats.failed
+
+
+def _age_seconds(timestamp: datetime | None, now: datetime) -> int | None:
+    """Whole seconds from a timestamp to now, floored and never negative."""
+    if timestamp is None:
+        return None
+    return max(0, int((now - timestamp).total_seconds()))
+
+
+def _age_text(timestamp: datetime | None, now: datetime) -> str | None:
+    """Human age as ``D days HH:MM:SS``; JSON keeps the whole-second integer."""
+    seconds = _age_seconds(timestamp, now)
+    if seconds is None:
+        return None
+    days, rest = divmod(seconds, 86_400)
+    hours, rest = divmod(rest, 3_600)
+    minutes, rest = divmod(rest, 60)
+    return f"{days} days {hours:02d}:{minutes:02d}:{rest:02d}"
+
+
+def _timestamp_text(value: datetime | None) -> str | None:
+    if value is None:
+        return None
+    return value.astimezone(timezone.utc).isoformat(timespec="microseconds")
 
 
 def _queue_db_path(args: argparse.Namespace) -> str:

@@ -14,7 +14,7 @@ from pathlib import Path
 from rpacore import __version__
 from rpacore._queue_add_cli import _add_queue_items
 from rpacore._queue_admin_cli import _administer_queue
-from rpacore._queue_cli import _inspect_queue
+from rpacore._queue_cli import _inspect_queue, _queue_stats_command
 from rpacore._queue_read import QUERY_DEFAULT_LIMIT
 from rpacore._scaffold import _write_project_files
 from rpacore._transaction_cli import _inspect_transactions
@@ -151,6 +151,14 @@ def build_parser() -> argparse.ArgumentParser:
     add_parser.add_argument("--config", dest="config_path", help="Configuration file path.")
     add_parser.add_argument("--json", action="store_true", help="Write JSON to stdout.")
 
+    stats_parser = queue_subparsers.add_parser(
+        "stats",
+        help="Summarize queue counts and oldest timestamps.",
+    )
+    stats_parser.add_argument("--db", dest="db_path", help="Queue database path.")
+    stats_parser.add_argument("--config", dest="config_path", help="Configuration file path.")
+    stats_parser.add_argument("--json", action="store_true", help="Write JSON to stdout.")
+
     doctor_parser = subparsers.add_parser(
         "doctor",
         help="Inspect local runtime and storage without modifying them.",
@@ -183,6 +191,8 @@ def main(argv: Sequence[str] | None = None) -> int:
     if args.command == "queue":
         if args.queue_command == "add":
             return _add_queue_items(args)
+        if args.queue_command == "stats":
+            return _queue_stats_command(args)
         if args.queue_command in ("complete", "fail", "requeue"):
             return _administer_queue(args)
         return _inspect_queue(args)

@@ -8,9 +8,11 @@ import logging
 import sqlite3
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
+from types import SimpleNamespace
 
 import pytest
 
+import rpacore._queue_stats as queue_stats
 import rpacore.cli as cli_module
 import rpacore._transaction_cli as transaction_cli
 from rpacore import (
@@ -254,6 +256,61 @@ def test_queue_add_v3_fixture_matches_live_output(
     assert SqliteQueue({"db_path": str(db_path)}).get_item(item_id) is not None
     payload["added"][0]["id"] = "queue-add-fixture"
     assert payload == _json_fixture("cli-queue-add-v3.json")
+
+
+def test_queue_stats_v3_fixture_matches_live_output(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    db_path = tmp_path / "queue.db"
+    stamp = datetime(2026, 10, 22, 12, tzinfo=timezone.utc)
+    monkeypatch.setattr(
+        queue_stats, "_clock",
+        SimpleNamespace(now_utc=lambda: datetime(2026, 12, 1, tzinfo=timezone.utc)),
+    )
+    queue = SqliteQueue({"db_path": str(db_path)})
+    queue.add(QueueItem(
+        id="pending-due", reference="fixture-due", payload={}, created_at=stamp,
+        available_at=stamp + timedelta(seconds=1),
+    ))
+    queue.add(QueueItem(
+        id="pending-delayed", reference="fixture-delayed", payload={},
+        created_at=stamp + timedelta(seconds=2), retry_count=2,
+        available_at=datetime(2099, 1, 1, tzinfo=timezone.utc),
+    ))
+    queue.add(QueueItem(
+        id="running", reference="fixture-running", payload={},
+        status=QueueStatus.IN_PROGRESS, created_at=stamp + timedelta(seconds=3),
+        claimed_at=stamp + timedelta(minutes=5), claimed_by="fixture-worker",
+        claim_token="token",
+    ))
+    queue.add(QueueItem(
+        id="done", reference="fixture-done", payload={},
+        status=QueueStatus.SUCCESSFUL, created_at=stamp + timedelta(seconds=4),
+    ))
+    queue.add(QueueItem(
+        id="failed-poisoned", reference="fixture-poisoned", payload={},
+        status=QueueStatus.FAILED, created_at=stamp + timedelta(seconds=5),
+    ))
+    queue.add(QueueItem(
+        id="failed-plain", reference="fixture-failed", payload={},
+        status=QueueStatus.FAILED, created_at=stamp + timedelta(seconds=6),
+    ))
+    with sqlite3.connect(db_path) as conn:
+        conn.execute(
+            "INSERT INTO queue_poison_events (item_id, error_type, created_at) VALUES (?, ?, ?)",
+            ("failed-poisoned", "JSONDecodeError", stamp.isoformat()),
+        )
+
+    assert cli_module.main(["queue", "stats", "--db", str(db_path), "--json"]) == 0
+
+    output = capsys.readouterr()
+    assert not output.err
+    payload = json.loads(output.out)
+    # Normalize the read time and the ages it determines, as queue add does its id.
+    payload["generated_at"] = "fixture-generated-at"
+    payload["pending"]["oldest_age_seconds"] = "fixture-age"
+    payload["in_progress"]["oldest_age_seconds"] = "fixture-age"
+    assert payload == _json_fixture("cli-queue-stats-v3.json")
 
 
 def test_report_v4_complete_and_incomplete_fixtures_match_live_output() -> None:
