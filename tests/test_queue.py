@@ -106,10 +106,10 @@ def _patch_startup_preparation(monkeypatch, errors):
     real_ensure = queue_module._ensure_schema
     pending = list(errors)
 
-    def flaky_ensure(conn):
+    def flaky_ensure(conn, **kwargs):
         if pending:
             raise pending.pop(0)
-        return real_ensure(conn)
+        return real_ensure(conn, **kwargs)
 
     monkeypatch.setattr(queue_module, "_ensure_schema", flaky_ensure)
     return clock, connections

@@ -138,7 +138,11 @@ def test_pri_14_migration_to_v7_preserves_every_row(tmp_path, version):
                 }.get(column, value)
             assert after[column] == expected
         for column in after.keys() - before.keys():
-            assert after[column] == _DEFAULTS[column]
+            expected = _DEFAULTS[column]
+            if column == "finished_at" and before["status"] in ("successful", "failed"):
+                # v8 backfills terminal items with their latest recorded time.
+                expected = STAMP.isoformat(timespec="microseconds")
+            assert after[column] == expected
     for table, rows in before_other.items():
         assert _rows(path, table, "sequence") == rows
     for table in ("queue_attempts", "queue_admin_events", "queue_poison_events"):

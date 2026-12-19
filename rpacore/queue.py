@@ -304,9 +304,76 @@ def _migrate_queue_to_v7(conn: sqlite3.Connection) -> None:
     _record_queue_schema_version(conn, 7)
 
 
-def _migrate_queue_to_v8(conn: sqlite3.Connection) -> None:
+_MIGRATION_BATCH_SIZE = 500
+_FINISHED_STATUSES = (QueueStatus.SUCCESSFUL.value, QueueStatus.FAILED.value)
+_FINISH_TIME_SOURCES = (
+    ("queue_attempts", "finished_at"),
+    ("queue_admin_events", "created_at"),
+    ("queue_poison_events", "created_at"),
+)
+
+
+def _parse_stored_time(raw: object) -> datetime | None:
+    """Parse one legacy timestamp, reading a value without an offset as UTC.
+
+    Unparsable values are skipped: one corrupt legacy row must not block the
+    upgrade for every worker.
+    """
+    if not isinstance(raw, str):
+        return None
+    try:
+        value = datetime.fromisoformat(raw)
+    except ValueError:
+        return None
+    if value.tzinfo is None or value.utcoffset() is None:
+        value = value.replace(tzinfo=timezone.utc)
+    return value
+
+
+def _backfill_finished_at(conn: sqlite3.Connection, migration_time: datetime) -> None:
+    """Fill finished_at for terminal items in id-ordered pages."""
+    # Item ids are non-empty text, so "" sorts below every id: the same keyset
+    # query serves the first page and the rest.
+    last_id = ""
+    while True:
+        rows = conn.execute(
+            "SELECT id, created_at FROM queue_items WHERE status IN (?, ?) AND id > ? "
+            "ORDER BY id LIMIT ?",
+            (*_FINISHED_STATUSES, last_id, _MIGRATION_BATCH_SIZE),
+        ).fetchall()
+        if not rows:
+            break
+        item_ids = [row["id"] for row in rows]
+        placeholders = ", ".join("?" for _ in item_ids)
+        candidates: dict[str, list[datetime]] = {item_id: [] for item_id in item_ids}
+        for table, column in _FINISH_TIME_SOURCES:
+            for item_id, raw in conn.execute(
+                f"SELECT item_id, {column} FROM {table} WHERE item_id IN ({placeholders})",
+                item_ids,
+            ):
+                parsed = _parse_stored_time(raw)
+                if parsed is not None:
+                    candidates[item_id].append(parsed)
+        updates = []
+        for row in rows:
+            times = candidates[row["id"]]
+            latest = max(times) if times else _parse_stored_time(row["created_at"])
+            updates.append(
+                (
+                    finished_at_text(latest if latest is not None else migration_time),
+                    row["id"],
+                )
+            )
+        conn.executemany("UPDATE queue_items SET finished_at = ? WHERE id = ?", updates)
+        last_id = item_ids[-1]
+
+
+def _migrate_queue_to_v8(
+    conn: sqlite3.Connection, *, clock: _Clock = _SYSTEM_CLOCK
+) -> None:
     """Add item finish times, durable purge records and their lookup indexes."""
     conn.execute("ALTER TABLE queue_items ADD COLUMN finished_at TEXT")
+    _backfill_finished_at(conn, clock.now_utc())
     conn.execute("""
         CREATE TABLE IF NOT EXISTS queue_purges (
             sequence        INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -330,7 +397,9 @@ def _migrate_queue_to_v8(conn: sqlite3.Connection) -> None:
     _record_queue_schema_version(conn, 8)
 
 
-def _ensure_schema(conn: sqlite3.Connection) -> None:
+def _ensure_schema(
+    conn: sqlite3.Connection, *, clock: _Clock = _SYSTEM_CLOCK
+) -> None:
     """Run sequential queue migrations after rejecting future schemas."""
     with conn:
         ensure_database_compatibility(conn)
@@ -371,7 +440,7 @@ def _ensure_schema(conn: sqlite3.Connection) -> None:
             _migrate_queue_to_v7(conn)
             current_version = 7
         if current_version < 8:
-            _migrate_queue_to_v8(conn)
+            _migrate_queue_to_v8(conn, clock=clock)
             current_version = 8
         if current_version != _QUEUE_SCHEMA_VERSION:
             raise RuntimeError(
@@ -380,7 +449,9 @@ def _ensure_schema(conn: sqlite3.Connection) -> None:
             )
 
 
-def _prepare_queue_database(db_path: str) -> None:
+def _prepare_queue_database(
+    db_path: str, *, clock: _Clock = _SYSTEM_CLOCK
+) -> None:
     """Create or migrate queue storage once, on a fresh connection."""
     conn = _connect(db_path)
     try:
@@ -393,7 +464,7 @@ def _prepare_queue_database(db_path: str) -> None:
             supported_version=_QUEUE_SCHEMA_VERSION,
         )
         configure_rollback_journal(conn)
-        _ensure_schema(conn)
+        _ensure_schema(conn, clock=clock)
     finally:
         conn.close()
 
@@ -670,7 +741,7 @@ class SqliteQueue:
         # resolved only if a retry happens, so a construction that never
         # waits leaves the application's logging configuration untouched.
         _run_preparation_with_retries(
-            lambda: _prepare_queue_database(db_path),
+            lambda: _prepare_queue_database(db_path, clock=self._clock),
             max_attempts=_PREPARE_ATTEMPTS,
             delay_seconds=_PREPARE_RETRY_DELAY_SECONDS,
             clock=self._clock,

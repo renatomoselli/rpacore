@@ -721,10 +721,10 @@ def _record_migration_actions(deny_ordinal=None):
         seen.append((len(seen) + 1, mutation, _injection_object(action, arg1, arg2)))
         return sqlite3.SQLITE_DENY if len(seen) == deny_ordinal else sqlite3.SQLITE_OK
 
-    def migrate(conn):
+    def migrate(conn, **kwargs):
         conn.set_authorizer(authorize)
         try:
-            original(conn)
+            original(conn, **kwargs)
         finally:
             conn.set_authorizer(None)
             assert not unclassified, f"Unclassified migration authorizer actions: {unclassified}"
