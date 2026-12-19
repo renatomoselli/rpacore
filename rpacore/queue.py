@@ -446,6 +446,38 @@ def _insert_item(conn: sqlite3.Connection, item: QueueItem) -> None:
     conn.execute(_INSERT_ITEM, _insert_row(item))
 
 
+def _reference_exists(
+    conn: sqlite3.Connection,
+    reference: str,
+    status_filter: str,
+    status_values: list[str],
+) -> bool:
+    """Return whether an item with this reference matches the status selection."""
+    row = conn.execute(
+        f"SELECT 1 FROM queue_items WHERE reference = ?{status_filter} LIMIT 1",
+        [reference, *status_values],
+    ).fetchone()
+    return row is not None
+
+
+@contextmanager
+def _write_transaction(db_path: str) -> Iterator[sqlite3.Connection]:
+    """Open storage, ensure the schema, and hold one write transaction."""
+    conn = _connect(db_path)
+    try:
+        with conn:
+            _ensure_schema(conn)
+        conn.execute("BEGIN IMMEDIATE")
+        try:
+            yield conn
+            conn.execute("COMMIT")
+        except Exception:
+            conn.execute("ROLLBACK")
+            raise
+    finally:
+        conn.close()
+
+
 def _open_attempt(
     conn: sqlite3.Connection,
     *,
@@ -619,23 +651,9 @@ class SqliteQueue:
             return
         # Validate and build every row before taking the write lock.
         rows = [_insert_row(item) for item in materialized]
-        conn = _connect(self.db_path)
-        transaction_started = False
-        try:
-            with conn:
-                _ensure_schema(conn)
-            conn.execute("BEGIN IMMEDIATE")
-            transaction_started = True
+        with _write_transaction(self.db_path) as conn:
             for row in rows:
                 conn.execute(_INSERT_ITEM, row)
-            conn.execute("COMMIT")
-            transaction_started = False
-        except Exception:
-            if transaction_started:
-                conn.execute("ROLLBACK")
-            raise
-        finally:
-            conn.close()
 
     def list_items(
         self,
@@ -674,13 +692,41 @@ class SqliteQueue:
         try:
             with conn:
                 _ensure_schema(conn)
-            row = conn.execute(
-                f"SELECT 1 FROM queue_items WHERE reference = ?{status_filter} LIMIT 1",
-                [reference, *status_values],
-            ).fetchone()
-            return row is not None
+            return _reference_exists(conn, reference, status_filter, status_values)
         finally:
             conn.close()
+
+    def add_many_once(
+        self,
+        items: Iterable[QueueItem],
+        *,
+        active_statuses: Iterable[QueueStatus] | None = (QueueStatus.PENDING, QueueStatus.IN_PROGRESS),
+    ) -> tuple[bool, ...]:
+        """Insert each item unless an item with its reference is active; one transaction.
+
+        Returns one flag per item: True when it was added, False when it was
+        skipped. ``active_statuses`` follows the shared rule: None means any
+        status and an empty selection matches nothing. Earlier inserts of the
+        same call are visible to later reference checks.
+        """
+        materialized = tuple(items)
+        if not materialized:
+            return ()
+        status_filter, status_values = status_filter_clause(active_statuses)
+        check_reference = active_statuses is None or bool(status_values)
+        # Validate and build every row before taking the write lock.
+        rows = [_insert_row(item) for item in materialized]
+        results: list[bool] = []
+        with _write_transaction(self.db_path) as conn:
+            for item, row in zip(materialized, rows):
+                if check_reference and _reference_exists(
+                    conn, item.reference, status_filter, status_values
+                ):
+                    results.append(False)
+                    continue
+                conn.execute(_INSERT_ITEM, row)
+                results.append(True)
+        return tuple(results)
 
     def add_once(
         self,
@@ -698,12 +744,9 @@ class SqliteQueue:
             conn.execute("BEGIN IMMEDIATE")
             transaction_started = True
 
+            # A skipped duplicate is never validated: its fields cannot be stored.
             if active_statuses is None or status_values:
-                duplicate = conn.execute(
-                    f"SELECT 1 FROM queue_items WHERE reference = ?{status_filter} LIMIT 1",
-                    [item.reference, *status_values],
-                ).fetchone()
-                if duplicate is not None:
+                if _reference_exists(conn, item.reference, status_filter, status_values):
                     conn.execute("ROLLBACK")
                     transaction_started = False
                     return False
