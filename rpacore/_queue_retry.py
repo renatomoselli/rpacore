@@ -11,6 +11,9 @@ from rpacore._validation import type_error, value_error
 MAX_RETRY_DELAY = 86_400.0
 _MIN_PRIORITY = -100
 _MAX_PRIORITY = 100
+# Shared claim condition: read-only probes and stats compose this fragment so
+# they agree with claim selection by construction.
+DUE_AVAILABLE_AT = "(available_at IS NULL OR available_at <= ?)"
 
 
 def retry_policy(config: dict[str, object]) -> tuple[float, float]:

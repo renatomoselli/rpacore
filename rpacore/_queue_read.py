@@ -13,7 +13,8 @@ import base64
 import hashlib
 import json
 import sqlite3
-from collections.abc import Callable, Iterable
+from collections.abc import Callable, Iterable, Iterator
+from contextlib import contextmanager
 from dataclasses import dataclass
 from datetime import datetime
 from typing import TYPE_CHECKING, Generic, TypeVar
@@ -179,6 +180,17 @@ def open_readonly_queue(db_path: str) -> sqlite3.Connection:
         connection.close()
         raise
     return connection
+
+
+@contextmanager
+def readonly_queue_transaction(db_path: str) -> Iterator[sqlite3.Connection]:
+    """Open existing storage read-only and hold one read transaction."""
+    connection = open_readonly_queue(db_path)
+    try:
+        connection.execute("BEGIN")
+        yield connection
+    finally:
+        connection.close()
 
 
 def get_queue_item(item_id: str, db_path: str) -> QueueItem | None:

@@ -45,6 +45,7 @@ from rpacore._queue_read import (
     query_queue_items,
     query_queue_poison_events,
 )
+from rpacore._queue_stats import QueueStats, query_queue_stats
 from rpacore._worker import QueueWorkerStopReason, QueueWorkerSummary, run_queue_worker
 from rpacore.queue import (
     QueueAdminEvent,
@@ -98,6 +99,7 @@ __all__ = [
     "QueuePoisonEvent",
     "QueueProvider",
     "QueueRunSummary",
+    "QueueStats",
     "QueueStatus",
     "QueueWorkerStopReason",
     "QueueWorkerSummary",
@@ -136,6 +138,7 @@ __all__ = [
     "query_queue_attempts",
     "query_queue_items",
     "query_queue_poison_events",
+    "query_queue_stats",
     "query_transactions",
     "render_html",
     "render_json",

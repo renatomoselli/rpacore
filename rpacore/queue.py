@@ -16,6 +16,7 @@ from typing import Iterable, Protocol, runtime_checkable
 from rpacore._clock import _Clock, _SYSTEM_CLOCK
 from rpacore._json_state import JsonStateError, validate_json_object
 from rpacore._queue_retry import (
+    DUE_AVAILABLE_AT,
     available_at_text,
     checked_priority,
     deadline_text,
@@ -32,7 +33,7 @@ from rpacore._queue_read import (
     POISON_SELECT,
     POISON_ORDER,
     load_payload,
-    open_readonly_queue,
+    readonly_queue_transaction,
     row_to_attempt,
     row_to_item,
     row_to_poison_event,
@@ -385,7 +386,6 @@ def _limit_offset_clause(*, limit: int | None, offset: int) -> tuple[str, list[i
 
 # Shared claim conditions: the read-only probes compose these same fragments
 # so they agree with next_item by construction.
-_DUE_AVAILABLE_AT = "(available_at IS NULL OR available_at <= ?)"
 _STALE_IN_PROGRESS = (
     "status = 'in_progress' AND claimed_at IS NOT NULL "
     "AND (CAST(strftime('%s', ?) AS INTEGER) - CAST(strftime('%s', claimed_at) AS INTEGER)) > ?"
@@ -394,7 +394,7 @@ _STALE_IN_PROGRESS = (
 # Claim selection: eligible pending items by priority, deadline (none last),
 # creation time and id. idx_queue_items_claim_order (schema v7) serves it.
 _CLAIM_SELECT = (
-    f"SELECT * FROM queue_items WHERE status = 'pending' AND {_DUE_AVAILABLE_AT} "
+    f"SELECT * FROM queue_items WHERE status = 'pending' AND {DUE_AVAILABLE_AT} "
     "ORDER BY priority DESC, deadline IS NULL, deadline, created_at ASC, id ASC LIMIT 1"
 )
 # A claim or quarantine write applies only while the selected row is still
@@ -402,7 +402,7 @@ _CLAIM_SELECT = (
 _SELECTED_ROW_FENCE = (
     "WHERE id = ? AND status = 'pending' "
     "AND available_at IS ? AND deadline IS ? AND priority = ? "
-    f"AND {_DUE_AVAILABLE_AT}"
+    f"AND {DUE_AVAILABLE_AT}"
 )
 
 
@@ -765,17 +765,13 @@ class SqliteQueue:
     @contextmanager
     def _probe_connection(self) -> Iterator[sqlite3.Connection]:
         """Open the database read-only, with every read in one transaction."""
-        conn = open_readonly_queue(self.db_path)
-        try:
-            conn.execute("BEGIN")
+        with readonly_queue_transaction(self.db_path) as conn:
             yield conn
-        finally:
-            conn.close()
 
     def _has_due(self, conn: sqlite3.Connection, now: datetime) -> bool:
         """Apply next_item's delivery conditions without loading any payload."""
         pending = conn.execute(
-            f"SELECT 1 FROM queue_items WHERE status = 'pending' AND {_DUE_AVAILABLE_AT} LIMIT 1",
+            f"SELECT 1 FROM queue_items WHERE status = 'pending' AND {DUE_AVAILABLE_AT} LIMIT 1",
             (available_at_text(now),),
         ).fetchone()
         if pending is not None:
