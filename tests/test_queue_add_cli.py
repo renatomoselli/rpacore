@@ -1,9 +1,11 @@
-"""``rpacore queue add`` single-item path (QOP-01, QOP-02, QOP-03, QOP-09, QOP-10, QOP-16)."""
+"""``rpacore queue add`` item and file paths (QOP-01 to QOP-05, QOP-08, QOP-09, QOP-10, QOP-15, QOP-16, QOP-37)."""
 
 from __future__ import annotations
 
 import json
-from datetime import datetime, timezone
+import sqlite3
+import uuid
+from datetime import datetime, timedelta, timezone
 
 import pytest
 
@@ -144,13 +146,228 @@ def test_unwired_options_are_refused(db_path, capsys, option) -> None:
     assert _stored(db_path) == []
 
 
-def test_from_file_is_still_unsupported(db_path, capsys) -> None:
-    assert main(["queue", "add", "--from-file", "items.jsonl", "--db", str(db_path)]) == 2
+@pytest.mark.parametrize("option", [["--once"], ["--create"]])
+def test_unwired_options_are_refused_with_from_file(tmp_path, capsys, option) -> None:
+    source = tmp_path / "items.jsonl"
+    source.write_text('{"reference": "R"}\n', encoding="utf-8")
+
+    assert main([
+        "queue", "add", "--from-file", str(source), *option,
+        "--db", str(tmp_path / "queue.db"),
+    ]) == 2
     result = capsys.readouterr()
 
     assert result.out == ""
-    assert "--from-file" in result.err
-    assert _stored(db_path) == []
+    assert option[0] in result.err
+    assert not (tmp_path / "queue.db").exists()
+
+
+def test_qop_16_selection_failure_on_file_path(tmp_path, capsys) -> None:
+    source = tmp_path / "items.jsonl"
+    source.write_text('{"reference": "R"}\n', encoding="utf-8")
+
+    assert main([
+        "queue", "add", "--from-file", str(source),
+        "--config", str(tmp_path / "absent.toml"),
+    ]) == 1
+    result = capsys.readouterr()
+
+    assert result.out == ""
+    assert "Could not select queue storage" in result.err
+    assert not (tmp_path / "queue.db").exists()
+
+
+def test_qop_04_file_adds_lines_in_order_with_u2028_payload(tmp_path, capsys) -> None:
+    db = tmp_path / "queue.db"
+    SqliteQueue({"db_path": str(db)})
+    source = tmp_path / "items.jsonl"
+    source.write_text(
+        '{"reference": "R-1"}\n'
+        "\n"
+        '{"reference": "R-2", "payload": {"text": "a\u2028b"}}\n'
+        "   \n"
+        '{"reference": "R-3"}\n',
+        encoding="utf-8",
+    )
+
+    assert main(["queue", "add", "--from-file", str(source), "--db", str(db)]) == 0
+    result = capsys.readouterr()
+
+    assert result.err == ""
+    assert result.out == "Added 3 queue items; skipped 0.\n"
+    stored = _stored(db)
+    assert [item.reference for item in stored] == ["R-1", "R-2", "R-3"]
+    assert stored[1].payload == {"text": "a\u2028b"}
+    created = [item.created_at for item in stored]
+    assert created == sorted(created)
+    assert len(set(created)) == 3
+    assert all(item.status.value == "pending" for item in stored)
+
+
+def test_qop_04_crlf_file_is_added_unchanged(tmp_path, capsys) -> None:
+    db = tmp_path / "queue.db"
+    SqliteQueue({"db_path": str(db)})
+    source = tmp_path / "items.jsonl"
+    source.write_bytes(
+        b'{"reference": "R-1", "payload": {"k": "v"}}\r\n{"reference": "R-2"}\r\n'
+    )
+
+    assert main(["queue", "add", "--from-file", str(source), "--db", str(db)]) == 0
+    capsys.readouterr()
+
+    by_reference = {item.reference: item for item in _stored(db)}
+    assert set(by_reference) == {"R-1", "R-2"}
+    assert by_reference["R-1"].payload == {"k": "v"}
+
+
+def test_qop_04_utf8_bom_is_accepted(tmp_path, capsys) -> None:
+    db = tmp_path / "queue.db"
+    SqliteQueue({"db_path": str(db)})
+    source = tmp_path / "items.jsonl"
+    source.write_bytes(b'\xef\xbb\xbf{"reference": "R-1"}\n')
+
+    assert main(["queue", "add", "--from-file", str(source), "--db", str(db), "--json"]) == 0
+    result = capsys.readouterr()
+
+    assert [item.reference for item in _stored(db)] == ["R-1"]
+    assert json.loads(result.out)["added"][0]["line"] == 1
+
+
+def test_qop_04_created_at_increases_one_microsecond_per_line(tmp_path, capsys) -> None:
+    db = tmp_path / "queue.db"
+    SqliteQueue({"db_path": str(db)})
+    source = tmp_path / "items.jsonl"
+    source.write_text(
+        '{"reference": "R-1"}\n{"reference": "R-2"}\n{"reference": "R-3"}\n',
+        encoding="utf-8",
+    )
+
+    assert main(["queue", "add", "--from-file", str(source), "--db", str(db)]) == 0
+    capsys.readouterr()
+
+    created = [item.created_at for item in sorted(_stored(db), key=lambda i: i.reference)]
+    assert [later - earlier for earlier, later in zip(created, created[1:])] == [
+        timedelta(microseconds=1),
+        timedelta(microseconds=1),
+    ]
+
+
+def test_qop_05_record_defaults_and_full_record(tmp_path, capsys) -> None:
+    db = tmp_path / "queue.db"
+    SqliteQueue({"db_path": str(db)})
+    source = tmp_path / "items.jsonl"
+    source.write_text(
+        '{"reference": "DEFAULT"}\n'
+        '{"reference": "FULL", "payload": {"k": [1, true]}, "priority": -7, '
+        '"deadline": "2027-01-02T03:04:05+02:00"}\n'
+        '{"reference": "NULL-DEADLINE", "deadline": null}\n',
+        encoding="utf-8",
+    )
+
+    assert main(["queue", "add", "--from-file", str(source), "--db", str(db)]) == 0
+    capsys.readouterr()
+
+    by_reference = {item.reference: item for item in _stored(db)}
+    default = by_reference["DEFAULT"]
+    assert default.payload == {}
+    assert default.priority == 0
+    assert default.deadline is None
+    full = by_reference["FULL"]
+    assert full.payload == {"k": [1, True]}
+    assert full.priority == -7
+    assert full.deadline == datetime(2027, 1, 2, 1, 4, 5, tzinfo=timezone.utc)
+    assert by_reference["NULL-DEADLINE"].deadline is None
+
+
+def test_qop_08_id_collision_stores_none_of_the_file(tmp_path, monkeypatch, capsys) -> None:
+    db = tmp_path / "queue.db"
+    queue = SqliteQueue({"db_path": str(db)})
+    fixed = uuid.UUID("00000000-0000-0000-0000-000000000001")
+    queue.add(QueueItem(id=fixed.hex, reference="existing", payload={}))
+    monkeypatch.setattr(uuid, "uuid4", lambda: fixed)
+    source = tmp_path / "items.jsonl"
+    source.write_text('{"reference": "new-1"}\n{"reference": "new-2"}\n', encoding="utf-8")
+
+    assert main(["queue", "add", "--from-file", str(source), "--db", str(db)]) == 1
+    result = capsys.readouterr()
+
+    assert result.out == ""
+    assert "Could not add queue items" in result.err
+    assert {item.reference for item in _stored(db)} == {"existing"}
+
+
+def test_qop_08_held_write_lock_stores_none_of_the_file(tmp_path, capsys) -> None:
+    db = tmp_path / "queue.db"
+    SqliteQueue({"db_path": str(db)})
+    source = tmp_path / "items.jsonl"
+    source.write_text('{"reference": "new-1"}\n{"reference": "new-2"}\n', encoding="utf-8")
+    holder = sqlite3.connect(str(db), timeout=1)
+    holder.execute("BEGIN IMMEDIATE")
+    try:
+        assert main(["queue", "add", "--from-file", str(source), "--db", str(db)]) == 1
+    finally:
+        holder.rollback()
+        holder.close()
+    result = capsys.readouterr()
+
+    assert result.out == ""
+    assert "Could not add queue items" in result.err
+    assert _stored(db) == []
+
+
+def test_qop_15_existing_and_repeated_references_are_added_without_once(
+    tmp_path, capsys
+) -> None:
+    db = tmp_path / "queue.db"
+    SqliteQueue({"db_path": str(db)}).add(QueueItem(reference="dup", payload={}))
+    source = tmp_path / "items.jsonl"
+    source.write_text(
+        '{"reference": "dup"}\n{"reference": "dup"}\n{"reference": "new"}\n',
+        encoding="utf-8",
+    )
+
+    assert main(["queue", "add", "--from-file", str(source), "--db", str(db)]) == 0
+    capsys.readouterr()
+
+    references = [item.reference for item in _stored(db)]
+    assert references.count("dup") == 3
+    assert references.count("new") == 1
+
+
+def test_qop_37_human_output_counts_the_file(tmp_path, capsys) -> None:
+    db = tmp_path / "queue.db"
+    SqliteQueue({"db_path": str(db)})
+    source = tmp_path / "items.jsonl"
+    source.write_text('{"reference": "R-1"}\n{"reference": "R-2"}\n', encoding="utf-8")
+
+    assert main(["queue", "add", "--from-file", str(source), "--db", str(db)]) == 0
+    result = capsys.readouterr()
+
+    assert result.err == ""
+    assert result.out == "Added 2 queue items; skipped 0.\n"
+
+
+def test_qop_37_json_output_lists_added_in_line_order(tmp_path, capsys) -> None:
+    db = tmp_path / "queue.db"
+    SqliteQueue({"db_path": str(db)})
+    source = tmp_path / "items.jsonl"
+    source.write_text('{"reference": "R-1"}\n\n{"reference": "R-2"}\n', encoding="utf-8")
+
+    assert main(["queue", "add", "--from-file", str(source), "--db", str(db), "--json"]) == 0
+    result = capsys.readouterr()
+
+    ids = {item.reference: item.id for item in _stored(db)}
+    expected = {
+        "schema_version": 3,
+        "command": "queue:add",
+        "added": [
+            {"line": 1, "id": ids["R-1"], "reference": "R-1"},
+            {"line": 3, "id": ids["R-2"], "reference": "R-2"},
+        ],
+        "skipped": [],
+    }
+    assert result.err == ""
+    assert result.out == json.dumps(expected, sort_keys=True, separators=(",", ":")) + "\n"
 
 
 @pytest.mark.parametrize("priority", [-100, 100])

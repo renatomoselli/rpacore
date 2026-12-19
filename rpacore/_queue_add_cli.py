@@ -3,9 +3,15 @@
 from __future__ import annotations
 
 import argparse
+import io
 import json
 import math
+from datetime import datetime, timedelta
+from pathlib import Path
+from typing import cast
 
+from rpacore._clock import _SYSTEM_CLOCK
+from rpacore._json_state import validate_json_object
 from rpacore._queue_cli import (
     CLI_QUEUE_FORMAT_VERSION,
     EXECUTION_ERROR,
@@ -20,6 +26,13 @@ from rpacore._validation import parse_aware_timestamp
 from rpacore.queue import QueueItem, SqliteQueue
 
 _ADD_COMMAND = "queue:add"
+_MAX_FILE_BYTES = 64 * 1024 * 1024
+_MAX_FILE_ITEMS = 10_000
+_RECORD_KEYS = ("reference", "payload", "priority", "deadline")
+
+
+class _InputError(Exception):
+    """A bounded input failure whose message never carries an input value."""
 
 
 def _strict_json(text: str) -> object:
@@ -50,8 +63,167 @@ def _strict_json(text: str) -> object:
     )
 
 
+def _read_lines(path: Path) -> list[tuple[int, str]]:
+    """Read item lines with their 1-based line numbers, bounded by size and count.
+
+    Splits on ``"\\n"`` only: ``str.splitlines`` would also split on U+2028 and
+    U+2029, which a JSON string may hold unescaped.
+    """
+    try:
+        with path.open("rb") as handle:
+            data = handle.read(_MAX_FILE_BYTES + 1)
+    except FileNotFoundError:
+        raise _InputError("the file does not exist") from None
+    except OSError:
+        raise _InputError("the file could not be read") from None
+    if len(data) > _MAX_FILE_BYTES:
+        raise _InputError("the file is larger than 64 MiB")
+    if data[:2] in (b"\xff\xfe", b"\xfe\xff"):
+        raise _InputError("the file is UTF-16; save it as UTF-8")
+    try:
+        text = data.decode("utf-8-sig")
+    except UnicodeDecodeError:
+        raise _InputError("the file is not valid UTF-8") from None
+
+    lines: list[tuple[int, str]] = []
+    # StringIO iterates lazily and splits on "\n" only, like the old split.
+    for number, raw in enumerate(io.StringIO(text), start=1):
+        line = raw[:-1] if raw.endswith("\n") else raw
+        line = line[:-1] if line.endswith("\r") else line
+        if line.strip():
+            if len(lines) == _MAX_FILE_ITEMS:
+                raise _InputError(f"the file holds more than {_MAX_FILE_ITEMS} item lines")
+            lines.append((number, line))
+    if not lines:
+        raise _InputError("the file holds no item lines")
+    return lines
+
+
+def _item_from_record(record: object, line: int, created_at: datetime) -> QueueItem:
+    """Build one item from a JSON-lines record, refusing by line number and key name."""
+    if not isinstance(record, dict):
+        raise _InputError(f"line {line}: the record must be a JSON object")
+    for key in record:
+        if key not in _RECORD_KEYS:
+            raise _InputError(f"line {line}: unknown key '{key}'")
+    if "reference" not in record:
+        raise _InputError(f"line {line}: missing key 'reference'")
+    reference = record["reference"]
+    if not isinstance(reference, str) or not reference.strip():
+        raise _InputError(f"line {line}: invalid key 'reference'")
+
+    payload: dict[str, object] = {}
+    if "payload" in record:
+        try:
+            validate_json_object(record["payload"], path="queue item payload")
+        except (TypeError, ValueError, RecursionError):
+            raise _InputError(f"line {line}: invalid key 'payload'") from None
+        payload = cast(dict[str, object], record["payload"])
+
+    priority = 0
+    if "priority" in record:
+        try:
+            priority = checked_priority(record["priority"])
+        except (TypeError, ValueError):
+            raise _InputError(f"line {line}: invalid key 'priority'") from None
+
+    deadline = None
+    if "deadline" in record and record["deadline"] is not None:
+        value = record["deadline"]
+        if not isinstance(value, str):
+            raise _InputError(f"line {line}: invalid key 'deadline'")
+        try:
+            deadline = parse_aware_timestamp(value)
+        except (TypeError, ValueError, OverflowError):
+            raise _InputError(f"line {line}: invalid key 'deadline'") from None
+
+    return QueueItem(
+        reference=reference,
+        payload=payload,
+        priority=priority,
+        deadline=deadline,
+        created_at=created_at,
+    )
+
+
+def _record_at(line: int, text: str, created_at: datetime) -> QueueItem:
+    try:
+        record = _strict_json(text)
+    except (ValueError, RecursionError):
+        raise _InputError(f"line {line}: the record is not strict JSON") from None
+    return _item_from_record(record, line, created_at)
+
+
+def _add_and_report(
+    args: argparse.Namespace,
+    items: list[QueueItem],
+    *,
+    added: list[dict[str, object]],
+    skipped: list[dict[str, object]],
+    lines: list[str],
+) -> int:
+    """Insert the items in one transaction, then write the shared queue:add envelope."""
+    db_path = _select_queue_storage(args)
+    if db_path is None:
+        return EXECUTION_ERROR
+
+    try:
+        SqliteQueue({"db_path": db_path}).add_many(items)
+    except Exception as exc:
+        _print_error(
+            f"Could not add queue items ({type(exc).__name__}); check storage "
+            "access/locks and compatible schemas"
+        )
+        return EXECUTION_ERROR
+
+    try:
+        _write_output(
+            as_json=args.json,
+            envelope={
+                "schema_version": CLI_QUEUE_FORMAT_VERSION,
+                "command": _ADD_COMMAND,
+                "added": added,
+                "skipped": skipped,
+            },
+            lines=lines,
+        )
+    except Exception:
+        _print_error(
+            "Queue items were added but the result could not be written; "
+            "inspect the queue before retrying"
+        )
+        return EXECUTION_ERROR
+    return SUCCESS
+
+
+def _add_items_from_file(args: argparse.Namespace) -> int:
+    t0 = _SYSTEM_CLOCK.now_utc()
+    try:
+        lines = _read_lines(Path(args.from_file))
+        items = [
+            _record_at(line, text, t0 + timedelta(microseconds=index))
+            for index, (line, text) in enumerate(lines)
+        ]
+    except _InputError as exc:
+        _print_error(str(exc))
+        return USAGE_ERROR
+
+    added = [
+        {"line": line, "id": item.id, "reference": item.reference}
+        for (line, _), item in zip(lines, items)
+    ]
+    # A skipped line can only occur with --once (S6); the shape is fixed here.
+    skipped: list[dict[str, object]] = []
+    output_lines = [f"Added {len(added)} queue items; skipped {len(skipped)}."]
+    output_lines.extend(
+        f"skipped line {entry['line']}: reference '{entry['reference']}' is already queued"
+        for entry in skipped
+    )
+    return _add_and_report(args, items, added=added, skipped=skipped, lines=output_lines)
+
+
 def _add_queue_items(args: argparse.Namespace) -> int:
-    """Add one item from the options and print the added record."""
+    """Add one item from the options or a file of items, and print the added records."""
     # Argument shape first: refuse before reading a file or selecting storage.
     if args.from_file is not None:
         if args.reference is not None:
@@ -75,10 +247,8 @@ def _add_queue_items(args: argparse.Namespace) -> int:
         if given:
             _print_error(f"{option} is not supported yet")
             return USAGE_ERROR
-    # shortcut: the file path is implemented in S3.
     if args.from_file is not None:
-        _print_error("--from-file is not supported yet")
-        return USAGE_ERROR
+        return _add_items_from_file(args)
 
     # Single-item values: every refusal names its option and never its value.
     reference = args.reference
@@ -114,34 +284,10 @@ def _add_queue_items(args: argparse.Namespace) -> int:
         reference=reference, payload=payload, priority=priority, deadline=deadline,
     )
 
-    db_path = _select_queue_storage(args)
-    if db_path is None:
-        return EXECUTION_ERROR
-
-    try:
-        SqliteQueue({"db_path": db_path}).add_many([item])
-    except Exception as exc:
-        _print_error(
-            f"Could not add queue items ({type(exc).__name__}); check storage "
-            "access/locks and compatible schemas"
-        )
-        return EXECUTION_ERROR
-
-    try:
-        _write_output(
-            as_json=args.json,
-            envelope={
-                "schema_version": CLI_QUEUE_FORMAT_VERSION,
-                "command": _ADD_COMMAND,
-                "added": [{"line": None, "id": item.id, "reference": item.reference}],
-                "skipped": [],
-            },
-            lines=[f"Added queue item '{item.id}' with reference '{item.reference}'"],
-        )
-    except Exception:
-        _print_error(
-            "Queue items were added but the result could not be written; "
-            "inspect the queue before retrying"
-        )
-        return EXECUTION_ERROR
-    return SUCCESS
+    return _add_and_report(
+        args,
+        [item],
+        added=[{"line": None, "id": item.id, "reference": item.reference}],
+        skipped=[],
+        lines=[f"Added queue item '{item.id}' with reference '{item.reference}'"],
+    )
