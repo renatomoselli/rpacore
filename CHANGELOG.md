@@ -98,6 +98,14 @@ All notable user-facing changes are recorded here.
   caller's sink (for example logs, metrics, or an audit store) before the
   checkpoint that persists entries first appended in the run, where one is
   configured. No schema change and no examples-repository update is needed.
+- `rpacore queue add` adds one item or a whole JSON-lines file of items in one
+  transaction, with `--once` skipping references already queued in any status,
+  and `rpacore queue stats` reports counts by status, pending due/delayed/
+  retrying, poisoned failures and the oldest pending and in-progress ages in
+  human or schema-3 JSON form without changing storage. The Python API gains
+  `SqliteQueue.add_many`, `SqliteQueue.add_many_once`, `QueueStats` and
+  `query_queue_stats`. No schema change and no examples-repository update is
+  required.
 
 ### Changed
 

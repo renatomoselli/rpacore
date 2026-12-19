@@ -227,7 +227,7 @@ rpacore queue poison [ITEM_ID] --db path/to/queue.db --json
 rpacore queue list --status pending --status failed --limit 20 --cursor TOKEN
 ```
 
-These four inspection commands inspect existing storage without creating, migrating,
+The inspection commands (`list`, `show`, `attempts`, `poison` and `stats`) inspect existing storage without creating, migrating,
 reclaiming expired leases, quarantining malformed payloads, or repairing it.
 The queue schema must already be current, and all framework components must be
 compatible. WAL databases are refused before SQLite is opened, preserving their
@@ -273,6 +273,83 @@ storage, decoding and serialization failures. Failures leave stdout empty;
 bounded error categories and corrective guidance go to stderr without raw
 config, stored diagnostic content or exception messages. Item decode failures
 do not quarantine data; attempts/poison can still be inspected independently.
+
+### Queue add
+
+```bash
+rpacore queue add --reference CASE-1 --payload-json '{"a": 1}' --priority 5 --db path/to/queue.db
+rpacore queue add --from-file items.jsonl --once --create --db path/to/queue.db --json
+```
+
+`add` stores one item from `--reference`, or every item of a JSON-lines file from
+`--from-file` (exactly one of the two). It accepts `--payload-json` (a JSON
+object, default `{}`), `--priority` (an integer from -100 to 100, default 0) and
+`--deadline` (ISO-8601 with an offset or `Z`) for one item, plus `--once`,
+`--create`, `--db`, `--config` and `--json`. `--payload-json`, `--priority` and
+`--deadline` cannot be combined with `--from-file`.
+
+Each file line is one JSON object with exactly the keys `reference` (required,
+non-blank string), `payload` (object, default `{}`), `priority` (integer -100 to
+100, default 0) and `deadline` (ISO-8601 with an offset or `Z`, or null).
+Unknown keys, repeated keys at any depth, `NaN`/`Infinity` and invalid values
+are refused. Blank lines are skipped but still counted, so a reported line
+number matches the file. A file is limited to 10,000 item lines and 64 MiB; it
+must be UTF-8 (a BOM is allowed), and a UTF-16 byte-order mark is refused with a
+message asking for UTF-8. The whole file is parsed and validated before storage
+is selected, and its items are inserted in one transaction. Without `--once`,
+either every line is added or none is; with `--once`, added and skipped lines
+are reported while the batch still commits atomically. Items get `created_at`
+values increasing by line order, so items of equal priority and deadline are
+claimed in file order.
+
+Without `--once`, a line is added even when its reference already exists. With
+`--once`, a reference already present in any status is skipped and reported,
+including a repeat later in the same file. This makes reruns safe: a reference
+that already ended (successful or failed) still counts as queued, so to add it
+again run without `--once`; to retry a failed item instead, return it with
+`queue requeue`. Because `--once` matches any status, an item that ends between
+two runs does not let the second run add its reference again.
+
+`--db` selects a queue database; a missing file is refused unless `--create` is
+given, which creates the queue database and adds the items. Constructing the
+writable queue can initialize a queue component in an existing compatible file,
+migrate a supported older queue schema, and convert WAL to the supported
+rollback journal. Back up storage and stop workers before that. A database
+recording a future schema version is refused unchanged.
+
+Exit codes: `2` for argument and file-content errors before storage selection;
+`1` for selection, storage, insert and output failures; `0` on success,
+including skipped items. Human output names the added item or the skipped
+reference; `--json` writes the `queue:add` envelope below.
+
+On Windows PowerShell 5.1, `--payload-json '{"a": 1}'` loses its double quotes
+before the program receives it, so the value is refused as invalid JSON. Use
+`--from-file` there, or escape the quotes for that shell.
+
+### Queue stats
+
+```bash
+rpacore queue stats --db path/to/queue.db
+rpacore queue stats --config path/to/config.toml --json
+```
+
+`stats` prints counts of `pending`, `in_progress`, `successful` and `failed`
+items and their total; pending `due`, `delayed` and `retrying` figures; the
+oldest pending `created_at` and its age; the next `available_at` among delayed
+pending items; the oldest in-progress `claimed_at` and its age; and the count of
+poisoned failed items. Ages are whole seconds from the timestamp to the read
+time, rounded down and never negative. Human output labels each figure, shows
+`(none)` for an absent timestamp or age, and renders ages as
+`D days HH:MM:SS`; `--json` writes the `queue:stats` envelope below with ages as
+integer seconds.
+
+`stats` is read-only. It opens existing storage through a read-only connection,
+requires the current queue schema, refuses WAL databases before opening SQLite,
+and never creates, migrates, claims or repairs anything; the database and its
+sidecars are left byte-for-byte unchanged. It accepts `--db`, `--config` and
+`--json` with the same selection order as the other queue commands. Exit codes:
+`0` on success, `1` for selection, storage or output failures, and `2` for
+invalid command syntax.
 
 ### Queue administration
 
@@ -376,6 +453,26 @@ They contain exactly these fields:
 `command` values. `item_id` is the
 exact string supplied, and `applied` is the boolean `true`. There is no status,
 payload, claim token, reason or subsequent audit-record projection.
+
+`queue add` and `queue stats` use the same schema version with their own closed
+shapes:
+
+```json
+{"schema_version":3,"command":"queue:add","added":[{"line":null,"id":"ITEM_ID","reference":"REF"}],"skipped":[{"line":null,"reference":"REF"}]}
+```
+
+`added` and `skipped` list every input item in its order; `line` is the 1-based
+file line, or null for a single item. `queue stats` emits:
+
+```json
+{"schema_version":3,"command":"queue:stats","generated_at":"2026-10-22T12:00:00.000000+00:00","counts":{"pending":0,"in_progress":0,"successful":0,"failed":0,"total":0},"pending":{"due":0,"delayed":0,"retrying":0,"oldest_created_at":null,"oldest_age_seconds":null,"next_available_at":null},"in_progress":{"oldest_claimed_at":null,"oldest_age_seconds":null},"failed":{"poisoned":0}}
+```
+
+Every stats timestamp is an ISO-8601 UTC string with six fractional digits, or
+null; ages are integer seconds or null. `counts.total` is the sum of the four
+status counts. The add and stats shapes are checked against
+`tests/fixtures/record-contracts/cli-queue-add-v3.json` and
+`tests/fixtures/record-contracts/cli-queue-stats-v3.json`.
 
 | Record | Exact fields and types |
 | --- | --- |

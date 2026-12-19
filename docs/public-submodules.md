@@ -16,8 +16,10 @@ package internals to stay organized by module. The complete supported symbol lis
 is in [API Reference](api.md).
 
 Queue inspection follows the same boundary: import `QueuePage`, `get_queue_item`,
-`query_queue_items`, `query_queue_attempts` and `query_queue_poison_events` from
-`rpacore`. The `_queue_read` and `_queue_cli` modules are private implementation
+`query_queue_items`, `query_queue_attempts`, `query_queue_poison_events`,
+`QueueStats` and `query_queue_stats` from
+`rpacore`. The `_queue_read`, `_queue_cli`, `_queue_stats` and `_queue_add_cli`
+modules are private implementation
 details. Delivery timing in `_queue_retry` is private as well; applications use
 `SqliteQueue` settings and the top-level `QueueItem.available_at` field.
 

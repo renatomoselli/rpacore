@@ -89,6 +89,7 @@ def test_typing_consumer_uses_scalar_accessor_types() -> None:
     assert 'state_label: str = context.require_state("label", str)' in consumer_code
     assert "transitions: list[ExecutionTransition] = []" in consumer_code
     assert "transition_sink=transitions.append" in consumer_code
+    compile(consumer_code, "<typing-consumer>", "exec")
 
 
 class TestInstalledWheelValidationScript:

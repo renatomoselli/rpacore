@@ -809,11 +809,29 @@ Persisted step arguments replace fresh constructor arguments during recovery.
 Atomic artifact publication and SQLite checkpoints are separate commits;
 application effects must tolerate replay across that gap.
 
+## Queue Batch Writes
+
+`SqliteQueue.add_many(items)` and
+`SqliteQueue.add_many_once(items, *, active_statuses=...)` insert a whole batch
+between one `BEGIN IMMEDIATE` and one `COMMIT`, rolling back on any failure so
+the batch is all or nothing. Every item is validated before the transaction
+starts. The batch holds SQLite's write lock for its whole duration; other
+connections wait at most the fixed one-second SQLite busy timeout before a lock
+error, so keep batches bounded. The CLI bounds one file at 10,000 lines; Python
+callers choose their own size. `add_many_once` checks each reference inside the
+same write transaction, so concurrent adders are serialized and earlier inserts
+of the call are visible to later checks.
+
+Without a set `created_at`, items built in a tight loop can share the same
+timestamp on a coarse clock and claim order falls back to the id. Callers that
+need claim order to follow batch order set increasing `created_at` values.
+
 ## Read-only Queue Inspection
 
-`get_queue_item`, `query_queue_items`, `query_queue_attempts` and
-`query_queue_poison_events`, and the [queue inspection commands](cli.md#queue-commands)
-`list/show/attempts/poison`, open only
+`get_queue_item`, `query_queue_items`, `query_queue_attempts`,
+`query_queue_poison_events` and `query_queue_stats`, and the
+[queue inspection commands](cli.md#queue-commands) `list/show/attempts/poison`
+plus `stats`, open only
 existing storage through SQLite read-only URI connections. Inspection requires
 the current queue schema and compatible component markers. It does not create,
 migrate, claim, reclaim expired leases, quarantine payloads or repair storage.

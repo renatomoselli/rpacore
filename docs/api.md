@@ -487,6 +487,8 @@ summary prose is for people rather than semantic parsing.
 | --- | --- | --- |
 | `get_queue_item(item_id, db_path)` | Return a persisted `QueueItem`, or `None` if absent. IDs are opaque nonblank strings. | Always read-only; the database path is required. |
 | `QueuePage`, `query_queue_items(db_path, *, statuses=None, cursor=None, limit=100)`, `query_queue_attempts(db_path, *, item_id=None, cursor=None, limit=100)`, `query_queue_poison_events(db_path, *, item_id=None, cursor=None, limit=100)` | One typed page of items, claim attempts or poison events. | Always read-only; never creates, migrates, reclaims or quarantines. Requires existing current-schema storage and refuses WAL before opening SQLite. |
+| `QueueStats`, `query_queue_stats(db_path)` | Versioned, read-only queue summary: status counts, pending due/delayed/retrying, poisoned failures and oldest timestamps. | Always read-only in one read transaction; never creates, migrates or changes storage. Requires existing current-schema storage and refuses WAL before opening SQLite. |
+| `SqliteQueue.add_many(items)`, `SqliteQueue.add_many_once(items, *, active_statuses=...)` | Insert many items atomically, optionally skipping references that are already active. | Both validate every item before the write lock and run the whole batch in one transaction. `add_many` stores every item or none; `add_many_once` returns one boolean per item (`True` added, `False` skipped). Mutates SQLite queue state and holds the write lock for the batch. |
 | `QueueItem`, `QueueStatus`, `QueueLeaseLostError`, `QueueAdminEvent`, `QueueAttempt`, `QueueAttemptOutcome`, `QueuePoisonEvent`, `QueueProvider`, `SqliteQueue` | Queue item model, statuses, claim-loss error, audited overrides, attempt/disposition records, provider contract, and SQLite implementation. | `SqliteQueue` creates/migrates and mutates SQLite queue state. Every claim receives an opaque `claim_token`; claimed-worker mutations require the current token. Its `fail()` returns the durable `retry_scheduled` or `failed` attempt disposition; custom providers may return `None` when they cannot attest it. `list_attempts()` exposes one final outcome per post-v4 claim without fabricating history for older rows. |
 | `QueueRunSummary`, `run_queue_loop` | Process claimed queue items through user factories and `Engine`. Accepts optional keyword-only `transition_sink` and `transition_state_fields`, forwarded to `Engine.run()` when a sink is given (see [Execution transition sink](#execution-transition-sink)). Fatal `MemoryError`, `KeyboardInterrupt`, and `SystemExit` signals propagate after deterministic cleanup. | `processed` and `failed` remain compatibility aggregates. Use `retry_scheduled`, `terminal_failed`, `lease_lost`, and `transition_unknown` for disposition truth; unknown is never inferred from a requested retry flag. Mutates queue and transaction SQLite databases; renews leases; checkpoints transactions when `transaction_db_path` is configured. With `SqliteQueue`, durable checkpoints atomically validate its claim token plus transaction revision in one commit; with a custom `QueueProvider` the runner saves locally, binds through the provider, and lease-checks before each step starts — see [Custom Queue Providers with Local Checkpoints](durability.md#custom-queue-providers-with-local-checkpoints). Every post-claim exit stops and joins its lease heartbeat. |
 | `QueueWorkerSummary`, `QueueWorkerStopReason`, `run_queue_worker` | Long-running worker: claim and process items as they become due, waiting in-process for items added later and for delayed retries, then return a summary with the reason it stopped. | Carries every `QueueRunSummary` total for the whole run, plus `stop_reason` and `scopes_entered`; see [Long-running queue worker](#long-running-queue-worker). Mutates queue and transaction databases and renews leases as `run_queue_loop` does. |
@@ -608,6 +610,30 @@ cursor format remains 1 because query positions and ordering are unchanged.
 Saved v1 cursors remain accepted. Pages are current reads, not a
 global snapshot: filter changes or new/backdated rows behind the cursor require
 a fresh traversal. Complete enumeration requires quiescent storage.
+
+`SqliteQueue.add_many(items)` inserts every item in one transaction: if any
+insert fails, none is stored, and the exception is the one `add` would raise for
+that item. `SqliteQueue.add_many_once(items, *, active_statuses=...)` does the
+same while skipping an item whose reference already exists in
+`active_statuses` (default `pending` and `in_progress`; `None` means any status,
+and an empty selection matches nothing), returning a boolean per item: `True`
+when added, `False` when skipped. An item added earlier in the same call counts
+for later checks. Both validate every item before taking the write lock and
+hold it for the whole batch; other connections wait at most the fixed
+one-second SQLite busy timeout, so keep batches bounded. Items built in a tight loop
+can share `created_at` on a coarse clock, so batch callers that need claim order
+to follow their order set increasing `created_at` values. With the default
+`active_statuses`, only pending and in-progress items block a reference: an
+item that ends between two `add_many_once` calls is no longer active, so the
+second call adds its reference again. Pass `active_statuses=None` to treat an
+item in any status as queued. `add_many` with no items returns `None`, and
+`add_many_once` with no items returns `()`, both without opening the database.
+
+`query_queue_stats(db_path)` returns a `QueueStats` (format version 1) read in
+one read-only transaction: counts by status, pending due/delayed/retrying,
+poisoned failed items, and the oldest pending creation, next available and
+oldest in-progress claim timestamps (aware UTC, or `None`). It never changes
+storage; see the [CLI reference](cli.md#queue-stats) for the printed figures.
 
 Library reads return full records, including item **payloads and claim tokens**
 and attempt **claim tokens**. Treat them as sensitive; the

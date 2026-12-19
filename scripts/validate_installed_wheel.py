@@ -35,7 +35,7 @@ _FROZEN_PUBLIC_EXPORTS = (
     "ProcessContext", "ProjectManifest", "QueueAdminEvent", "QueueAttempt",
     "QueueAttemptOutcome", "QueueItem", "QueueLeaseLostError", "QueuePage",
     "QueuePoisonEvent",
-    "QueueProvider", "QueueRunSummary", "QueueStatus", "QueueWorkerStopReason",
+    "QueueProvider", "QueueRunSummary", "QueueStats", "QueueStatus", "QueueWorkerStopReason",
     "QueueWorkerSummary", "ReportRecord",
     "RetryDisposition", "RunSummaryFailure", "RunSummaryReport", "SqliteQueue", "Status", "Step", "StepReport",
     "SystemException", "TRANSACTION_FORMAT_VERSION", "Transaction", "TransactionFenceError",
@@ -44,7 +44,7 @@ _FROZEN_PUBLIC_EXPORTS = (
     "configure_logger", "dispatch", "execute_transaction", "find_project_manifest",
     "generate_report", "get_logger", "get_queue_item", "list_transactions", "load_config",
     "load_project_manifest", "load_transaction", "optional_config", "query_queue_attempts",
-    "query_queue_items", "query_queue_poison_events", "query_transactions",
+    "query_queue_items", "query_queue_poison_events", "query_queue_stats", "query_transactions",
     "render_html", "render_json", "render_text", "require_config", "require_section",
     "resolve_config_path", "resolve_config_paths", "resolve_project_entrypoint",
     "resume_transaction", "run_queue_loop", "run_queue_worker", "save_transaction",
@@ -144,6 +144,7 @@ from rpacore import (
     OutcomeCategory,
     OutcomeReport,
     ProcessContext,
+    QueueStats,
     ReportRecord,
     RetryDisposition,
     Step,
@@ -152,6 +153,7 @@ from rpacore import (
     SystemException,
     Transaction,
     generate_report,
+    query_queue_stats,
     query_transactions,
     save_transaction,
     serialize_transaction,
@@ -436,8 +438,8 @@ def run(command, cwd):
 # The installed console script and top-level APIs inspect disposable queue storage.
 from contextlib import closing
 from rpacore import (
-    QueueItem, QueuePage, SqliteQueue, get_queue_item, query_queue_items,
-    query_queue_attempts, query_queue_poison_events,
+    QueueItem, QueuePage, QueueStats, SqliteQueue, get_queue_item, query_queue_items,
+    query_queue_attempts, query_queue_poison_events, query_queue_stats,
 )
 queue_path = root / "inspection-queue.db"
 queue = SqliteQueue({"db_path": str(queue_path)})
@@ -466,6 +468,8 @@ for command in ("list", "show", "attempts", "poison"):
             payload = json.loads(result.stdout)
             assert payload["schema_version"] == 3 and payload["command"] == "queue:" + command
             assert payload["item"] if command == "show" else payload["records"]
+installed_stats = query_queue_stats(str(queue_path))
+assert isinstance(installed_stats, QueueStats) and installed_stats.format_version == 1
 assert {p: p.read_bytes() for p in root.glob("inspection-queue.db*")} == before_queue
 for arguments, expected_code in (
     (["show", "absent", "--db", str(queue_path)], 1),
@@ -476,6 +480,38 @@ for arguments, expected_code in (
     result = subprocess.run(console + ["queue", *arguments, "--json"], cwd=root, capture_output=True, text=True)
     assert result.returncode == expected_code and result.stdout == "" and result.stderr, result
 print("Installed read-only queue APIs and console commands passed")
+
+# queue add and queue stats through the installed console.
+operator_path = root / "operator-queue.db"
+payload_marker = "operator-payload-marker"
+operator_outputs = []
+added = run(console + [
+    "queue", "add", "--reference", "operator-add", "--payload-json",
+    json.dumps({"secret": payload_marker}), "--create", "--db", str(operator_path), "--json",
+], root)
+operator_outputs.append(added.stdout + added.stderr)
+added_payload = json.loads(added.stdout)
+assert added_payload["command"] == "queue:add" and len(added_payload["added"]) == 1, added
+assert added_payload["added"][0]["reference"] == "operator-add"
+rerun = run(console + [
+    "queue", "add", "--reference", "operator-add", "--once", "--db", str(operator_path), "--json",
+], root)
+operator_outputs.append(rerun.stdout + rerun.stderr)
+rerun_payload = json.loads(rerun.stdout)
+assert rerun_payload["added"] == [] and rerun_payload["skipped"] == [
+    {"line": None, "reference": "operator-add"}
+], rerun
+stats_human = run(console + ["queue", "stats", "--db", str(operator_path)], root)
+operator_outputs.append(stats_human.stdout + stats_human.stderr)
+assert "Pending" in stats_human.stdout and "Poisoned" in stats_human.stdout, stats_human
+stats_json_result = run(console + ["queue", "stats", "--db", str(operator_path), "--json"], root)
+operator_outputs.append(stats_json_result.stdout + stats_json_result.stderr)
+stats_json = json.loads(stats_json_result.stdout)
+assert stats_json["command"] == "queue:stats" and stats_json["counts"]["pending"] == 1, stats_json
+assert stats_json["counts"]["total"] == 1
+assert added.stderr == rerun.stderr == stats_human.stderr == stats_json_result.stderr == ""
+assert all(payload_marker not in output for output in operator_outputs)
+print("Installed queue add and stats commands passed without payload output")
 
 # Administrative commands use a separate disposable queue and the installed console.
 admin_path = root / "administration-queue.db"
