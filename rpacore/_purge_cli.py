@@ -1,52 +1,77 @@
-"""CLI handler for ``rpacore queue purge``."""
+"""CLI handlers for ``rpacore queue purge`` and ``rpacore transaction purge``."""
 
 from __future__ import annotations
 
 import argparse
 import re
 from datetime import timedelta
+from pathlib import Path
+from typing import NamedTuple
 
 from rpacore._clock import _SYSTEM_CLOCK
-from rpacore._purge import PurgeResult, purge_queue_items
+from rpacore._doctor_errors import input_error_details
+from rpacore._purge import PurgeResult, purge_queue_items, purge_transactions
 from rpacore._queue_cli import (
     CLI_QUEUE_FORMAT_VERSION,
+    CONFIG_NAME,
     EXECUTION_ERROR,
     SUCCESS,
     USAGE_ERROR,
     _print_error,
+    _queue_path_from_config,
     _select_queue_storage,
     _write_output,
 )
+from rpacore._transaction_cli import (
+    CLI_TRANSACTION_SCHEMA_VERSION,
+    _transaction_db_path,
+)
+from rpacore.config import _load_config
+from rpacore.manifest import MANIFEST_NAME, load_project_manifest
+from rpacore.queue import QueueStatus
+from rpacore.status import Status
 
 _clock = _SYSTEM_CLOCK
 _MAX_DAYS = 36_500
 _MAX_HOURS = 876_000
+_PURGEABLE_STATUSES = ("successful", "failed")
+
+
+class _QueuePurgeStorage(NamedTuple):
+    queue_db_path: str
+    transaction_db_path: str | None
+
+
+class _TransactionPurgeStorage(NamedTuple):
+    transaction_db_path: str
+    queue_db_path: str | None
 
 
 def _queue_purge_command(args: argparse.Namespace) -> int:
-    """Delete finished queue items older than a duration after --confirm."""
-    try:
-        older_than = _parse_older_than(args.older_than)
-    except ValueError as exc:
-        _print_error(str(exc))
+    """Delete finished queue items older than a duration."""
+    parsed = _validated_purge_options(args, command="queue purge")
+    if parsed is None:
         return USAGE_ERROR
-    if not args.confirm:
-        _print_error("queue purge requires --confirm; no storage was accessed")
-        return USAGE_ERROR
-    if not (args.reason or "").strip():
-        _print_error("queue purge requires a nonblank --reason with --confirm")
-        return USAGE_ERROR
+    older_than, statuses = parsed
 
-    db_path = _select_queue_storage(
-        args, missing_file_hint="an existing database file is required"
-    )
-    if db_path is None:
+    selection = _queue_purge_storage(args)
+    if selection is None:
         return EXECUTION_ERROR
 
     finished_before = _clock.now_utc() - older_than
+    selected = tuple(QueueStatus(value) for value in statuses) or (
+        QueueStatus.SUCCESSFUL,
+        QueueStatus.FAILED,
+    )
     try:
         result = purge_queue_items(
-            db_path, finished_before=finished_before, reason=args.reason
+            selection.queue_db_path,
+            finished_before=finished_before,
+            statuses=selected,
+            transaction_db_path=selection.transaction_db_path,
+            dry_run=args.dry_run,
+            reason=None if args.dry_run else args.reason,
+            vacuum=args.vacuum,
         )
     except Exception as exc:
         _print_error(
@@ -63,6 +88,205 @@ def _queue_purge_command(args: argparse.Namespace) -> int:
         lines=_purge_lines(result),
     )
     return SUCCESS
+
+
+def _transaction_purge_command(args: argparse.Namespace) -> int:
+    """Delete finished transactions older than a duration."""
+    parsed = _validated_purge_options(args, command="transaction purge")
+    if parsed is None:
+        return USAGE_ERROR
+    if not _validate_transaction_queue_flags(args):
+        return USAGE_ERROR
+    older_than, statuses = parsed
+
+    selection = _transaction_purge_storage(args)
+    if selection is None:
+        return EXECUTION_ERROR
+
+    finished_before = _clock.now_utc() - older_than
+    selected = tuple(Status(value) for value in statuses) or (
+        Status.SUCCESSFUL,
+        Status.FAILED,
+    )
+    try:
+        result = purge_transactions(
+            selection.transaction_db_path,
+            finished_before=finished_before,
+            queue_db_path=selection.queue_db_path,
+            statuses=selected,
+            dry_run=args.dry_run,
+            reason=None if args.dry_run else args.reason,
+            vacuum=args.vacuum,
+        )
+    except Exception as exc:
+        _print_error(
+            f"Could not purge transactions ({type(exc).__name__}); earlier batches "
+            "may already be deleted and recorded; rerunning the same command is safe"
+        )
+        return EXECUTION_ERROR
+
+    _write_output(
+        as_json=args.json,
+        envelope=_purge_projection(
+            result,
+            command="transaction:purge",
+            schema_version=CLI_TRANSACTION_SCHEMA_VERSION,
+        ),
+        lines=_purge_lines(result),
+    )
+    return SUCCESS
+
+
+def _validated_purge_options(
+    args: argparse.Namespace, *, command: str
+) -> tuple[timedelta, list[str]] | None:
+    """Check every shared option before any storage is selected; None is exit 2."""
+    try:
+        older_than = _parse_older_than(args.older_than)
+    except ValueError as exc:
+        _print_error(f"{command}: {exc}")
+        return None
+    if args.dry_run == args.confirm:
+        _print_error(f"{command} requires exactly one of --dry-run and --confirm")
+        return None
+    if args.confirm and not (args.reason or "").strip():
+        _print_error(f"{command} requires a nonblank --reason with --confirm")
+        return None
+    statuses = list(dict.fromkeys(args.status))
+    invalid = [value for value in statuses if value not in _PURGEABLE_STATUSES]
+    if invalid:
+        _print_error(
+            f"{command} --status must be successful or failed; got {invalid[0]!r}"
+        )
+        return None
+    if args.vacuum and args.dry_run:
+        _print_error(f"{command} refuses --vacuum with --dry-run")
+        return None
+    return older_than, statuses
+
+
+def _validate_transaction_queue_flags(args: argparse.Namespace) -> bool:
+    """Check the transaction command's queue flags; False is exit 2."""
+    if args.queue_db_path is not None and args.no_queue:
+        _print_error(
+            "transaction purge takes either --queue-db or --no-queue, not both"
+        )
+        return False
+    if args.db_path is not None and args.queue_db_path is None and not args.no_queue:
+        _print_error("transaction purge with --db requires --queue-db or --no-queue")
+        return False
+    return True
+
+
+def _require_existing(
+    path: str | None, *, label: str, hint: str | None = None
+) -> bool:
+    """Refuse a selected database file that is absent, naming it; never creates it."""
+    if path is None or Path(path).is_file():
+        return True
+    message = (
+        f"Could not select {label} storage (the database file does not exist): {path}"
+    )
+    if hint is not None:
+        message = f"{message}; {hint}"
+    _print_error(message)
+    return False
+
+
+def _storage_selection_error(label: str, exc: Exception) -> str:
+    """One bounded message style for a failed path resolution."""
+    if isinstance(exc, ValueError):
+        detail = str(exc)
+    else:
+        detail = str(input_error_details(exc)["cause"])
+    if label == "queue":
+        hint = (
+            f"--queue-db, --no-queue, or the nearest {MANIFEST_NAME} and its "
+            f"sibling {CONFIG_NAME}"
+        )
+    else:
+        hint = f"--transaction-db, --config, or the nearest {MANIFEST_NAME}"
+    return f"Could not select {label} storage ({detail}); check {hint}"
+
+
+def _queue_purge_storage(args: argparse.Namespace) -> _QueuePurgeStorage | None:
+    """Resolve the queue database and the optional transaction database."""
+    queue_db_path = _select_queue_storage(
+        args, missing_file_hint="an existing database file is required"
+    )
+    if queue_db_path is None:
+        return None
+    try:
+        transaction_db_path = _queue_purge_transaction_path(args)
+    except Exception as exc:
+        _print_error(_storage_selection_error("transaction", exc))
+        return None
+    if not _require_existing(transaction_db_path, label="transaction"):
+        return None
+    return _QueuePurgeStorage(queue_db_path, transaction_db_path)
+
+
+def _queue_purge_transaction_path(args: argparse.Namespace) -> str | None:
+    if args.transaction_db_path is not None:
+        return args.transaction_db_path
+    if args.db_path is not None:
+        # An explicit queue database selects no transaction database by itself.
+        return None
+    if args.config_path is not None:
+        return _transaction_path_from_config(Path(args.config_path))
+    try:
+        manifest = load_project_manifest()
+    except FileNotFoundError:
+        # No project manifest means project mode selected nothing; queue
+        # selection reports its own failure before this in a real run.
+        return None
+    return manifest.transaction_db_path
+
+
+def _transaction_path_from_config(config_path: Path) -> str:
+    loaded = _load_config(config_path, require_file=True)
+    db_path = loaded.config.get("transaction_db_path")
+    if "transaction_db_path" not in loaded.source or not isinstance(
+        db_path, str
+    ) or not db_path.strip():
+        raise ValueError("Missing transaction_db_path; pass --transaction-db")
+    return db_path
+
+
+def _transaction_purge_storage(
+    args: argparse.Namespace,
+) -> _TransactionPurgeStorage | None:
+    """Resolve the transaction database and the selected queue database."""
+    try:
+        transaction_db_path = _transaction_db_path(args.db_path)
+    except Exception as exc:
+        _print_error(str(exc))
+        return None
+    if not _require_existing(transaction_db_path, label="transaction"):
+        return None
+
+    if args.no_queue:
+        queue_db_path: str | None = None
+    elif args.queue_db_path is not None:
+        queue_db_path = args.queue_db_path
+    else:
+        try:
+            queue_db_path = _project_queue_path()
+        except Exception as exc:
+            _print_error(_storage_selection_error("queue", exc))
+            return None
+    if not _require_existing(
+        queue_db_path,
+        label="queue",
+        hint="pass --queue-db to name it or --no-queue when no SQLite queue exists",
+    ):
+        return None
+    return _TransactionPurgeStorage(transaction_db_path, queue_db_path)
+
+
+def _project_queue_path() -> str:
+    manifest = load_project_manifest()
+    return _queue_path_from_config(manifest.project_dir / CONFIG_NAME)
 
 
 def _parse_older_than(text: str) -> timedelta:

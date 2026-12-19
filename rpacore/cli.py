@@ -16,7 +16,7 @@ from rpacore._queue_add_cli import _add_queue_items
 from rpacore._queue_admin_cli import _administer_queue
 from rpacore._queue_cli import _inspect_queue, _queue_stats_command
 from rpacore._queue_read import QUERY_DEFAULT_LIMIT
-from rpacore._purge_cli import _queue_purge_command
+from rpacore._purge_cli import _queue_purge_command, _transaction_purge_command
 from rpacore._scaffold import _write_project_files
 from rpacore._transaction_cli import _inspect_transactions
 from rpacore.doctor import collect_doctor_result
@@ -87,6 +87,23 @@ def build_parser() -> argparse.ArgumentParser:
         choices=("json", "ndjson"),
         required=True,
         help="Export format.",
+    )
+
+    transaction_purge_parser = transaction_subparsers.add_parser(
+        "purge",
+        help="Delete finished transactions older than a cutoff (requires --confirm).",
+    )
+    _add_purge_arguments(transaction_purge_parser)
+    transaction_purge_parser.add_argument(
+        "--db", dest="db_path", help="Transaction database path."
+    )
+    transaction_purge_parser.add_argument(
+        "--queue-db", dest="queue_db_path",
+        help="Queue database whose items may reference a transaction.",
+    )
+    transaction_purge_parser.add_argument(
+        "--no-queue", dest="no_queue", action="store_true",
+        help="Declare that no SQLite queue ever bound transactions in this database.",
     )
 
     queue_parser = subparsers.add_parser(
@@ -164,19 +181,13 @@ def build_parser() -> argparse.ArgumentParser:
         "purge",
         help="Delete finished queue items older than a cutoff (requires --confirm).",
     )
-    purge_parser.add_argument(
-        "--older-than", dest="older_than", required=True,
-        help="Retention duration: <N>d (days) or <N>h (hours).",
-    )
+    _add_purge_arguments(purge_parser)
     purge_parser.add_argument("--db", dest="db_path", help="Queue database path.")
     purge_parser.add_argument("--config", dest="config_path", help="Configuration file path.")
     purge_parser.add_argument(
-        "--reason", required=True, help="Nonblank reason recorded in the durable purge record."
+        "--transaction-db", dest="transaction_db_path",
+        help="Transaction database path; defaults to the manifest or config value.",
     )
-    purge_parser.add_argument(
-        "--confirm", action="store_true", help="Confirm the deletion and writable storage initialization."
-    )
-    purge_parser.add_argument("--json", action="store_true", help="Write JSON to stdout.")
 
     doctor_parser = subparsers.add_parser(
         "doctor",
@@ -206,6 +217,8 @@ def main(argv: Sequence[str] | None = None) -> int:
     if args.command == "run":
         return _run_project()
     if args.command == "transaction":
+        if args.transaction_command == "purge":
+            return _transaction_purge_command(args)
         return _inspect_transactions(args)
     if args.command == "queue":
         if args.queue_command == "add":
@@ -327,6 +340,31 @@ def _run_doctor(args: argparse.Namespace) -> int:
 
 def _write_json(data: dict[str, object]) -> None:
     print(json.dumps(data, sort_keys=True, separators=(",", ":")))
+
+
+def _add_purge_arguments(parser: argparse.ArgumentParser) -> None:
+    """Add the options both purge commands share."""
+    parser.add_argument(
+        "--older-than", dest="older_than", required=True,
+        help="Retention duration: <N>d (days) or <N>h (hours).",
+    )
+    parser.add_argument(
+        "--status", action="append", default=[],
+        help="Finished status to purge; repeat for a union (successful, failed).",
+    )
+    parser.add_argument(
+        "--reason", help="Nonblank reason recorded in the durable purge record."
+    )
+    parser.add_argument(
+        "--dry-run", action="store_true", help="Report what would be deleted without writing."
+    )
+    parser.add_argument(
+        "--confirm", action="store_true", help="Confirm the deletion and writable storage initialization."
+    )
+    parser.add_argument(
+        "--vacuum", action="store_true", help="Reclaim file space after a confirmed run."
+    )
+    parser.add_argument("--json", action="store_true", help="Write JSON to stdout.")
 
 
 def _positive_int(value: str) -> int:
