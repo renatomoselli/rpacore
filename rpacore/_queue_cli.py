@@ -133,19 +133,23 @@ def _queue_db_path(args: argparse.Namespace) -> str:
 
 
 def _select_queue_storage(
-    args: argparse.Namespace, *, require_existing: bool = False
+    args: argparse.Namespace, *, requirement: str | None = None
 ) -> str | None:
-    """Resolve queue storage, or print the shared failure and return None."""
+    """Resolve queue storage, or print the shared failure and return None.
+
+    ``requirement`` states what the selected storage must satisfy; when the
+    database file does not exist, its text is appended to the failure.
+    """
     try:
         db_path = _queue_db_path(args)
-        if require_existing and not Path(db_path).is_file():
+        if requirement is not None and not Path(db_path).is_file():
             raise FileNotFoundError("Queue storage must be an existing file")
     except Exception as exc:
         cause = input_error_details(exc)["cause"]
-        requirement = "; an existing database file is required" if require_existing else ""
+        suffix = f"; {requirement}" if requirement is not None else ""
         _print_error(
             f"Could not select queue storage ({cause}); check --db, --config, "
-            f"or the nearest {MANIFEST_NAME} and its sibling {CONFIG_NAME}{requirement}"
+            f"or the nearest {MANIFEST_NAME} and its sibling {CONFIG_NAME}{suffix}"
         )
         return None
     return db_path

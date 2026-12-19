@@ -167,7 +167,10 @@ def _add_and_report(
     line_numbers: list[int | None],
 ) -> int:
     """Insert the items in one transaction, then write the shared queue:add envelope."""
-    db_path = _select_queue_storage(args)
+    # Construction would create a database at a missing path; only --create may.
+    db_path = _select_queue_storage(
+        args, requirement=None if args.create else "pass --create to create it"
+    )
     if db_path is None:
         return EXECUTION_ERROR
 
@@ -221,7 +224,7 @@ def _add_and_report(
     except Exception:
         _print_error(
             "Queue items were added but the result could not be written; "
-            "inspect the queue before retrying"
+            "a rerun with --once adds none of them twice"
         )
         return EXECUTION_ERROR
     return SUCCESS
@@ -263,11 +266,6 @@ def _add_queue_items(args: argparse.Namespace) -> int:
         _print_error("queue add requires --reference or --from-file")
         return USAGE_ERROR
 
-    # shortcut: --create is parsed now and wired in S7; refuse it until then so
-    # no option is silently ignored.
-    if args.create:
-        _print_error("--create is not supported yet")
-        return USAGE_ERROR
     if args.from_file is not None:
         return _add_items_from_file(args)
 

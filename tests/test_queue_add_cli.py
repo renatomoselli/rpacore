@@ -1,4 +1,4 @@
-"""``rpacore queue add`` item and file paths (QOP-01 to QOP-13, QOP-15, QOP-16, QOP-37, QOP-41)."""
+"""``rpacore queue add`` item and file paths (QOP-01 to QOP-13, QOP-15 to QOP-18, QOP-37, QOP-41)."""
 
 from __future__ import annotations
 
@@ -134,30 +134,70 @@ def test_qop_16_selection_failure_is_bounded(tmp_path, monkeypatch, capsys) -> N
     assert not (tmp_path / "queue.db").exists()
 
 
-def test_create_is_refused(db_path, capsys) -> None:
-    assert main([
-        "queue", "add", "--reference", "R", "--db", str(db_path), "--create",
-    ]) == 2
+@pytest.mark.parametrize("from_file", [False, True])
+@pytest.mark.parametrize("as_json", [False, True])
+def test_qop_17_missing_database_without_create_is_refused(
+    tmp_path, capsys, from_file, as_json
+) -> None:
+    db = tmp_path / "queue.db"
+    if from_file:
+        source = tmp_path / "items.jsonl"
+        source.write_text('{"reference": "R"}\n', encoding="utf-8")
+        command = ["queue", "add", "--from-file", str(source), "--db", str(db)]
+    else:
+        command = ["queue", "add", "--reference", "R", "--db", str(db)]
+    if as_json:
+        command.append("--json")
+
+    assert main(command) == 1
     result = capsys.readouterr()
 
     assert result.out == ""
     assert "--create" in result.err
-    assert _stored(db_path) == []
+    assert not db.exists()
 
 
-def test_create_is_refused_with_from_file(tmp_path, capsys) -> None:
-    source = tmp_path / "items.jsonl"
-    source.write_text('{"reference": "R"}\n', encoding="utf-8")
+def test_qop_18_create_makes_the_database_and_adds_the_item(tmp_path, capsys) -> None:
+    db = tmp_path / "queue.db"
 
-    assert main([
-        "queue", "add", "--from-file", str(source), "--create",
-        "--db", str(tmp_path / "queue.db"),
-    ]) == 2
-    result = capsys.readouterr()
+    assert main(["queue", "add", "--reference", "R", "--db", str(db), "--create"]) == 0
+    capsys.readouterr()
 
-    assert result.out == ""
-    assert "--create" in result.err
-    assert not (tmp_path / "queue.db").exists()
+    [item] = _stored(db)
+    assert item.reference == "R"
+
+
+def test_qop_18_create_on_an_existing_database_changes_nothing_else(
+    tmp_path, capsys
+) -> None:
+    created = tmp_path / "created.db"
+    existing = tmp_path / "existing.db"
+    queue = SqliteQueue({"db_path": str(existing)})
+    kept = QueueItem(reference="KEPT", payload={"keep": True})
+    queue.add(kept)
+    queue.force_complete(kept.id, reason="operator verified completion")
+
+    assert main(["queue", "add", "--reference", "R", "--db", str(created), "--create"]) == 0
+    capsys.readouterr()
+    assert main(["queue", "add", "--reference", "R", "--db", str(existing), "--create"]) == 0
+    capsys.readouterr()
+
+    [from_created] = _stored(created)
+    by_reference = {item.reference: item for item in _stored(existing)}
+    assert set(by_reference) == {"KEPT", "R"}
+    assert by_reference["KEPT"].status.value == "successful"
+    from_existing = by_reference["R"]
+    assert (
+        from_created.reference,
+        from_created.payload,
+        from_created.priority,
+        from_created.status,
+    ) == (
+        from_existing.reference,
+        from_existing.payload,
+        from_existing.priority,
+        from_existing.status,
+    )
 
 
 def test_qop_11_existing_reference_in_a_non_active_status_is_skipped(
@@ -946,3 +986,4 @@ def test_qop_07_exactly_10000_item_lines_is_accepted(
     assert "private-marker" not in result.err
     assert storage_selections == []
     assert not db.exists()
+

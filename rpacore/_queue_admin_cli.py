@@ -39,7 +39,9 @@ def _administer_queue(args: argparse.Namespace) -> int:
         _print_error("Could not prepare queue override acknowledgement; no storage was accessed")
         return EXECUTION_ERROR
 
-    db_path = _select_queue_storage(args, require_existing=True)
+    db_path = _select_queue_storage(
+        args, requirement="an existing database file is required"
+    )
     if db_path is None:
         return EXECUTION_ERROR
 
