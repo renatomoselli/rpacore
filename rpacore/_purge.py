@@ -28,7 +28,11 @@ from rpacore._purge_rules import (
     delete_queue_rows,
     delete_transaction_rows,
     queue_candidates,
+    referenced_transactions,
+    transaction_candidates,
+    transaction_finish_time,
 )
+from rpacore._queue_read import open_readonly_queue
 from rpacore._queue_retry import finished_at_text, utc_text
 from rpacore._sqlite import (
     QUEUE_SCHEMA_VERSION,
@@ -38,6 +42,7 @@ from rpacore._sqlite import (
 )
 from rpacore._validation import type_error, value_error
 from rpacore.queue import QueueStatus, _admin_reason, _prepare_queue_database
+from rpacore.status import Status
 
 _BATCH_SIZE = 31
 _BATCH_PAUSE_SECONDS = 0.1
@@ -292,6 +297,173 @@ def purge_queue_items(
         kept_referenced=len(kept_referenced),
         kept_unverified=len(kept_unverified),
         kept_unfinished=len(kept_unfinished),
+    )
+
+
+def purge_transactions(
+    db_path: str,
+    *,
+    finished_before: datetime,
+    queue_db_path: str | None,
+    statuses: Iterable[Status] = (Status.SUCCESSFUL, Status.FAILED),
+    dry_run: bool = False,
+    reason: str | None = None,
+    operator: str | None = None,
+    vacuum: bool = False,
+) -> PurgeResult:
+    """Delete finished transactions older than ``finished_before``.
+
+    ``queue_db_path`` is required: the queue database whose items may still
+    reference a transaction, or ``None`` to declare there is no SQLite queue.
+    A transaction a queue item references, or whose binding cannot be checked,
+    is kept.
+    """
+    cutoff = _validated_cutoff(finished_before)
+    selected = _validated_statuses(statuses)
+    if dry_run:
+        raise NotImplementedError("transaction purge dry runs are not implemented")
+    if vacuum:
+        raise NotImplementedError("transaction purge VACUUM is not implemented")
+    reason_text = _admin_reason(reason)
+    operator_text = _operator_text(operator)
+    transaction_path = Path(db_path).resolve()
+    if not transaction_path.is_file():
+        raise FileNotFoundError(f"Transaction database not found: {transaction_path}")
+    queue_path: Path | None = None
+    if queue_db_path is not None:
+        queue_path = Path(queue_db_path).resolve()
+        if not queue_path.is_file():
+            raise FileNotFoundError(f"Queue database not found: {queue_path}")
+
+    prepare_conn = persistence._connect(str(transaction_path))
+    try:
+        persistence._ensure_schema(prepare_conn)
+    finally:
+        prepare_conn.close()
+
+    same_file = False
+    if queue_path is not None:
+        try:
+            same_file = os.path.samefile(transaction_path, queue_path)
+        except OSError:
+            same_file = queue_path == transaction_path
+
+    conn = persistence._connect(str(transaction_path))
+    queue_conn: sqlite3.Connection | None = None
+    try:
+        if queue_path is not None and not same_file:
+            queue_conn = open_readonly_queue(str(queue_path))
+        if same_file:
+            _require_current_components(
+                conn, queue_schema="main", has_transaction_file=True
+            )
+        cutoff_text = finished_at_text(cutoff)
+        assert cutoff_text is not None
+        started_at = utc_text(_clock.now_utc())
+        with _write_transaction(conn):
+            purge_id = _insert_purge_record(
+                conn,
+                "main.transaction_purges",
+                started_at=started_at,
+                cutoff_text=cutoff_text,
+                selected=selected,
+                operator_text=operator_text,
+                reason_text=reason_text,
+                tables=TRANSACTION_TABLES,
+            )
+
+        deleted = {table: 0 for table in TRANSACTION_TABLES}
+        kept_referenced = 0
+        kept_unverified = 0
+        kept_unfinished = 0
+        after_id: str | None = None
+        while True:
+            with _write_transaction(conn):
+                rows = transaction_candidates(
+                    conn,
+                    "main",
+                    statuses=selected,
+                    after_id=after_id,
+                    limit=_BATCH_SIZE,
+                )
+                if not rows:
+                    break
+                # Kept rows stay in the table, so the id keyset moves past them.
+                after_id = str(rows[-1]["id"])
+                eligible = []
+                for row in rows:
+                    finish = transaction_finish_time(row)
+                    if finish is None:
+                        kept_unfinished += 1
+                    elif finish < cutoff:
+                        eligible.append(row)
+                referenced: set[str] = set()
+                if eligible and queue_path is not None:
+                    bindings = [
+                        (str(row["queue_item_id"]), str(row["id"]))
+                        for row in eligible
+                        if row["queue_item_id"]
+                    ]
+                    eligible_ids = [str(row["id"]) for row in eligible]
+                    if queue_conn is None:
+                        referenced = referenced_transactions(
+                            conn, "main", eligible_ids, bindings
+                        )
+                    else:
+                        queue_conn.execute("BEGIN")
+                        try:
+                            referenced = referenced_transactions(
+                                queue_conn, "main", eligible_ids, bindings
+                            )
+                        finally:
+                            queue_conn.execute("ROLLBACK")
+                deletable = []
+                for row in eligible:
+                    transaction_id = str(row["id"])
+                    if transaction_id in referenced:
+                        kept_referenced += 1
+                    elif queue_path is None and row["queue_item_id"]:
+                        kept_unverified += 1
+                    else:
+                        deletable.append(transaction_id)
+                if deletable:
+                    for table, count in delete_transaction_rows(
+                        conn, "main", deletable, count_only=False
+                    ).items():
+                        deleted[table] += count
+                    _update_purge_record(
+                        conn, "main.transaction_purges", purge_id, deleted
+                    )
+                _after_batch_deletes()
+            if len(rows) == _BATCH_SIZE:
+                _clock.sleep(_BATCH_PAUSE_SECONDS)
+
+        finished_at = utc_text(_clock.now_utc())
+        with _write_transaction(conn):
+            _finish_purge_record(
+                conn, "main.transaction_purges", purge_id, finished_at
+            )
+        free_bytes = _free_bytes(conn, "main")
+    finally:
+        conn.close()
+        if queue_conn is not None:
+            queue_conn.close()
+
+    return PurgeResult(
+        dry_run=False,
+        finished_before=cutoff,
+        statuses=selected,
+        databases=(
+            PurgedDatabase(
+                component="transactions",
+                deleted=MappingProxyType(dict(deleted)),
+                purge_id=purge_id,
+                free_bytes=free_bytes,
+            ),
+        ),
+        kept_referenced=kept_referenced,
+        kept_unverified=kept_unverified,
+        kept_unfinished=kept_unfinished,
     )
 
 

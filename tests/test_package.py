@@ -216,6 +216,7 @@ class TestPackageVersion:
             "load_transaction",
             "optional_config",
             "purge_queue_items",
+            "purge_transactions",
             "query_queue_attempts",
             "query_queue_items",
             "query_queue_poison_events",

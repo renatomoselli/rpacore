@@ -8,6 +8,7 @@ from __future__ import annotations
 
 import sqlite3
 from collections.abc import Iterable, Sequence
+from datetime import datetime, timezone
 
 QUEUE_TABLES = (
     "queue_items",
@@ -69,6 +70,52 @@ def queue_candidates(
     query += " ORDER BY finished_at, id LIMIT ?"
     params.append(limit)
     return conn.execute(query, params).fetchall()
+
+
+def transaction_candidates(
+    conn: sqlite3.Connection,
+    ts: str,
+    *,
+    statuses: Sequence[str],
+    after_id: str | None,
+    limit: int,
+) -> list[sqlite3.Row]:
+    """Return finished transactions in id order after ``after_id``."""
+    if not statuses:
+        return []
+    placeholders = ", ".join("?" for _ in statuses)
+    query = (
+        f"SELECT id, status, finished_at, created_at, created_at_utc, queue_item_id "
+        f"FROM {ts}.transactions WHERE status IN ({placeholders})"
+    )
+    params: list[object] = [*statuses]
+    if after_id is not None:
+        query += " AND id > ?"
+        params.append(after_id)
+    query += " ORDER BY id LIMIT ?"
+    params.append(limit)
+    return conn.execute(query, params).fetchall()
+
+
+def transaction_finish_time(row: sqlite3.Row) -> datetime | None:
+    """Return a transaction's finish instant: ``finished_at``, else creation time.
+
+    A stored time without an offset is read as UTC, the same rule as the
+    ``since`` filter. A value that cannot be parsed returns None, so a corrupt
+    row is never purged.
+    """
+    for column in ("finished_at", "created_at_utc", "created_at"):
+        raw = row[column]
+        if not raw:
+            continue
+        try:
+            value = datetime.fromisoformat(str(raw))
+        except ValueError:
+            return None
+        if value.tzinfo is None or value.utcoffset() is None:
+            value = value.replace(tzinfo=timezone.utc)
+        return value.astimezone(timezone.utc)
+    return None
 
 
 def bound_transaction_plan(
@@ -140,6 +187,55 @@ def bound_transaction_plan(
 
     deletable = tuple(tx for tx in finished if tx not in referenced)
     return deletable, unfinished, referenced.intersection(finished)
+
+
+def referenced_transactions(
+    conn: sqlite3.Connection,
+    qs: str,
+    ids: Iterable[str],
+    queue_item_ids: Iterable[tuple[str, str]],
+    *,
+    excluding_items: Iterable[str] = (),
+) -> set[str]:
+    """Return the transaction ids a queue item in ``qs`` still names.
+
+    ``queue_item_ids`` pairs each queue item id with the transaction whose
+    ``queue_item_id`` column names it, because a caller may hold the queue on a
+    separate read-only connection from the transactions and two transactions
+    may name the same item. Items in ``excluding_items`` are ignored.
+    """
+    transaction_ids = tuple(sorted({str(value) for value in ids if value}))
+    excluded = {str(value) for value in excluding_items}
+    referenced: set[str] = set()
+    if transaction_ids:
+        placeholders = ", ".join("?" for _ in transaction_ids)
+        referenced.update(
+            str(transaction_id)
+            for transaction_id, item_id in conn.execute(
+                f"SELECT transaction_id, id FROM {qs}.queue_items "
+                f"WHERE transaction_id IN ({placeholders})",
+                transaction_ids,
+            )
+            if str(item_id) not in excluded
+        )
+    bindings = tuple(
+        (str(item_id), str(transaction_id))
+        for item_id, transaction_id in queue_item_ids
+        if item_id
+    )
+    if bindings:
+        placeholders = ", ".join("?" for _ in bindings)
+        existing = {
+            str(row[0])
+            for row in conn.execute(
+                f"SELECT id FROM {qs}.queue_items WHERE id IN ({placeholders})",
+                [item_id for item_id, _ in bindings],
+            )
+        }
+        for item_id, transaction_id in bindings:
+            if item_id in existing and item_id not in excluded:
+                referenced.add(transaction_id)
+    return referenced
 
 
 def _count_or_delete(

@@ -1,0 +1,512 @@
+"""Purge finished transactions, keeping those a queue item still needs (PRG-16..19)."""
+
+from __future__ import annotations
+
+import sqlite3
+from datetime import datetime, timedelta, timezone
+from pathlib import Path
+
+import pytest
+
+import rpacore._purge as purge_module
+from rpacore import QueueItem, SqliteQueue, Status, purge_transactions
+from rpacore._sqlite import connect_sqlite, database_header_journal_mode
+from rpacore._transaction_schema import _ensure_schema
+from rpacore.exceptions import BusinessException
+from rpacore.persistence import save_transaction
+from rpacore.step import Step
+from rpacore.transaction import Artifact, HistoryEvent, Transaction
+
+NOW = datetime(2026, 12, 19, 12, tzinfo=timezone.utc)
+CUTOFF = NOW - timedelta(days=30)
+STAMP = datetime(2026, 1, 1, 12, tzinfo=timezone.utc)
+# Close to the cutoff, so reading a zone-less value as local time (not UTC)
+# would put it on the other side of the cutoff.
+NAIVE_NEAR_CUTOFF = (CUTOFF - timedelta(minutes=5)).replace(tzinfo=None).isoformat()
+
+
+def _transaction_db(tmp_path) -> str:
+    path = str(tmp_path / "transactions.db")
+    conn = connect_sqlite(path, field="transaction_db_path")
+    try:
+        _ensure_schema(conn)
+    finally:
+        conn.close()
+    return path
+
+
+def _queue(tmp_path) -> SqliteQueue:
+    return SqliteQueue(
+        {"db_path": str(tmp_path / "queue.db"), "retry_delay": 0, "max_retries": 1}
+    )
+
+
+def _seed(
+    path: str,
+    transaction_id: str,
+    *,
+    status: Status = Status.SUCCESSFUL,
+    created_at: datetime | None = STAMP,
+    finished_at: datetime | None = STAMP,
+) -> None:
+    """Save one transaction with a step, history, metadata and an artifact."""
+    step = Step("run", 1)
+    step.status = status
+    if status is Status.FAILED:
+        step.exceptions = [
+            BusinessException(
+                "boom", action="run", retry_number=1, occurred_at=STAMP
+            )
+        ]
+    transaction = Transaction(
+        id=transaction_id,
+        reference=transaction_id,
+        status=status,
+        created_at=created_at,
+        started_at=created_at,
+        finished_at=finished_at,
+        metadata={"run_id": transaction_id},
+        artifacts=[
+            Artifact(
+                id=f"art-{transaction_id}",
+                name="receipt",
+                path="artifact.bin",
+                created_at=STAMP,
+            )
+        ],
+        steps=[step],
+    )
+    transaction.append_history(
+        HistoryEvent.TRANSACTION_STARTED, status=Status.IN_PROGRESS, timestamp=STAMP
+    )
+    transaction.append_history(
+        HistoryEvent.TRANSACTION_COMPLETED, status=status, timestamp=STAMP
+    )
+    save_transaction(transaction, path)
+
+
+def _remaining(path: str) -> set[str]:
+    with sqlite3.connect(path) as conn:
+        return {row[0] for row in conn.execute("SELECT id FROM transactions")}
+
+
+def _component_version(path: str, component: str) -> int:
+    with sqlite3.connect(path) as conn:
+        row = conn.execute(
+            "SELECT version FROM rpacore_schema_versions WHERE component = ?",
+            (component,),
+        ).fetchone()
+    return int(row[0])
+
+
+@pytest.mark.parametrize("_prg_id", [0], ids=["PRG-16"])
+def test_prg_16_purges_old_finished_transaction_with_children(tmp_path, _prg_id):
+    path = _transaction_db(tmp_path)
+    queue = _queue(tmp_path)
+    _seed(path, "tx-old", status=Status.FAILED)
+    _seed(
+        path,
+        "tx-recent",
+        created_at=NOW - timedelta(days=10),
+        finished_at=NOW - timedelta(days=10),
+    )
+
+    result = purge_transactions(
+        path, finished_before=CUTOFF, queue_db_path=queue.db_path, reason="retention"
+    )
+
+    assert result.dry_run is False
+    assert result.format_version == 1
+    assert result.finished_before == CUTOFF
+    assert result.statuses == ("failed", "successful")
+    section = result.databases[0]
+    assert section.component == "transactions"
+    assert dict(section.deleted) == {
+        "transactions": 1,
+        "steps": 1,
+        "exceptions": 1,
+        "transaction_history": 2,
+        "transaction_metadata": 1,
+        "transaction_artifacts": 1,
+    }
+    assert section.purge_id == 1
+    assert _remaining(path) == {"tx-recent"}
+    with sqlite3.connect(path) as conn:
+        assert conn.execute("PRAGMA foreign_key_check").fetchall() == []
+        for table in (
+            "steps",
+            "transaction_history",
+            "transaction_metadata",
+            "transaction_artifacts",
+        ):
+            assert conn.execute(
+                f"SELECT COUNT(*) FROM {table} WHERE transaction_id = 'tx-old'"
+            ).fetchone()[0] == 0
+        assert conn.execute("SELECT COUNT(*) FROM exceptions").fetchone()[0] == 0
+
+
+@pytest.mark.parametrize(
+    "status",
+    [
+        pytest.param(Status.PENDING, id="pending"),
+        pytest.param(Status.IN_PROGRESS, id="in-progress"),
+        pytest.param(Status.SKIPPED, id="skipped"),
+    ],
+)
+@pytest.mark.parametrize("_prg_id", [0], ids=["PRG-17"])
+def test_prg_17_unfinished_status_is_never_deleted(tmp_path, status, _prg_id):
+    path = _transaction_db(tmp_path)
+    queue = _queue(tmp_path)
+    _seed(path, "tx-unfinished", status=status)
+
+    result = purge_transactions(
+        path, finished_before=CUTOFF, queue_db_path=queue.db_path, reason="retention"
+    )
+
+    assert _remaining(path) == {"tx-unfinished"}
+    assert result.databases[0].deleted["transactions"] == 0
+    assert result.kept_unfinished == 0
+    assert result.kept_referenced == 0
+
+
+@pytest.mark.parametrize("_prg_id", [0], ids=["PRG-17"])
+def test_prg_17_finish_time_at_cutoff_is_kept(tmp_path, _prg_id):
+    path = _transaction_db(tmp_path)
+    queue = _queue(tmp_path)
+    _seed(path, "tx-at-cutoff", finished_at=CUTOFF)
+    _seed(path, "tx-earlier", finished_at=CUTOFF - timedelta(microseconds=1))
+
+    purge_transactions(
+        path, finished_before=CUTOFF, queue_db_path=queue.db_path, reason="retention"
+    )
+
+    assert _remaining(path) == {"tx-at-cutoff"}
+
+
+@pytest.mark.parametrize("_prg_id", [0], ids=["PRG-17"])
+def test_prg_17_finished_without_any_time_is_kept_unfinished(tmp_path, _prg_id):
+    path = _transaction_db(tmp_path)
+    queue = _queue(tmp_path)
+    _seed(path, "tx-no-time", created_at=None, finished_at=None)
+
+    result = purge_transactions(
+        path, finished_before=CUTOFF, queue_db_path=queue.db_path, reason="retention"
+    )
+
+    assert _remaining(path) == {"tx-no-time"}
+    assert result.kept_unfinished == 1
+    assert result.databases[0].deleted["transactions"] == 0
+
+
+@pytest.mark.parametrize(
+    "case",
+    ["finished-at", "creation-time", "naive-finished-at", "naive-creation-time"],
+    ids=["finished_at", "created_at", "naive-finished_at", "naive_created_at"],
+)
+@pytest.mark.parametrize("_prg_id", [0], ids=["PRG-16"])
+def test_prg_16_finish_time_uses_finished_at_then_creation_time(tmp_path, case, _prg_id):
+    path = _transaction_db(tmp_path)
+    queue = _queue(tmp_path)
+    if case == "finished-at":
+        # A recent creation time must not save it: finished_at wins.
+        _seed(path, "tx", created_at=NOW, finished_at=STAMP)
+    elif case == "creation-time":
+        _seed(path, "tx", created_at=STAMP, finished_at=None)
+    else:
+        _seed(path, "tx", created_at=STAMP, finished_at=STAMP)
+        with sqlite3.connect(path) as conn:
+            if case == "naive-finished-at":
+                conn.execute(
+                    "UPDATE transactions SET finished_at = ?, created_at = ?, "
+                    "created_at_utc = ? WHERE id = 'tx'",
+                    (NAIVE_NEAR_CUTOFF, NOW.isoformat(), NOW.isoformat()),
+                )
+            else:
+                conn.execute(
+                    "UPDATE transactions SET finished_at = NULL, created_at = ?, "
+                    "created_at_utc = '' WHERE id = 'tx'",
+                    (NAIVE_NEAR_CUTOFF,),
+                )
+
+    result = purge_transactions(
+        path, finished_before=CUTOFF, queue_db_path=queue.db_path, reason="retention"
+    )
+
+    assert _remaining(path) == set()
+    assert result.databases[0].deleted["transactions"] == 1
+
+
+@pytest.mark.parametrize(
+    "binding",
+    ["queue_item_id", "item_transaction_id", "orphan"],
+    ids=["queue-item-id", "item-transaction-id", "orphan"],
+)
+@pytest.mark.parametrize("_prg_id", [0], ids=["PRG-18"])
+def test_prg_18_references_keep_transactions_and_orphans_go(
+    tmp_path, binding, _prg_id
+):
+    path = _transaction_db(tmp_path)
+    queue = _queue(tmp_path)
+    item = QueueItem(reference="item", payload={})
+    queue.add(item)
+    _seed(path, "tx")
+    with sqlite3.connect(path) as conn:
+        if binding == "queue_item_id":
+            conn.execute(
+                "UPDATE transactions SET queue_item_id = ? WHERE id = 'tx'",
+                (item.id,),
+            )
+        elif binding == "orphan":
+            conn.execute(
+                "UPDATE transactions SET queue_item_id = 'missing-item' WHERE id = 'tx'"
+            )
+    if binding == "item_transaction_id":
+        # A pre-v6 binding: the transaction has an empty queue_item_id while
+        # its item still names it.
+        with sqlite3.connect(queue.db_path) as conn:
+            conn.execute(
+                "UPDATE queue_items SET transaction_id = 'tx' WHERE id = ?", (item.id,)
+            )
+
+    result = purge_transactions(
+        path, finished_before=CUTOFF, queue_db_path=queue.db_path, reason="retention"
+    )
+
+    if binding == "orphan":
+        assert _remaining(path) == set()
+        assert result.kept_referenced == 0
+        assert result.databases[0].deleted["transactions"] == 1
+    else:
+        assert _remaining(path) == {"tx"}
+        assert result.kept_referenced == 1
+        assert result.databases[0].deleted["transactions"] == 0
+
+
+@pytest.mark.parametrize("_prg_id", [0], ids=["PRG-18"])
+def test_prg_18_two_transactions_naming_one_item_are_both_kept(tmp_path, _prg_id):
+    path = _transaction_db(tmp_path)
+    queue = _queue(tmp_path)
+    item = QueueItem(reference="item", payload={})
+    queue.add(item)
+    _seed(path, "tx-first")
+    _seed(path, "tx-second")
+    with sqlite3.connect(path) as conn:
+        conn.execute("UPDATE transactions SET queue_item_id = ?", (item.id,))
+
+    result = purge_transactions(
+        path, finished_before=CUTOFF, queue_db_path=queue.db_path, reason="retention"
+    )
+
+    assert result.kept_referenced == 2
+    assert _remaining(path) == {"tx-first", "tx-second"}
+
+
+@pytest.mark.parametrize("_prg_id", [0], ids=["PRG-18"])
+def test_prg_18_real_run_leaves_the_queue_file_unchanged(tmp_path, _prg_id):
+    path = _transaction_db(tmp_path)
+    queue = _queue(tmp_path)
+    item = QueueItem(reference="item", payload={})
+    queue.add(item)
+    _seed(path, "tx")
+    with sqlite3.connect(path) as conn:
+        conn.execute(
+            "UPDATE transactions SET queue_item_id = ? WHERE id = 'tx'", (item.id,)
+        )
+    queue_path = Path(queue.db_path)
+    bytes_before = queue_path.read_bytes()
+    version_before = _component_version(queue.db_path, "queue")
+    journal_before = database_header_journal_mode(
+        queue.db_path, field="queue.db_path"
+    )
+
+    purge_transactions(
+        path, finished_before=CUTOFF, queue_db_path=queue.db_path, reason="retention"
+    )
+
+    assert queue_path.read_bytes() == bytes_before
+    assert _component_version(queue.db_path, "queue") == version_before
+    assert (
+        database_header_journal_mode(queue.db_path, field="queue.db_path")
+        == journal_before
+    )
+
+
+@pytest.mark.parametrize("_prg_id", [0], ids=["PRG-19"])
+def test_prg_19_no_queue_declaration_keeps_bound_transactions(tmp_path, _prg_id):
+    path = _transaction_db(tmp_path)
+    _seed(path, "tx-bound")
+    _seed(path, "tx-unbound")
+    with sqlite3.connect(path) as conn:
+        conn.execute(
+            "UPDATE transactions SET queue_item_id = 'custom-item' WHERE id = 'tx-bound'"
+        )
+
+    result = purge_transactions(
+        path, finished_before=CUTOFF, queue_db_path=None, reason="retention"
+    )
+
+    assert result.kept_unverified == 1
+    assert result.kept_referenced == 0
+    assert _remaining(path) == {"tx-bound"}
+
+
+@pytest.mark.parametrize("_prg_id", [0], ids=["PRG-19"])
+def test_prg_19_queue_db_path_is_a_required_keyword(tmp_path, _prg_id):
+    with pytest.raises(TypeError):
+        purge_transactions(
+            str(tmp_path / "transactions.db"),
+            finished_before=NOW,
+            reason="retention",
+        )
+
+
+@pytest.mark.parametrize(
+    "statuses",
+    [[Status.SKIPPED], [Status.PENDING]],
+    ids=["skipped", "pending"],
+)
+@pytest.mark.parametrize("_prg_id", [0], ids=["PRG-03"])
+def test_prg_03_transaction_status_refusals_open_no_storage(
+    tmp_path, statuses, _prg_id
+):
+    path = tmp_path / "transactions.db"
+
+    with pytest.raises(ValueError):
+        purge_transactions(
+            str(path),
+            finished_before=NOW,
+            queue_db_path=None,
+            statuses=statuses,
+            reason="retention",
+        )
+
+    assert not path.exists()
+
+
+@pytest.mark.parametrize("_prg_id", [0], ids=["PRG-34"])
+def test_prg_34_missing_transaction_database_raises_and_creates_nothing(
+    tmp_path, _prg_id
+):
+    with pytest.raises(FileNotFoundError):
+        purge_transactions(
+            str(tmp_path / "absent.db"),
+            finished_before=NOW,
+            queue_db_path=None,
+            reason="retention",
+        )
+
+    assert list(tmp_path.iterdir()) == []
+
+
+@pytest.mark.parametrize("_prg_id", [0], ids=["PRG-34"])
+def test_prg_34_missing_queue_database_raises_and_creates_nothing(tmp_path, _prg_id):
+    path = _transaction_db(tmp_path)
+    queue_path = tmp_path / "absent-queue.db"
+    bytes_before = Path(path).read_bytes()
+
+    with pytest.raises(FileNotFoundError):
+        purge_transactions(
+            path,
+            finished_before=NOW,
+            queue_db_path=str(queue_path),
+            reason="retention",
+        )
+
+    assert not queue_path.exists()
+    assert Path(path).read_bytes() == bytes_before
+
+
+@pytest.mark.parametrize("_prg_id", [0], ids=["PRG-17"])
+def test_prg_17_unparsable_finish_time_is_kept_unfinished(tmp_path, _prg_id):
+    path = _transaction_db(tmp_path)
+    queue = _queue(tmp_path)
+    _seed(path, "tx-corrupt", created_at=STAMP, finished_at=STAMP)
+    with sqlite3.connect(path) as conn:
+        conn.execute(
+            "UPDATE transactions SET finished_at = 'not-a-timestamp' WHERE id = 'tx-corrupt'"
+        )
+
+    result = purge_transactions(
+        path, finished_before=CUTOFF, queue_db_path=queue.db_path, reason="retention"
+    )
+
+    # The old creation time must not be used as a silent fallback.
+    assert _remaining(path) == {"tx-corrupt"}
+    assert result.kept_unfinished == 1
+    assert result.databases[0].deleted["transactions"] == 0
+
+
+class _RecordingClock:
+    def __init__(self, now: datetime) -> None:
+        self.now = now
+        self.sleeps: list[float] = []
+
+    def now_utc(self) -> datetime:
+        return self.now
+
+    def sleep(self, seconds: float) -> None:
+        self.sleeps.append(seconds)
+
+
+@pytest.mark.parametrize("_prg_id", [0], ids=["PRG-28"])
+def test_prg_28_transaction_purge_runs_full_batches(
+    tmp_path, monkeypatch, _prg_id
+):
+    path = _transaction_db(tmp_path)
+    queue = _queue(tmp_path)
+    item = QueueItem(reference="item", payload={})
+    queue.add(item)
+    batch_size = purge_module._BATCH_SIZE
+    for index in range(2 * batch_size + 1):
+        _seed(path, f"tx-{index:03d}")
+    with sqlite3.connect(path) as conn:
+        conn.execute(
+            "UPDATE transactions SET queue_item_id = ? WHERE id = 'tx-000'", (item.id,)
+        )
+
+    clock = _RecordingClock(NOW)
+    monkeypatch.setattr(purge_module, "_clock", clock)
+    batch_sizes: list[int] = []
+    original_candidates = purge_module.transaction_candidates
+
+    def recording_candidates(conn, ts, **kwargs):
+        rows = original_candidates(conn, ts, **kwargs)
+        if rows:
+            batch_sizes.append(len(rows))
+        return rows
+
+    monkeypatch.setattr(purge_module, "transaction_candidates", recording_candidates)
+
+    result = purge_transactions(
+        path, finished_before=CUTOFF, queue_db_path=queue.db_path, reason="retention"
+    )
+
+    assert batch_sizes == [batch_size, batch_size, 1]
+    assert clock.sleeps == [purge_module._BATCH_PAUSE_SECONDS] * 2
+    assert result.kept_referenced == 1
+    assert _remaining(path) == {"tx-000"}
+
+
+@pytest.mark.parametrize("_prg_id", [0], ids=["PRG-18"])
+def test_prg_18_same_file_reads_references_on_main(tmp_path, _prg_id):
+    queue = _queue(tmp_path)
+    item = QueueItem(reference="item", payload={})
+    queue.add(item)
+    _seed(queue.db_path, "tx-bound")
+    _seed(queue.db_path, "tx-unbound")
+    with sqlite3.connect(queue.db_path) as conn:
+        conn.execute(
+            "UPDATE transactions SET queue_item_id = ? WHERE id = 'tx-bound'",
+            (item.id,),
+        )
+
+    result = purge_transactions(
+        queue.db_path,
+        finished_before=CUTOFF,
+        queue_db_path=queue.db_path,
+        reason="retention",
+    )
+
+    assert result.kept_referenced == 1
+    assert _remaining(queue.db_path) == {"tx-bound"}
+
