@@ -8,12 +8,15 @@ from datetime import datetime, timedelta, timezone
 
 import pytest
 
+import rpacore._purge as purge_module
 import rpacore._purge_cli as purge_cli
-from rpacore import QueueItem, SqliteQueue, purge_queue_items
+from rpacore import QueueItem, QueueStatus, SqliteQueue, purge_queue_items
 from rpacore._purge_rules import QUEUE_TABLES
 from rpacore.cli import main
+from rpacore.status import Status
 
 NOW = datetime(2026, 12, 19, 12, tzinfo=timezone.utc)
+NAIVE = datetime(2026, 12, 19, 12)
 
 
 class _Clock:
@@ -386,3 +389,199 @@ def test_prg_34_cli_missing_database_exits_1(tmp_path, capsys, _prg_id):
     assert captured.out == ""
     assert not path.exists()
     assert "database file does not exist" in captured.err
+
+
+def _fail_if_connected(*args, **kwargs):
+    pytest.fail("storage was opened before argument validation")
+
+
+def _child_counts(conn: sqlite3.Connection, item_id: str) -> dict[str, int]:
+    tables = ("queue_attempts", "queue_admin_events", "queue_poison_events")
+    return {
+        table: conn.execute(
+            f"SELECT COUNT(*) FROM {table} WHERE item_id = ?", (item_id,)
+        ).fetchone()[0]
+        for table in tables
+    }
+
+
+def _seed_created_early_finished_late(queue: SqliteQueue, cutoff: datetime) -> str:
+    """Add a finished item created before the cutoff but finished after it."""
+    queue._clock.now = cutoff - timedelta(days=10)
+    late = QueueItem(reference="late-finish", payload={})
+    queue.add(late)
+    queue._clock.now = cutoff + timedelta(days=1)
+    queue.force_complete(late.id, reason="late finish")
+    queue._clock.now = cutoff
+    return late.id
+
+
+@pytest.mark.parametrize("case", ["finish-at-cutoff", "pending", "in-progress"])
+@pytest.mark.parametrize("_prg_id", [0], ids=["PRG-02"])
+def test_prg_02_keeps_unfinished_items_and_items_finished_at_cutoff(
+    tmp_path, case, _prg_id
+):
+    cutoff = NOW - timedelta(days=30)
+    queue = _queue(tmp_path, cutoff)
+    item = QueueItem(reference=case, payload={})
+    older_id = None
+
+    if case == "finish-at-cutoff":
+        # One microsecond earlier is eligible; exactly at the cutoff is not.
+        queue._clock.now = cutoff - timedelta(microseconds=1)
+        older = QueueItem(reference="older", payload={})
+        queue.add(older)
+        claimed = queue.next_item("worker")
+        queue.complete(older.id, claimed_by=claimed.claimed_by, claim_token=claimed.claim_token)
+        older_id = older.id
+        queue._clock.now = cutoff
+        queue.add(item)
+        claimed = queue.next_item("worker")
+        queue.complete(item.id, claimed_by=claimed.claimed_by, claim_token=claimed.claim_token)
+    elif case == "pending":
+        queue._clock.now = cutoff - timedelta(days=1)
+        queue.add(item)
+        queue._clock.now = cutoff
+    else:
+        queue._clock.now = cutoff - timedelta(days=1)
+        queue.add(item)
+        assert queue.next_item("worker") is not None
+        queue._clock.now = cutoff
+
+    late_id = _seed_created_early_finished_late(queue, cutoff)
+
+    with sqlite3.connect(queue.db_path) as conn:
+        attempts_before = conn.execute(
+            "SELECT COUNT(*) FROM queue_attempts WHERE item_id = ?", (item.id,)
+        ).fetchone()[0]
+        late_children_before = _child_counts(conn, late_id)
+
+    purge_queue_items(queue.db_path, finished_before=cutoff, reason="retention")
+
+    with sqlite3.connect(queue.db_path) as conn:
+        ids = {row[0] for row in conn.execute("SELECT id FROM queue_items")}
+        attempts_after = conn.execute(
+            "SELECT COUNT(*) FROM queue_attempts WHERE item_id = ?", (item.id,)
+        ).fetchone()[0]
+        late_children_after = _child_counts(conn, late_id)
+    assert item.id in ids
+    assert attempts_after == attempts_before
+    assert late_id in ids
+    assert late_children_after == late_children_before
+    if older_id is not None:
+        assert older_id not in ids
+
+
+def _seed_finished_pair(queue: SqliteQueue) -> tuple[str, str]:
+    """Add one successful and one failed item, both finished at the queue clock."""
+    successful = QueueItem(reference="successful", payload={})
+    queue.add(successful)
+    claimed = queue.next_item("worker")
+    queue.complete(
+        successful.id, claimed_by=claimed.claimed_by, claim_token=claimed.claim_token
+    )
+
+    failed = QueueItem(reference="failed", payload={})
+    queue.add(failed)
+    claimed = queue.next_item("worker")
+    queue.fail(
+        failed.id, retry=False, claimed_by=claimed.claimed_by, claim_token=claimed.claim_token
+    )
+    return successful.id, failed.id
+
+
+@pytest.mark.parametrize("_prg_id", [0], ids=["PRG-03"])
+def test_prg_03_statuses_narrow_the_purge(tmp_path, _prg_id):
+    cutoff = NOW - timedelta(days=30)
+    queue = _queue(tmp_path, NOW - timedelta(days=40))
+    successful_id, _ = _seed_finished_pair(queue)
+
+    result = purge_queue_items(
+        queue.db_path,
+        finished_before=cutoff,
+        statuses=[QueueStatus.FAILED],
+        reason="retention",
+    )
+
+    assert result.statuses == ("failed",)
+    with sqlite3.connect(queue.db_path) as conn:
+        ids = {row[0] for row in conn.execute("SELECT id FROM queue_items")}
+        record_statuses = json.loads(
+            conn.execute("SELECT statuses FROM queue_purges").fetchone()[0]
+        )
+    assert ids == {successful_id}
+    assert record_statuses == ["failed"]
+
+
+@pytest.mark.parametrize(
+    "statuses",
+    [["failed"], [Status.FAILED]],
+    ids=["plain-string", "transaction-status"],
+)
+@pytest.mark.parametrize("_prg_id", [0], ids=["PRG-03"])
+def test_prg_03_status_selection_accepts_string_and_transaction_enum(
+    tmp_path, statuses, _prg_id
+):
+    cutoff = NOW - timedelta(days=30)
+    queue = _queue(tmp_path, NOW - timedelta(days=40))
+    successful_id, failed_id = _seed_finished_pair(queue)
+
+    result = purge_queue_items(
+        queue.db_path, finished_before=cutoff, statuses=statuses, reason="retention"
+    )
+
+    assert result.statuses == ("failed",)
+    with sqlite3.connect(queue.db_path) as conn:
+        ids = {row[0] for row in conn.execute("SELECT id FROM queue_items")}
+    assert ids == {successful_id}
+    assert failed_id not in ids
+
+
+@pytest.mark.parametrize(
+    "statuses",
+    [(), ("pending",), (QueueStatus.IN_PROGRESS,), ("skipped",), (None,), (3,)],
+    ids=["empty", "pending", "in-progress", "skipped", "none", "int"],
+)
+@pytest.mark.parametrize("_prg_id", [0], ids=["PRG-03"])
+def test_prg_03_status_refusals_open_no_storage(
+    tmp_path, monkeypatch, statuses, _prg_id
+):
+    monkeypatch.setattr(purge_module, "connect_sqlite", _fail_if_connected)
+
+    with pytest.raises(ValueError):
+        purge_queue_items(
+            str(tmp_path / "queue.db"),
+            finished_before=NOW,
+            statuses=statuses,
+            reason="retention",
+        )
+    assert not (tmp_path / "queue.db").exists()
+
+
+@pytest.mark.parametrize(
+    ("overrides", "error"),
+    [
+        ({"finished_before": "2026-12-19"}, TypeError),
+        ({"finished_before": NAIVE}, ValueError),
+        ({"reason": None}, ValueError),
+        ({"reason": "   "}, ValueError),
+        ({"operator": "  "}, ValueError),
+    ],
+    ids=[
+        "cutoff-not-datetime",
+        "cutoff-naive",
+        "reason-missing",
+        "reason-blank",
+        "operator-blank",
+    ],
+)
+@pytest.mark.parametrize("_prg_id", [0], ids=["PRG-04"])
+def test_prg_04_argument_refusals_open_no_storage(
+    tmp_path, monkeypatch, overrides, error, _prg_id
+):
+    monkeypatch.setattr(purge_module, "connect_sqlite", _fail_if_connected)
+    arguments = {"finished_before": NOW, "reason": "retention", **overrides}
+
+    with pytest.raises(error):
+        purge_queue_items(str(tmp_path / "queue.db"), **arguments)
+    assert not (tmp_path / "queue.db").exists()

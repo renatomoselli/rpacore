@@ -161,17 +161,22 @@ def _validated_cutoff(finished_before: object) -> datetime:
     return finished_before.astimezone(timezone.utc)
 
 
-def _validated_statuses(statuses: Iterable[QueueStatus]) -> tuple[str, ...]:
-    allowed = {QueueStatus.SUCCESSFUL, QueueStatus.FAILED}
+def _validated_statuses(statuses: Iterable[object]) -> tuple[str, ...]:
+    """Return the sorted successful/failed selection, refusing any other status.
+
+    Shared with the transaction purge: both status enums carry the same
+    ``successful``/``failed`` values.
+    """
+    allowed = {"successful", "failed"}
+    items = tuple(statuses)
     selected: set[str] = set()
-    for status in statuses:
-        try:
-            value = QueueStatus(status)
-        except ValueError:
-            raise value_error("statuses", "successful or failed", status) from None
-        if value not in allowed:
+    for status in items:
+        value = getattr(status, "value", status)
+        if not isinstance(value, str) or value not in allowed:
             raise value_error("statuses", "successful or failed", status)
-        selected.add(value.value)
+        selected.add(value)
+    if not selected:
+        raise value_error("statuses", "at least one of successful or failed", items)
     return tuple(sorted(selected))
 
 
