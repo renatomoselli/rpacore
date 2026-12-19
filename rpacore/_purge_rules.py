@@ -78,17 +78,18 @@ def bound_transaction_plan(
     *,
     transaction_ids: Iterable[str],
     batch_item_ids: Iterable[str],
-) -> tuple[tuple[str, ...], int, int]:
+) -> tuple[tuple[str, ...], set[str], set[str]]:
     """Split a batch's bound transactions into deletable and kept transactions.
 
-    Returns ``(deletable, kept_unfinished, kept_referenced)``. A transaction
-    that no longer exists counts nothing; only a successful or failed one is
-    deletable, and only when no queue item outside the batch still names it by
-    ``queue_item_id`` or ``transaction_id``.
+    Returns ``(deletable, kept_unfinished, kept_referenced)`` as transaction id
+    sets, so a caller accumulating across batches counts each transaction once.
+    A transaction that no longer exists counts nothing; only a successful or
+    failed one is deletable, and only when no queue item outside the batch still
+    names it by ``queue_item_id`` or ``transaction_id``.
     """
     ids = tuple(sorted({value for value in transaction_ids if value}))
     if not ids:
-        return (), 0, 0
+        return (), set(), set()
     placeholders = ", ".join("?" for _ in ids)
     rows = conn.execute(
         f"SELECT id, status, queue_item_id FROM {ts}.transactions "
@@ -96,13 +97,17 @@ def bound_transaction_plan(
         ids,
     ).fetchall()
     if not rows:
-        return (), 0, 0
+        return (), set(), set()
     finished = tuple(
         str(row[0]) for row in rows if str(row[1]) in _FINISHED_TRANSACTION_STATUSES
     )
-    unfinished = len(rows) - len(finished)
+    unfinished = {
+        str(row[0])
+        for row in rows
+        if str(row[1]) not in _FINISHED_TRANSACTION_STATUSES
+    }
     if not finished:
-        return (), unfinished, 0
+        return (), unfinished, set()
 
     batch = set(batch_item_ids)
     finished_set = set(finished)
@@ -134,7 +139,7 @@ def bound_transaction_plan(
         )
 
     deletable = tuple(tx for tx in finished if tx not in referenced)
-    return deletable, unfinished, len(finished) - len(deletable)
+    return deletable, unfinished, referenced.intersection(finished)
 
 
 def _count_or_delete(

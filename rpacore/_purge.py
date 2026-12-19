@@ -12,7 +12,8 @@ import getpass
 import json
 import os
 import sqlite3
-from collections.abc import Iterable, Mapping
+from collections.abc import Iterable, Iterator, Mapping
+from contextlib import contextmanager
 from dataclasses import dataclass
 from datetime import datetime, timezone
 from pathlib import Path
@@ -40,6 +41,24 @@ from rpacore.queue import QueueStatus, _admin_reason, _prepare_queue_database
 
 _BATCH_SIZE = 500
 _clock: _Clock = _SYSTEM_CLOCK
+
+
+def _after_batch_deletes() -> None:
+    """Test seam: runs after a batch's deletes and record update, before COMMIT."""
+
+
+@contextmanager
+def _write_transaction(conn: sqlite3.Connection) -> Iterator[None]:
+    """Run one write transaction, rolling back and re-raising on any error."""
+    conn.execute("BEGIN IMMEDIATE")
+    try:
+        yield
+    except BaseException:
+        if conn.in_transaction:
+            conn.execute("ROLLBACK")
+        raise
+    else:
+        conn.execute("COMMIT")
 
 
 @dataclass(frozen=True)
@@ -139,8 +158,7 @@ def purge_queue_items(
         if transaction_path is not None:
             _require_delete_journal(conn, "main")
         started_at = utc_text(_clock.now_utc())
-        conn.execute("BEGIN IMMEDIATE")
-        try:
+        with _write_transaction(conn):
             queue_purge_id = _insert_purge_record(
                 conn,
                 f"{queue_schema}.queue_purges",
@@ -163,31 +181,41 @@ def purge_queue_items(
                     reason_text=reason_text,
                     tables=TRANSACTION_TABLES,
                 )
-            rows = queue_candidates(
-                conn,
-                queue_schema,
-                statuses=selected,
-                cutoff_text=cutoff_text,
-                after=None,
-                limit=_BATCH_SIZE,
-            )
-            deleted = delete_queue_rows(
-                conn, queue_schema, (row["id"] for row in rows), count_only=False
-            )
-            transaction_deleted = {table: 0 for table in TRANSACTION_TABLES}
-            kept_unverified = 0
-            kept_unfinished = 0
-            kept_referenced = 0
-            if rows:
+
+        deleted = {table: 0 for table in QUEUE_TABLES}
+        transaction_deleted = {table: 0 for table in TRANSACTION_TABLES}
+        kept_unverified: set[str] = set()
+        kept_unfinished: set[str] = set()
+        kept_referenced: set[str] = set()
+        while True:
+            # A non-empty batch deletes exactly the rows it selected under
+            # BEGIN IMMEDIATE, so the next probe cannot select them again.
+            with _write_transaction(conn):
+                rows = queue_candidates(
+                    conn,
+                    queue_schema,
+                    statuses=selected,
+                    cutoff_text=cutoff_text,
+                    after=None,
+                    limit=_BATCH_SIZE,
+                )
+                if not rows:
+                    # The final probe selected nothing; an empty transaction
+                    # commits nothing, so breaking out is safe.
+                    break
+                for table, count in delete_queue_rows(
+                    conn, queue_schema, (row["id"] for row in rows), count_only=False
+                ).items():
+                    deleted[table] += count
                 bound_ids = [
                     str(row["transaction_id"])
                     for row in rows
                     if row["transaction_id"]
                 ]
                 if transaction_path is None:
-                    kept_unverified = len(set(bound_ids))
+                    kept_unverified.update(bound_ids)
                 else:
-                    deletable, kept_unfinished, kept_referenced = (
+                    deletable, batch_unfinished, batch_referenced = (
                         bound_transaction_plan(
                             conn,
                             "main",
@@ -196,23 +224,28 @@ def purge_queue_items(
                             batch_item_ids=(row["id"] for row in rows),
                         )
                     )
+                    kept_unfinished |= batch_unfinished
+                    kept_referenced |= batch_referenced
                     if deletable:
-                        transaction_deleted = delete_transaction_rows(
+                        # A transaction an earlier batch kept but this one
+                        # deletes is no longer kept.
+                        kept_unfinished.difference_update(deletable)
+                        kept_referenced.difference_update(deletable)
+                        for table, count in delete_transaction_rows(
                             conn, "main", deletable, count_only=False
-                        )
-            _update_purge_record(conn, f"{queue_schema}.queue_purges", queue_purge_id, deleted)
-            if transaction_purge_id is not None:
+                        ).items():
+                            transaction_deleted[table] += count
                 _update_purge_record(
-                    conn,
-                    "main.transaction_purges",
-                    transaction_purge_id,
-                    transaction_deleted,
+                    conn, f"{queue_schema}.queue_purges", queue_purge_id, deleted
                 )
-            conn.execute("COMMIT")
-        except Exception:
-            if conn.in_transaction:
-                conn.execute("ROLLBACK")
-            raise
+                if transaction_purge_id is not None:
+                    _update_purge_record(
+                        conn,
+                        "main.transaction_purges",
+                        transaction_purge_id,
+                        transaction_deleted,
+                    )
+                _after_batch_deletes()
         finished_at = utc_text(_clock.now_utc())
         _finish_purge_record(
             conn, f"{queue_schema}.queue_purges", queue_purge_id, finished_at
@@ -251,9 +284,9 @@ def purge_queue_items(
         finished_before=cutoff,
         statuses=selected,
         databases=tuple(databases),
-        kept_referenced=kept_referenced,
-        kept_unverified=kept_unverified,
-        kept_unfinished=kept_unfinished,
+        kept_referenced=len(kept_referenced),
+        kept_unverified=len(kept_unverified),
+        kept_unfinished=len(kept_unfinished),
     )
 
 
