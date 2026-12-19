@@ -93,9 +93,9 @@ def test_every_dropped_reference_object_is_detected(tmp_path: Path, component: S
     assert undetected == []
 
 
-def test_queue_reference_matches_hand_written_v7_oracle(tmp_path: Path) -> None:
+def test_queue_reference_matches_hand_written_v8_oracle(tmp_path: Path) -> None:
     db_path = tmp_path / "legacy.db"
-    legacy_database(db_path, 7)
+    legacy_database(db_path, 8)
 
     with closing(sqlite3.connect(db_path)) as connection:
         assert catalogue(connection) == _reference_structure("queue")
@@ -145,20 +145,20 @@ def test_reference_build_failure_is_runtime_error_and_not_cached(
 
 
 @pytest.mark.parametrize("_rq_id", [0], ids=["RQ-39"])
-def test_doctor_fails_v7_queue_missing_priority_and_deadline(
+def test_doctor_fails_v8_queue_missing_finished_at_and_purge_table(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, _rq_id: int
 ) -> None:
     db_path = tmp_path / "queue.db"
-    # A v6-shaped database (all v6 objects, no priority/deadline) marked as v7.
-    legacy_database(db_path, 6)
+    # A v7-shaped database (no finished_at, queue_purges or v8 indexes) marked as v8.
+    legacy_database(db_path, 7)
     with closing(sqlite3.connect(db_path)) as connection, connection:
         connection.execute(
-            "UPDATE rpacore_schema_versions SET version = 7 WHERE component = 'queue'"
+            "UPDATE rpacore_schema_versions SET version = 8 WHERE component = 'queue'"
         )
-        assert {"priority", "deadline"}.isdisjoint({
+        assert "finished_at" not in {
             row[0]
             for row in connection.execute("SELECT name FROM pragma_table_info('queue_items')")
-        })
+        }
         assert missing_schema_objects(connection, "queue") is True
     before = {p: p.read_bytes() for p in tmp_path.rglob("*") if p.is_file()}
     monkeypatch.chdir(tmp_path)

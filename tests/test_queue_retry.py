@@ -460,7 +460,7 @@ def _create_attempt_table(conn):
 
 
 def legacy_database(path, version):
-    """Build historical schemas and the expected v7 schema without running the migrator."""
+    """Build historical schemas and the expected current schema without running the migrator."""
     stamp = STAMP.isoformat()
     leased_id = f"{1:032x}"
     with closing(sqlite3.connect(path)) as conn, conn:
@@ -530,6 +530,27 @@ def legacy_database(path, version):
                 "CREATE INDEX idx_queue_items_claim_order ON queue_items "
                 "(status, priority DESC, deadline IS NULL, deadline, created_at, id)"
             )
+        if version >= 8:
+            conn.execute("ALTER TABLE queue_items ADD COLUMN finished_at TEXT")
+            conn.execute("""
+                CREATE TABLE queue_purges (
+                    sequence        INTEGER PRIMARY KEY AUTOINCREMENT,
+                    started_at      TEXT NOT NULL,
+                    finished_at     TEXT,
+                    finished_before TEXT NOT NULL,
+                    statuses        TEXT NOT NULL,
+                    operator        TEXT NOT NULL,
+                    reason          TEXT NOT NULL,
+                    deleted         TEXT NOT NULL
+                )
+            """)
+            conn.execute(
+                "CREATE INDEX idx_queue_items_status_finished_at "
+                "ON queue_items (status, finished_at, id)"
+            )
+            conn.execute(
+                "CREATE INDEX idx_queue_items_transaction_id ON queue_items (transaction_id)"
+            )
 
         conn.executemany(
             "INSERT INTO queue_items (id, reference, status, created_at) VALUES (?, ?, ?, ?)",
@@ -574,7 +595,7 @@ def test_every_legacy_schema_preserves_identity_binding_history(tmp_path, versio
     assert len(queue.list_poison_events()) == int(version == 4)
     assert queue.next_item("worker").id == f"{0:032x}"
     with sqlite3.connect(path) as conn:
-        assert conn.execute("SELECT version FROM rpacore_schema_versions WHERE component='queue'").fetchone()[0] == 7
+        assert conn.execute("SELECT version FROM rpacore_schema_versions WHERE component='queue'").fetchone()[0] == 8
 
 
 def test_migration_failure_after_ddl_rolls_back_column_and_marker(tmp_path, monkeypatch):
@@ -647,7 +668,7 @@ def test_concurrent_migrations_reread_version_under_lock(tmp_path, monkeypatch):
         assert not thread.is_alive()
     assert errors == []
     with sqlite3.connect(path) as conn:
-        assert conn.execute("SELECT version FROM rpacore_schema_versions").fetchone()[0] == 7
+        assert conn.execute("SELECT version FROM rpacore_schema_versions").fetchone()[0] == 8
 
 
 _MUTATING_ACTIONS = {
@@ -745,9 +766,9 @@ def _schema_shape(state):
 
 
 @pytest.fixture(scope="module")
-def canonical_v7_schema(tmp_path_factory):
-    path = tmp_path_factory.mktemp("queue-v7") / "queue.db"
-    legacy_database(path, 7)
+def canonical_queue_schema(tmp_path_factory):
+    path = tmp_path_factory.mktemp("queue-current") / "queue.db"
+    legacy_database(path, 8)
     return _schema_shape(_logical_state(path))
 
 
@@ -797,14 +818,14 @@ def test_migration_recorder_rejects_unclassified_pragma(tmp_path, monkeypatch):
 
 
 @pytest.mark.parametrize("version", range(7))
-def test_recorded_injection_points_cover_every_object_the_schema_lacks(tmp_path, version, canonical_v7_schema):
+def test_recorded_injection_points_cover_every_object_the_schema_lacks(tmp_path, version, canonical_queue_schema):
     path = tmp_path / "queue.db"
     legacy_database(path, version)
     before = _logical_state(path)
     before_columns = _queue_item_columns(path)
     _open_queue(path)
     after = _logical_state(path)
-    assert _schema_shape(after) == canonical_v7_schema
+    assert _schema_shape(after) == canonical_queue_schema
     points = _injection_points(version)
     assert points
     created = {(action, target) for _, action, target in points}
@@ -817,10 +838,10 @@ def test_recorded_injection_points_cover_every_object_the_schema_lacks(tmp_path,
     } <= created
     missing_columns = _queue_item_columns(path) - before_columns
     assert sum(p[1:] == ("ALTER_TABLE", "queue_items") for p in points) >= len(missing_columns)
-    assert sum(p[1:] == ("INSERT", _MARKER_TABLE) for p in points) >= 7 - version
+    assert sum(p[1:] == ("INSERT", _MARKER_TABLE) for p in points) >= 8 - version
     if version < 3:
         assert ("UPDATE", "queue_items.status") in {p[1:] for p in points}
-    assert (before["marker"], after["marker"]) == (version or None, 7)
+    assert (before["marker"], after["marker"]) == (version or None, 8)
 
 
 @pytest.mark.parametrize("version,point", INJECTION_POINTS)
@@ -834,7 +855,7 @@ def test_denied_statement_rolls_back_whole_upgrade(tmp_path, version, point):
 
 
 @pytest.mark.parametrize("version,point", INJECTION_POINTS)
-def test_retry_after_denied_statement_matches_never_failed_upgrade(tmp_path, version, point, canonical_v7_schema):
+def test_retry_after_denied_statement_matches_never_failed_upgrade(tmp_path, version, point, canonical_queue_schema):
     failed, clean = tmp_path / "failed.db", tmp_path / "clean.db"
     legacy_database(failed, version)
     shutil.copyfile(failed, clean)
@@ -843,11 +864,11 @@ def test_retry_after_denied_statement_matches_never_failed_upgrade(tmp_path, ver
     _open_queue(failed)
     retried = _logical_state(failed)
     assert retried == _logical_state(clean)
-    assert retried["marker"] == 7
-    assert _schema_shape(retried) == canonical_v7_schema
+    assert retried["marker"] == 8
+    assert _schema_shape(retried) == canonical_queue_schema
 
 
-_STEP_BOUNDARIES = [(version, target) for version in range(7) for target in range(version + 1, 8)]
+_STEP_BOUNDARIES = [(version, target) for version in range(7) for target in range(version + 1, 9)]
 
 
 @pytest.mark.parametrize(
@@ -916,7 +937,7 @@ def test_denied_lease_invalidation_keeps_statuses_claimants_and_timestamps(tmp_p
     assert lease == ("in_progress", "legacy-worker", STAMP.isoformat())
 
 
-def test_v3_with_attempt_table_from_interrupted_v030_upgrade_finishes(tmp_path, canonical_v7_schema):
+def test_v3_with_attempt_table_from_interrupted_v030_upgrade_finishes(tmp_path, canonical_queue_schema):
     path = tmp_path / "queue.db"
     legacy_database(path, 3)
     with closing(sqlite3.connect(path)) as conn, conn:
@@ -926,8 +947,8 @@ def test_v3_with_attempt_table_from_interrupted_v030_upgrade_finishes(tmp_path, 
     _open_queue(path)
 
     after = _logical_state(path)
-    assert after["marker"] == 7
-    assert _schema_shape(after) == canonical_v7_schema
+    assert after["marker"] == 8
+    assert _schema_shape(after) == canonical_queue_schema
     assert [entry for entry in after["schema"] if entry[1] == "queue_attempts"] == [
         entry for entry in before["schema"] if entry[1] == "queue_attempts"
     ]

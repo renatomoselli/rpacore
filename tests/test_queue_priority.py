@@ -20,6 +20,7 @@ _DEFAULTS = {
     "fresh_attempt": 0,
     "priority": 0,
     "deadline": None,
+    "finished_at": None,
 }
 
 
@@ -122,7 +123,7 @@ def test_pri_14_migration_to_v7_preserves_every_row(tmp_path, version):
     with closing(sqlite3.connect(path)) as conn:
         assert conn.execute(
             "SELECT version FROM rpacore_schema_versions WHERE component = 'queue'"
-        ).fetchone()[0] == 7
+        ).fetchone()[0] == 8
     after_items = _rows(path, "queue_items", "id")
     assert [row["id"] for row in after_items] == [row["id"] for row in before_items]
     for before, after in zip(before_items, after_items, strict=True):
@@ -161,7 +162,7 @@ def test_pri_15_migration_records_v7_and_claim_index(tmp_path, version):
     with closing(sqlite3.connect(path)) as conn:
         assert conn.execute(
             "SELECT version FROM rpacore_schema_versions WHERE component = 'queue'"
-        ).fetchone()[0] == 7
+        ).fetchone()[0] == 8
         row = conn.execute(
             "SELECT sql FROM sqlite_master WHERE type = 'index' "
             "AND name = 'idx_queue_items_claim_order'"
@@ -180,7 +181,7 @@ def test_pri_15_fresh_database_records_v7_and_claim_index(tmp_path, _pri_id):
     with closing(sqlite3.connect(path)) as conn:
         assert conn.execute(
             "SELECT version FROM rpacore_schema_versions WHERE component = 'queue'"
-        ).fetchone()[0] == 7
+        ).fetchone()[0] == 8
         row = conn.execute(
             "SELECT sql FROM sqlite_master WHERE type = 'index' "
             "AND name = 'idx_queue_items_claim_order'"
@@ -659,11 +660,11 @@ def test_pri_16_future_schema_version_refused_before_any_change(tmp_path, _pri_i
     legacy_database(path, 7)
     with closing(sqlite3.connect(path)) as conn, conn:
         conn.execute(
-            "UPDATE rpacore_schema_versions SET version = 8 WHERE component = 'queue'"
+            "UPDATE rpacore_schema_versions SET version = 9 WHERE component = 'queue'"
         )
     before = path.read_bytes()
 
-    with pytest.raises(RuntimeError, match="Unsupported queue schema version 8"):
+    with pytest.raises(RuntimeError, match="Unsupported queue schema version 9"):
         SqliteQueue({"db_path": str(path)})
 
     assert path.read_bytes() == before

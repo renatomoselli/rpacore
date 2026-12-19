@@ -20,6 +20,7 @@ from rpacore._queue_retry import (
     available_at_text,
     checked_priority,
     deadline_text,
+    finished_at_text,
     parse_available_at,
     parse_deadline,
     retry_available_at,
@@ -302,6 +303,32 @@ def _migrate_queue_to_v7(conn: sqlite3.Connection) -> None:
     _record_queue_schema_version(conn, 7)
 
 
+def _migrate_queue_to_v8(conn: sqlite3.Connection) -> None:
+    """Add item finish times, durable purge records and their lookup indexes."""
+    conn.execute("ALTER TABLE queue_items ADD COLUMN finished_at TEXT")
+    conn.execute("""
+        CREATE TABLE IF NOT EXISTS queue_purges (
+            sequence        INTEGER PRIMARY KEY AUTOINCREMENT,
+            started_at      TEXT NOT NULL,
+            finished_at     TEXT,
+            finished_before TEXT NOT NULL,
+            statuses        TEXT NOT NULL,
+            operator        TEXT NOT NULL,
+            reason          TEXT NOT NULL,
+            deleted         TEXT NOT NULL
+        )
+    """)
+    conn.execute(
+        "CREATE INDEX IF NOT EXISTS idx_queue_items_status_finished_at "
+        "ON queue_items (status, finished_at, id)"
+    )
+    conn.execute(
+        "CREATE INDEX IF NOT EXISTS idx_queue_items_transaction_id "
+        "ON queue_items (transaction_id)"
+    )
+    _record_queue_schema_version(conn, 8)
+
+
 def _ensure_schema(conn: sqlite3.Connection) -> None:
     """Run sequential queue migrations after rejecting future schemas."""
     with conn:
@@ -342,6 +369,9 @@ def _ensure_schema(conn: sqlite3.Connection) -> None:
         if current_version < 7:
             _migrate_queue_to_v7(conn)
             current_version = 7
+        if current_version < 8:
+            _migrate_queue_to_v8(conn)
+            current_version = 8
         if current_version != _QUEUE_SCHEMA_VERSION:
             raise RuntimeError(
                 f"Unsupported queue schema version {current_version}; "
@@ -996,16 +1026,17 @@ class SqliteQueue:
 
     def complete(self, item_id: str, *, claimed_by: str, claim_token: str) -> None:
         """Mark an item successful when the supplied claim is still current."""
+        now = self._clock.now_utc()
         conn = _connect(self.db_path)
         try:
             with conn:
                 _ensure_schema(conn)
                 result = conn.execute(
-                    "UPDATE queue_items SET status = 'successful', "
+                    "UPDATE queue_items SET status = 'successful', finished_at = ?, "
                     "claimed_at = NULL, claim_token = '', available_at = NULL "
                     "WHERE id = ? AND status = 'in_progress' AND claimed_by = ? "
                     "AND claim_token = ? AND claim_token != ''",
-                    (item_id, claimed_by, claim_token),
+                    (finished_at_text(now), item_id, claimed_by, claim_token),
                 )
                 if result.rowcount != 1:
                     raise QueueLeaseLostError(
@@ -1016,7 +1047,7 @@ class SqliteQueue:
                     item_id=item_id,
                     claim_token=claim_token,
                     outcome=QueueAttemptOutcome.SUCCESSFUL,
-                    finished_at=self._clock.now_utc(),
+                    finished_at=now,
                 )
         finally:
             conn.close()
@@ -1051,10 +1082,14 @@ class SqliteQueue:
                 due = retry_available_at(now, new_count, self.retry_delay, self.retry_backoff) if new_status == "pending" else None
                 result = conn.execute(
                     "UPDATE queue_items SET status = ?, retry_count = ?, claimed_by = ?, "
-                    "claimed_at = NULL, claim_token = '', available_at = ? "
+                    "claimed_at = NULL, claim_token = '', available_at = ?, finished_at = ? "
                     "WHERE id = ? AND status = 'in_progress' AND claimed_by = ? "
                     "AND claim_token = ? AND claim_token != ''",
-                    (new_status, new_count, next_claimed_by, due, item_id, claimed_by, claim_token),
+                    (
+                        new_status, new_count, next_claimed_by, due,
+                        finished_at_text(now) if new_status == "failed" else None,
+                        item_id, claimed_by, claim_token,
+                    ),
                 )
                 if result.rowcount != 1:
                     raise QueueLeaseLostError(

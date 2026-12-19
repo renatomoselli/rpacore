@@ -129,7 +129,7 @@ def test_requeue_flag_visible_on_all_read_paths(tmp_path, _rq_id):
     with closing(sqlite3.connect(path)) as conn:
         assert conn.execute(
             "SELECT version FROM rpacore_schema_versions WHERE component = 'queue'"
-        ).fetchone()[0] == 7
+        ).fetchone()[0] == 8
     assert queue.get_item(failed_id).status is QueueStatus.FAILED
 
     queue.requeue(failed_id, reason="upstream fixed")
@@ -497,7 +497,7 @@ def test_v4_v5_to_v7_preserves_every_row(tmp_path, version):
         assert snapshot(conn, item_columns) == before
         assert conn.execute(
             "SELECT version FROM rpacore_schema_versions WHERE component = 'queue'"
-        ).fetchone()[0] == 7
+        ).fetchone()[0] == 8
         assert conn.execute(
             "SELECT DISTINCT fresh_attempt FROM queue_items"
         ).fetchall() == [(0,)]
@@ -523,7 +523,7 @@ def test_v1_to_v3_legacy_files_reach_v7(tmp_path, version):
     with closing(sqlite3.connect(path)) as conn:
         assert conn.execute(
             "SELECT version FROM rpacore_schema_versions WHERE component = 'queue'"
-        ).fetchone()[0] == 7
+        ).fetchone()[0] == 8
         columns = {
             row[1] for row in conn.execute("PRAGMA table_info(queue_items)")
         }
@@ -541,23 +541,23 @@ def test_v1_to_v3_legacy_files_reach_v7(tmp_path, version):
         ] == ids_before
 
 
-@pytest.mark.parametrize("_rq_id", [0], ids=["RQ-38-v8"])
-def test_queue_schema_v8_refused_before_any_mutation(tmp_path, _rq_id):
+@pytest.mark.parametrize("_rq_id", [0], ids=["RQ-38-v9"])
+def test_queue_schema_v9_refused_before_any_mutation(tmp_path, _rq_id):
     path = tmp_path / "queue.db"
     legacy_database(path, 6)
     with closing(sqlite3.connect(path)) as conn, conn:
         conn.execute(
-            "UPDATE rpacore_schema_versions SET version = 8 WHERE component = 'queue'"
+            "UPDATE rpacore_schema_versions SET version = 9 WHERE component = 'queue'"
         )
     before = {
         p.name: p.read_bytes() for p in tmp_path.iterdir() if p.is_file()
     }
 
-    with pytest.raises(RuntimeError, match="Unsupported queue schema version 8"):
+    with pytest.raises(RuntimeError, match="Unsupported queue schema version 9"):
         SqliteQueue({"db_path": str(path)})
-    with pytest.raises(RuntimeError, match="Unsupported queue schema version 8"):
+    with pytest.raises(RuntimeError, match="Unsupported queue schema version 9"):
         get_queue_item(f"{0:032x}", str(path))
-    with pytest.raises(RuntimeError, match="Unsupported queue schema version 8"):
+    with pytest.raises(RuntimeError, match="Unsupported queue schema version 9"):
         query_queue_items(str(path))
 
     assert {
@@ -566,4 +566,4 @@ def test_queue_schema_v8_refused_before_any_mutation(tmp_path, _rq_id):
     with closing(sqlite3.connect(path)) as conn:
         assert conn.execute(
             "SELECT version FROM rpacore_schema_versions WHERE component = 'queue'"
-        ).fetchone()[0] == 8
+        ).fetchone()[0] == 9

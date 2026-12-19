@@ -34,6 +34,11 @@ def retry_policy(config: dict[str, object]) -> tuple[float, float]:
     return values[0], values[1]
 
 
+def utc_text(value: datetime) -> str:
+    """Format one aware datetime as canonical UTC text with microseconds."""
+    return value.astimezone(timezone.utc).isoformat(timespec="microseconds")
+
+
 def _aware_text(value: datetime | None, field: str) -> str | None:
     if value is None:
         return None
@@ -41,7 +46,7 @@ def _aware_text(value: datetime | None, field: str) -> str | None:
         raise type_error(field, "aware datetime | None", value)
     if value.utcoffset() is None:
         raise value_error(field, "aware datetime", value)
-    return value.astimezone(timezone.utc).isoformat(timespec="microseconds")
+    return utc_text(value)
 
 
 def available_at_text(value: datetime | None) -> str | None:
@@ -75,6 +80,15 @@ def parse_available_at(raw: str | None) -> datetime | None:
 def parse_deadline(raw: str | None) -> datetime | None:
     """Reject stored deadline values that cannot safely use UTC text comparisons."""
     return _parse_aware(raw, "queue.deadline")
+
+
+def finished_at_text(value: datetime | None) -> str | None:
+    return _aware_text(value, "queue.finished_at")
+
+
+def parse_finished_at(raw: str | None) -> datetime | None:
+    """Reject stored finish times that cannot safely use UTC text comparisons."""
+    return _parse_aware(raw, "queue.finished_at")
 
 
 def checked_priority(value: object) -> int:
