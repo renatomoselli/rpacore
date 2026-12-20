@@ -252,9 +252,10 @@ def _queue_purge_transaction_path(args: argparse.Namespace) -> str | None:
 def _transaction_path_from_config(config_path: Path) -> str:
     loaded = _load_config(config_path, require_file=True)
     db_path = loaded.config.get("transaction_db_path")
-    if "transaction_db_path" not in loaded.source or not isinstance(
-        db_path, str
-    ) or not db_path.strip():
+    if (
+        "transaction_db_path" not in loaded.source
+        and "transaction_db_path" not in loaded.overrides
+    ) or not isinstance(db_path, str) or not db_path.strip():
         raise ValueError("Missing transaction_db_path; pass --transaction-db")
     return db_path
 

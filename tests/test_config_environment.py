@@ -13,6 +13,7 @@ from pathlib import Path
 
 import pytest
 
+import rpacore._purge_cli as purge_cli
 from rpacore._config_env import (
     SETTINGS,
     OverrideTypeError,
@@ -26,7 +27,9 @@ from rpacore.cli import main as cli_main
 from rpacore.config import _load_config, load_config
 from rpacore.credentials import EnvCredentialProvider
 from rpacore.notify import EmailNotifier, WebhookNotifier, build_notifiers
+from rpacore.persistence import save_transaction
 from rpacore.queue import QueueItem, SqliteQueue
+from rpacore.transaction import Transaction
 
 MARKER = "secret-7f3a"
 INVALID_TOML = "this is not TOML [\n"
@@ -1267,3 +1270,112 @@ def test_doctor_06_no_override_output_unchanged(
             "summary": "No configuration file selected",
             "details": {},
         }
+
+
+# CLI-01..03
+
+
+def _queue_with_item(path: Path, item_id: str) -> None:
+    SqliteQueue({"db_path": str(path)}).add(
+        QueueItem(id=item_id, reference=item_id, payload={})
+    )
+
+
+@pytest.mark.parametrize("case", ["override", "db-flag-wins"], ids=["CLI-01-override", "CLI-01-db-flag-wins"])
+def test_cli_01_queue_list_uses_override(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+    case: str,
+) -> None:
+    first = tmp_path / "first.db"
+    second = tmp_path / "second.db"
+    _queue_with_item(first, "first-item")
+    _queue_with_item(second, "second-item")
+    config = _write(tmp_path / "config.toml", '[queue]\ndb_path = "first.db"\n')
+
+    if case == "override":
+        monkeypatch.setenv("RPACORE__QUEUE__DB_PATH", str(second))
+        assert cli_main(["queue", "list", "--config", str(config), "--json"]) == 0
+        records = json.loads(capsys.readouterr().out)["records"]
+        assert [record["id"] for record in records] == ["second-item"]
+    else:
+        monkeypatch.setenv("RPACORE__NOPE", "x")
+        assert cli_main(["queue", "list", "--db", str(first), "--json"]) == 0
+        records = json.loads(capsys.readouterr().out)["records"]
+        assert [record["id"] for record in records] == ["first-item"]
+
+
+@pytest.mark.parametrize("case", ["override", "absent"], ids=["CLI-02-override", "CLI-02-absent"])
+def test_cli_02_purge_uses_transaction_path_override(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+    case: str,
+) -> None:
+    queue_path = tmp_path / "queue.db"
+    SqliteQueue({"db_path": str(queue_path)})
+    transaction_path = tmp_path / "transactions.db"
+    save_transaction(Transaction(reference="cli-02"), str(transaction_path))
+    config = _write(tmp_path / "config.toml", '[queue]\ndb_path = "queue.db"\n')
+    calls: list[dict[str, object]] = []
+    real = purge_cli.purge_queue_items
+
+    def spy(*args: object, **kwargs: object) -> object:
+        calls.append(kwargs)
+        return real(*args, **kwargs)  # type: ignore[arg-type]  # CLI-02: spy keeps the real call
+
+    monkeypatch.setattr(purge_cli, "purge_queue_items", spy)
+    args = [
+        "queue", "purge", "--config", str(config), "--older-than", "30d", "--dry-run", "--json",
+    ]
+
+    if case == "override":
+        monkeypatch.setenv("RPACORE__TRANSACTION_DB_PATH", str(transaction_path))
+        assert cli_main(args) == 0
+        captured = capsys.readouterr()
+        assert calls[0]["transaction_db_path"] == str(transaction_path)
+        assert [db["component"] for db in json.loads(captured.out)["databases"]] == [
+            "queue",
+            "transactions",
+        ]
+    else:
+        assert cli_main(args) == 1
+        captured = capsys.readouterr()
+        assert captured.out == ""
+        assert "Missing transaction_db_path; pass --transaction-db" in captured.err
+        assert calls == []
+
+
+@pytest.mark.parametrize(
+    "command",
+    [["queue", "list"], ["queue", "purge", "--older-than", "30d", "--dry-run"]],
+    ids=["CLI-03-queue", "CLI-03-purge"],
+)
+def test_cli_03_invalid_override_exits_without_value(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+    command: list[str],
+) -> None:
+    SqliteQueue({"db_path": str(tmp_path / "queue.db")})
+    save_transaction(Transaction(reference="cli-03"), str(tmp_path / "transactions.db"))
+    config = _write(
+        tmp_path / "config.toml",
+        f'log_format = "{MARKER}"\ntransaction_db_path = "transactions.db"\n[queue]\ndb_path = "queue.db"\n',
+    )
+    args = [*command, "--config", str(config)]
+
+    file_code = cli_main(args)
+    capsys.readouterr()
+
+    _write(
+        config,
+        '[queue]\ndb_path = "queue.db"\ntransaction_db_path = "transactions.db"\n',
+    )
+    monkeypatch.setenv("RPACORE__LOG_FORMAT", MARKER)
+    env_code = cli_main(args)
+    captured = capsys.readouterr()
+
+    assert env_code == file_code != 0
+    assert MARKER not in captured.out + captured.err

@@ -1052,6 +1052,53 @@ print("Installed signal recipe stopped an idle worker and restored its handlers"
 '''.replace("__SIGNAL_RECIPE_FILES__", repr(signal_recipe_files))
 
 
+def _environment_smoke_code() -> str:
+    return r'''
+from pathlib import Path
+import json
+import os
+import subprocess
+import sys
+
+from rpacore import load_config
+
+root = Path.cwd() / "environment-overrides-smoke"
+root.mkdir(exist_ok=True)
+config_path = root / "config.toml"
+config_path.write_text("", encoding="utf-8")
+config = load_config(
+    config_path,
+    environ={"RPACORE__QUEUE__DB_PATH": "q.db", "RPACORE__LOG_LEVEL": "debug"},
+)
+assert config["queue"]["db_path"] == str(root / "q.db"), config["queue"]["db_path"]
+assert config["log_level"] == "DEBUG", config["log_level"]
+try:
+    load_config(config_path, environ={"RPACORE__NOPE": "x"})
+except ValueError as exc:
+    assert "RPACORE__NOPE" in str(exc), exc
+else:
+    raise SystemExit("unknown RPACORE__ variable accepted")
+
+config_path.write_text(
+    '[notification.email]\nhost = "smtp.example.com"\n'
+    'from_addr = "rpacore@example.com"\nto_addrs = "admin@example.com"\n',
+    encoding="utf-8",
+)
+env = {name: value for name, value in os.environ.items() if not name.upper().startswith("RPACORE__")}
+env["RPACORE__NOTIFICATION__EMAIL__HOST"] = "smtp-7f3a.example"
+console = [str(Path(sys.executable).parent / ("rpacore.exe" if os.name == "nt" else "rpacore"))]
+doctor = subprocess.run(
+    console + ["doctor", "--config", str(config_path), "--json"],
+    cwd=root, env=env, capture_output=True, text=True,
+)
+assert doctor.returncode == 0, (doctor.stdout, doctor.stderr)
+assert "smtp-7f3a" not in doctor.stdout + doctor.stderr, doctor.stdout + doctor.stderr
+check = next(c for c in json.loads(doctor.stdout)["checks"] if c["id"] == "project.config")
+assert check["details"]["overrides"] == ["notification.email.host"], check
+print("Installed environment override, unknown-name refusal and doctor smoke passed")
+'''
+
+
 def _acquire_dir(path: Path) -> None:
     path.mkdir(exist_ok=False)
 
@@ -1218,6 +1265,7 @@ def validate_installed_wheel(
         )
         rpacore_cli = _venv_script(venv_dir, "rpacore")
         _run([str(rpacore_cli), "version"], cwd=outside_dir, allowed_roots=allowed_run_roots)
+        _run([str(python), "-c", _environment_smoke_code()], cwd=outside_dir, allowed_roots=allowed_run_roots)
         _run([str(python), "-c", _scaffold_smoke_code()], cwd=outside_dir, allowed_roots=allowed_run_roots)
         _run([str(python), "-c", _signal_recipe_smoke_code()], cwd=outside_dir, allowed_roots=allowed_run_roots)
         generated_project = outside_dir / "installed_project"
