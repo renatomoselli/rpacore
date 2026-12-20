@@ -6,6 +6,14 @@ All notable user-facing changes are recorded here.
 
 ### Added
 
+- `load_config` applies `RPACORE__` environment overrides to documented
+  `config.toml` settings: one variable per setting (a setting path in upper
+  case with each `.` written `__`), TOML literal values for integer, number and
+  boolean settings, paths resolved against the config directory, and the same
+  validation as the same value in the file. An unknown `RPACORE__` name is
+  refused. `load_config` gains the keyword-only `environ` parameter
+  (`environ={}` disables overrides), and `rpacore doctor` lists overridden
+  settings without their values. No examples-repository update is required.
 - `rpacore queue purge` and `rpacore transaction purge` delete finished queue
   items and finished transactions older than `--older-than <N>d|<N>h`, with
   `--status`, a `--dry-run` that changes nothing, `--confirm --reason` for a
@@ -126,6 +134,11 @@ All notable user-facing changes are recorded here.
 
 ### Changed
 
+- The `RPACORE__` prefix is now reserved: a process holding an `RPACORE__`
+  variable that is not a documented setting fails at `load_config` with a
+  `ValueError` that lists the names, instead of ignoring them. Rename the
+  variable or pass `environ={}` to a call that must not read the environment.
+  No examples-repository update is required.
 - Item reports for `notify_on = "failure"` are sent after `after_item` and the
   final `fail()` queue transition, only for a terminal (`FAILED`) or unattested
   (`None`) outcome; completed and retry-scheduled items send none. Reports for

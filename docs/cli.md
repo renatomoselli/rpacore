@@ -199,8 +199,14 @@ entries follow in this order:
 The notification entries carry only the setting name: no configured value, and
 no credential is read. Human summaries show every suggestion/count and name each
 notification setting, and explain manifest storage authority for generated or
-CLI-managed projects versus explicit library storage choice. Clean config
-checks retain their existing empty details.
+CLI-managed projects versus explicit library storage choice.
+
+With valid environment overrides, `project.config` keeps its status and details
+gain `details.overrides`, the sorted overridden setting names, while its summary
+states how many apply. A refused override instead fails the check with
+`details.cause` (`invalid_type` or `invalid_value`) and `details.variables`, the
+sorted variable names, and doctor exits `1`. Neither field ever holds a value.
+Clean config checks without overrides retain their existing empty details.
 
 These are [nonfatal heuristics](config.md#static-guidance-before-execution),
 not evidence that an application's config is unused. Unknown keys remain valid;
@@ -245,11 +251,14 @@ Every command accepts `--db`, `--config`, and `--json`. Selection order is:
    sibling `config.toml`.
 
 The selected config must contain `[queue].db_path`; relative queue paths resolve
-against that config's directory. There is no implicit working-directory config
-or queue fallback. Missing selection, malformed manifest, missing/unreadable/
-invalid config and missing selected storage fail with `1`. Unlike
-`doctor --queue-db`, queue inspection uses `--db`, bypasses config completely
-when it is supplied, and always fails for missing selected storage.
+against that config's directory. A config selected with `--config`, or discovered
+through the manifest, is loaded with its `RPACORE__` environment overrides;
+`--db` bypasses config loading and takes precedence over them. There is no
+implicit working-directory config or queue fallback. Missing selection,
+malformed manifest, missing/unreadable/invalid config and missing selected
+storage fail with `1`. Unlike `doctor --queue-db`, queue inspection uses `--db`,
+bypasses config completely when it is supplied, and always fails for missing
+selected storage.
 
 `list` accepts repeated `--status` values forming a union of `pending`,
 `in_progress`, `successful`, and `failed`; omission selects all items. `show`
@@ -462,9 +471,11 @@ Storage selection: the queue database follows `--db`, then `--config`, then the
 nearest project manifest and its sibling `config.toml`. The transaction database
 is `--transaction-db` when given; otherwise, with `--config`, the config's
 `transaction_db_path`; in project mode, the manifest's
-`[storage].transaction_db_path`; and none when only `--db` is given. Every
-selected database file must already exist; a missing file is refused and none is
-created.
+`[storage].transaction_db_path`; and none when only `--db` is given. A config
+selected with `--config` is loaded with its `RPACORE__` environment overrides,
+so an override supplies a path the file omits; `--transaction-db` and `--db` take
+precedence over the environment. Every selected database file must already
+exist; a missing file is refused and none is created.
 
 An item is eligible only when its status is `successful` or `failed` and its
 stored finish time is strictly earlier than the cutoff. Its bound transaction is
@@ -673,6 +684,8 @@ It takes the same `--older-than`, `--status`, `--dry-run`, `--confirm`,
 | `--no-queue` | Declare that no SQLite queue ever bound transactions in this database. |
 
 `--queue-db` and `--no-queue` are exclusive, and `--db` requires one of them.
+`--db` and `--queue-db` take precedence over a discovered configuration and its
+`RPACORE__` environment overrides.
 Without either flag, project mode uses the project's configured queue database.
 The queue matters because a transaction referenced by a remaining item must
 survive so that item's requeue can resume it; with no queue, rpacore cannot

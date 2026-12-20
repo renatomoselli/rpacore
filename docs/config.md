@@ -54,6 +54,103 @@ Direct library calls may use `config.toml`'s `transaction_db_path`; RPA Core
 does not infer that an arbitrary entrypoint uses its config. New generated
 projects instead keep their declared transaction path only in `rpacore.toml`.
 
+### Environment overrides
+
+`load_config` can override any documented scalar setting of `config.toml` with
+an environment variable, so one machine can run with another queue path, log
+level or SMTP host without editing the file. A variable name is `RPACORE__`
+followed by the setting path in upper case, with each `.` written as `__`:
+`log_level` is `RPACORE__LOG_LEVEL`, `queue.db_path` is
+`RPACORE__QUEUE__DB_PATH`, and `notification.email.to_addrs` is
+`RPACORE__NOTIFICATION__EMAIL__TO_ADDRS`.
+
+The `RPACORE__` prefix is reserved for these settings. A variable whose
+upper-cased name starts with `RPACORE__` but is not exactly one of the names
+below is an error, not an ignored setting: `load_config` raises `ValueError`
+listing the unknown names before it reads the file. Variables without the
+prefix, such as the `RPACORE_CRED_*` credentials or `RPACORE_LOG_LEVEL`, are
+ignored.
+
+| Variable | Setting | Kind |
+| --- | --- | --- |
+| `RPACORE__MAX_RETRIES` | `max_retries` | `integer` |
+| `RPACORE__RETRY_DELAY` | `retry_delay` | `number` |
+| `RPACORE__RETRY_BACKOFF` | `retry_backoff` | `number` |
+| `RPACORE__LOG_LEVEL` | `log_level` | `text` |
+| `RPACORE__LOG_FORMAT` | `log_format` | `text` |
+| `RPACORE__TRANSACTION_DB_PATH` | `transaction_db_path` | `path` |
+| `RPACORE__SCREENSHOT_DIR` | `screenshot_dir` | `path` |
+| `RPACORE__CREDENTIAL_PROVIDER` | `credential_provider` | `text` |
+| `RPACORE__QUEUE__DB_PATH` | `queue.db_path` | `path` |
+| `RPACORE__QUEUE__LEASE_TIMEOUT` | `queue.lease_timeout` | `integer` |
+| `RPACORE__QUEUE__MAX_RETRIES` | `queue.max_retries` | `integer` |
+| `RPACORE__QUEUE__RETRY_DELAY` | `queue.retry_delay` | `number` |
+| `RPACORE__QUEUE__RETRY_BACKOFF` | `queue.retry_backoff` | `number` |
+| `RPACORE__NOTIFICATION__EMAIL__HOST` | `notification.email.host` | `text` |
+| `RPACORE__NOTIFICATION__EMAIL__PORT` | `notification.email.port` | `integer` |
+| `RPACORE__NOTIFICATION__EMAIL__FROM_ADDR` | `notification.email.from_addr` | `text` |
+| `RPACORE__NOTIFICATION__EMAIL__TO_ADDRS` | `notification.email.to_addrs` | `text` |
+| `RPACORE__NOTIFICATION__EMAIL__TIMEOUT` | `notification.email.timeout` | `integer` |
+| `RPACORE__NOTIFICATION__EMAIL__ATTACH_SCREENSHOTS` | `notification.email.attach_screenshots` | `boolean` |
+| `RPACORE__NOTIFICATION__EMAIL__SECURITY` | `notification.email.security` | `text` |
+| `RPACORE__NOTIFICATION__EMAIL__AUTH` | `notification.email.auth` | `boolean` |
+| `RPACORE__NOTIFICATION__EMAIL__USERNAME` | `notification.email.username` | `text` |
+| `RPACORE__NOTIFICATION__EMAIL__NOTIFY_ON` | `notification.email.notify_on` | `text` |
+| `RPACORE__NOTIFICATION__EMAIL__SUMMARY` | `notification.email.summary` | `boolean` |
+| `RPACORE__NOTIFICATION__EMAIL__SUMMARY_INTERVAL` | `notification.email.summary_interval` | `number` |
+| `RPACORE__NOTIFICATION__EMAIL__SUMMARY_EVERY_ITEMS` | `notification.email.summary_every_items` | `integer` |
+| `RPACORE__NOTIFICATION__WEBHOOK__URL` | `notification.webhook.url` | `text` |
+| `RPACORE__NOTIFICATION__WEBHOOK__TIMEOUT` | `notification.webhook.timeout` | `integer` |
+| `RPACORE__NOTIFICATION__WEBHOOK__INCLUDE_TRANSACTION` | `notification.webhook.include_transaction` | `boolean` |
+| `RPACORE__NOTIFICATION__WEBHOOK__INCLUDE_REPORT` | `notification.webhook.include_report` | `boolean` |
+| `RPACORE__NOTIFICATION__WEBHOOK__NOTIFY_ON` | `notification.webhook.notify_on` | `text` |
+| `RPACORE__NOTIFICATION__WEBHOOK__SUMMARY` | `notification.webhook.summary` | `boolean` |
+| `RPACORE__NOTIFICATION__WEBHOOK__SUMMARY_INTERVAL` | `notification.webhook.summary_interval` | `number` |
+| `RPACORE__NOTIFICATION__WEBHOOK__SUMMARY_EVERY_ITEMS` | `notification.webhook.summary_every_items` | `integer` |
+
+`text` and `path` values are used verbatim, with no quotes and no trimming, so
+spaces, `#`, `=`, commas and non-ASCII characters are kept. `integer`, `number`
+and `boolean` values are TOML literals of that kind (`3`, `0x1F`, `2.5`, `1e3`,
+`true` or `false`); surrounding whitespace, a `#` comment and a line break are
+refused. `to_addrs` is `text` because the email notifier already accepts a
+comma-separated string.
+
+Precedence, most specific first: an explicit CLI storage flag (`--db`,
+`--transaction-db`, `--queue-db`) > the environment > `config.toml` > the
+built-in default. An override sets one value; it never removes a key from the
+file.
+
+A relative `path` override (`transaction_db_path`, `queue.db_path` or a
+non-empty `screenshot_dir`) is resolved against the directory of the config
+file given to `load_config`, whether or not that file exists. That directory is
+the project root of a generated project, so a scheduled task started elsewhere
+still finds its paths. An absolute path and an empty `screenshot_dir` are kept
+as given.
+
+When at least one variable overrides `[queue]`, `[notification.email]` or
+`[notification.webhook]`, `load_config` checks that whole section with the
+same rules `SqliteQueue` or `build_notifiers` applies, without opening a
+database or reading a credential. An override that creates or completes a
+section must therefore leave the whole section valid, and a failure is
+reported at load, not later at first use.
+
+A refused override raises `TypeError` or `ValueError` naming the variable and
+the setting, exactly as the same value in `config.toml` would. Neither the
+message nor its traceback contains the value, and `rpacore doctor` lists only
+the overridden setting names (`details.overrides`) or the failing variable
+names (`details.variables`), never values.
+
+On Windows, environment names are case-insensitive (`os.environ` upper-cases
+them), so `rpacore__log_level` is read as `RPACORE__LOG_LEVEL`; elsewhere a
+lower-case spelling is an unknown name and fails. Windows cannot set a variable
+to the empty string for a child process, so an empty value can be applied only
+through `load_config(..., environ={...})`.
+
+Generated projects keep their transaction storage in `rpacore.toml`
+(`[storage].transaction_db_path`). An `RPACORE__TRANSACTION_DB_PATH` override
+does not change it: the generated entrypoint uses the manifest's path, and
+`rpacore doctor` reports a differing override as `transaction_path_mismatch`.
+
 ### Which code consumes a setting?
 
 Loading configuration does not automatically configure execution. Application

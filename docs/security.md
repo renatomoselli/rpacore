@@ -119,6 +119,15 @@ caches, pytest cache, sample SQLite database, and sample output file. Extend the
 generated ignore rules before adding secret files, environment files, reports,
 logs, screenshots, exports, or other local output paths.
 
+Configuration environment overrides (`RPACORE__*`) are read like any other
+process environment: other processes of the same account can see them, and
+shell history or service definitions may keep them. RPA Core never prints an
+override value in an error, traceback or `rpacore doctor` output; it names the
+variable, the setting or the rule instead. That redaction is not a secret store:
+keep passwords, tokens and signing secrets in the credential provider
+(`RPACORE_CRED_*` or the OS keyring), not in an override, and treat the whole
+environment as sensitive.
+
 ## Files, Paths, and Artifacts
 
 RPA Core records artifact metadata and file paths; it does not read, hash,

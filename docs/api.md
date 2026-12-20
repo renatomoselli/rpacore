@@ -185,7 +185,7 @@ explicit same-ID resume, applies this rule.
 
 | Symbol | Purpose | Side effects |
 | --- | --- | --- |
-| `load_config(path)` | Load and validate TOML configuration. | Reads a TOML file and resolves database and non-empty screenshot paths relative to it. |
+| `load_config(path, *, require_file=False, environ=None)` | Load and validate TOML configuration. | Reads a TOML file, applies `RPACORE__` environment overrides after it (a setting path in upper case, each `.` written `__`), and resolves database and non-empty screenshot paths relative to it. `environ=None` reads `os.environ` at call time; `environ={}` disables overrides. An unknown `RPACORE__` variable raises `ValueError` before the file is read. |
 | `optional_config`, `require_config`, `require_section` | Validate config dictionaries. | No I/O. |
 | `ConfigField`, `validate_config` | Validate immutable flat field specifications, including dotted nested keys, and return a plain dictionary. | No mutation or I/O. Path, filesystem, and cross-field rules remain explicit Python. |
 | `resolve_config_path`, `resolve_config_paths` | Resolve path values from config. | No I/O beyond path normalization. |

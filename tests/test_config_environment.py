@@ -1379,3 +1379,34 @@ def test_cli_03_invalid_override_exits_without_value(
 
     assert env_code == file_code != 0
     assert MARKER not in captured.out + captured.err
+
+
+# DOCS-02
+
+
+def _documented_table() -> dict[str, tuple[str, str]]:
+    config_doc = Path(__file__).resolve().parents[1] / "docs" / "config.md"
+    lines = config_doc.read_text(encoding="utf-8").splitlines()
+    start = lines.index("### Environment overrides")
+    rows: dict[str, tuple[str, str]] = {}
+    for line in lines[start + 1 :]:
+        if line.startswith("### "):
+            break
+        cells = [cell.strip().strip("`") for cell in line.strip().strip("|").split("|")]
+        if len(cells) != 3 or not cells[0].startswith("RPACORE__"):
+            continue
+        variable, setting, kind = cells
+        assert variable not in rows, variable
+        rows[variable] = (setting, kind)
+    return rows
+
+
+def test_docs_02_config_table_matches_allowlist() -> None:
+    # _ALLOWED_SETTINGS is the independent 34-name list ENV-02 also checks against SETTINGS,
+    # so a setting added to the code but forgotten in the docs fails here too.
+    expected = {
+        variable_name(setting): (setting, SETTINGS[setting])
+        for setting in _ALLOWED_SETTINGS
+    }
+
+    assert _documented_table() == expected
