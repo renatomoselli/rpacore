@@ -10,7 +10,13 @@ from copy import deepcopy
 from pathlib import Path
 from typing import NamedTuple
 
-from rpacore._config_env import apply_overrides, check_environ, read_overrides
+from rpacore._config_env import (
+    apply_overrides,
+    check_environ,
+    read_overrides,
+    redacted,
+    resolve_path_value,
+)
 from rpacore._validation import type_error, value_error
 from rpacore._sqlite import validate_durable_sqlite_path
 from rpacore.credentials import SUPPORTED_CREDENTIAL_PROVIDERS
@@ -27,6 +33,8 @@ _DEFAULTS: dict[str, object] = {
 }
 _LOG_LEVELS = frozenset({"CRITICAL", "ERROR", "WARNING", "INFO", "DEBUG", "NOTSET"})
 _LOG_FORMATS = frozenset({"text", "json"})
+# Settings _validate checks: the root keys plus queue.db_path.
+_ROOT_SCOPE = frozenset(_DEFAULTS) | {"queue.db_path"}
 
 
 class _LoadedConfig(NamedTuple):
@@ -111,29 +119,20 @@ def _validate(config: dict[str, object]) -> None:
         raise value_error("credential_provider", "one of env, keyring", credential_provider)
 
 
-def _resolve_config_path_value(base: Path, value: str) -> str:
-    if not value.strip() or value.strip() == ":memory:":
-        return value
-    path = Path(value)
-    if path.is_absolute():
-        return value
-    return str(base / path)
-
-
 def _resolve_config_paths(config: dict[str, object], *, base_dir: Path) -> None:
     transaction_db_path = config["transaction_db_path"]
     if isinstance(transaction_db_path, str):
-        config["transaction_db_path"] = _resolve_config_path_value(base_dir, transaction_db_path)
+        config["transaction_db_path"] = resolve_path_value(base_dir, transaction_db_path)
 
     queue = config.get("queue")
     if isinstance(queue, dict):
         queue_db_path = queue.get("db_path")
         if isinstance(queue_db_path, str):
-            queue["db_path"] = _resolve_config_path_value(base_dir, queue_db_path)
+            queue["db_path"] = resolve_path_value(base_dir, queue_db_path)
 
     screenshot_dir = config["screenshot_dir"]
     if isinstance(screenshot_dir, str) and screenshot_dir:
-        config["screenshot_dir"] = _resolve_config_path_value(
+        config["screenshot_dir"] = resolve_path_value(
             base_dir,
             screenshot_dir,
         )
@@ -187,7 +186,15 @@ def _load_config(
         raise FileNotFoundError(f"Config file not found: {resolved}")
 
     apply_overrides(config, overrides, config_dir=resolved.resolve().parent)
-    _validate(config)
+    root_overrides = tuple(
+        override for override in overrides if override.setting in _ROOT_SCOPE
+    )
+    try:
+        _validate(config)
+    except (TypeError, ValueError) as exc:
+        if not root_overrides:
+            raise
+        raise redacted(exc, root_overrides) from None
     if base_dir is not None:
         _resolve_config_paths(config, base_dir=base_dir)
     return _LoadedConfig(

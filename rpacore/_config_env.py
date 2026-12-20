@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import re
 import tomllib
 from collections.abc import Mapping
 from dataclasses import dataclass
@@ -53,10 +54,38 @@ SETTINGS: Mapping[str, Kind] = {
 
 _EXAMPLES: Mapping[str, str] = {"integer": "3", "number": "2.5", "boolean": "true"}
 
+_MESSAGE_TAIL = re.compile(r"^(?P<key>[\w.]+) expected (?P<rule>.+?); got \w+ value=")
+
+
+class OverrideTypeError(TypeError):
+    """A refused override reported as a TypeError, carrying its variable names."""
+
+    def __init__(self, message: str, variables: tuple[str, ...]) -> None:
+        super().__init__(message)
+        self.variables = variables
+
+
+class OverrideValueError(ValueError):
+    """A refused override reported as a ValueError, carrying its variable names."""
+
+    def __init__(self, message: str, variables: tuple[str, ...]) -> None:
+        super().__init__(message)
+        self.variables = variables
+
 
 def variable_name(setting: str) -> str:
     """Return the environment variable name for a dotted setting path."""
     return PREFIX + setting.upper().replace(".", "__")
+
+
+def resolve_path_value(base: Path, value: str) -> str:
+    """Resolve a relative path against base, keeping blank, memory and absolute values."""
+    if not value.strip() or value.strip() == ":memory:":
+        return value
+    path = Path(value)
+    if path.is_absolute():
+        return value
+    return str(base / path)
 
 
 @dataclass(frozen=True)
@@ -88,9 +117,10 @@ def read_overrides(environ: Mapping[str, str]) -> tuple[Override, ...]:
     prefixed = [name for name in environ if name.upper().startswith(PREFIX)]
     unknown = sorted(name for name in prefixed if name not in by_variable)
     if unknown:
-        raise ValueError(
+        raise OverrideValueError(
             f"unknown environment variable(s) {', '.join(unknown)}; "
-            f"the {PREFIX} prefix is reserved for documented settings"
+            f"the {PREFIX} prefix is reserved for documented settings",
+            tuple(unknown),
         )
     overrides = [
         Override(
@@ -123,7 +153,10 @@ def apply_overrides(
             elif not isinstance(child, dict):
                 raise type_error(".".join(parts[: index + 1]), "dict", child)
             section = child
-        section[parts[-1]] = override.value
+        value = override.value
+        if override.kind == "path" and isinstance(value, str) and value.strip():
+            value = resolve_path_value(config_dir, value)
+        section[parts[-1]] = value
 
 
 def _parse_value(variable: str, kind: Kind, raw: str) -> object:
@@ -151,8 +184,32 @@ def _matches_kind(kind: Kind, value: object) -> bool:
     return True
 
 
-def _refused(variable: str, kind: Kind) -> ValueError:
-    return ValueError(
+def _refused(variable: str, kind: Kind) -> OverrideValueError:
+    return OverrideValueError(
         f"{variable} expects a TOML {kind} literal such as {_EXAMPLES[kind]}; "
-        "the value is not shown"
+        "the value is not shown",
+        (variable,),
     )
+
+
+def redacted(
+    exc: TypeError | ValueError, scope_overrides: tuple[Override, ...]
+) -> OverrideTypeError | OverrideValueError:
+    """Rebuild a validation failure with the value removed and its variable named."""
+    message = str(exc)
+    match = _MESSAGE_TAIL.match(message)
+    key = match.group("key") if match else None
+    if match:
+        message = f"{key} expected {match.group('rule')}"
+    for override in scope_overrides:
+        if override.kind in ("text", "path") and override.raw.strip():
+            message = message.replace(repr(override.raw), "<value not shown>")
+            message = message.replace(override.raw, "<value not shown>")
+    by_setting = {override.setting: override.variable for override in scope_overrides}
+    variables = tuple(sorted(by_setting.values()))
+    if key is not None and key in by_setting:
+        prefix = f"{by_setting[key]}: "
+    else:
+        prefix = f"with environment overrides {', '.join(variables)}: "
+    error_type = OverrideTypeError if isinstance(exc, TypeError) else OverrideValueError
+    return error_type(f"{prefix}{message}; the value is not shown", variables)

@@ -5,12 +5,19 @@ from __future__ import annotations
 import inspect
 import math
 import tomllib
+import traceback
 from collections.abc import Callable, Mapping
 from pathlib import Path
 
 import pytest
 
-from rpacore._config_env import SETTINGS, apply_overrides, read_overrides, variable_name
+from rpacore._config_env import (
+    SETTINGS,
+    OverrideTypeError,
+    apply_overrides,
+    read_overrides,
+    variable_name,
+)
 from rpacore._doctor_config import _CONTEXT_KEYS
 from rpacore.config import _load_config, load_config
 
@@ -383,8 +390,10 @@ def test_env_02_every_setting_reachable(tmp_path: Path, setting: str) -> None:
     }
 
     raw = _SAMPLES[setting]
+    kind = SETTINGS[setting]
+    expected = str(tmp_path / raw) if kind == "path" else _expected(raw, kind)
 
-    assert _applied(setting, raw, tmp_path) == _expected(raw, SETTINGS[setting])
+    assert _applied(setting, raw, tmp_path) == expected
 
 
 def test_env_02_allowlist_is_known_to_doctor() -> None:
@@ -492,3 +501,216 @@ def test_env_06_boolean_literals(tmp_path: Path, raw: str, expected: bool) -> No
     value = _applied("notification.webhook.include_report", raw, tmp_path)
 
     assert value is expected
+
+
+def _formatted(exc: BaseException) -> str:
+    return "".join(traceback.format_exception(type(exc), exc, exc.__traceback__))
+
+
+# ENV-07
+
+
+_INTEGER = "queue.lease_timeout"
+_BOOLEAN = "notification.webhook.include_report"
+
+
+@pytest.mark.parametrize(
+    ("setting", "raw", "kind", "marker"),
+    [
+        pytest.param(_INTEGER, "abc", "integer", "abc", id="ENV-07-word"),
+        pytest.param(_INTEGER, "1.5", "integer", "1.5", id="ENV-07-float-for-integer"),
+        pytest.param(_INTEGER, "", "integer", None, id="ENV-07-empty"),
+        # " 3" is a substring of the message's "such as 3", so it is no marker.
+        pytest.param(_INTEGER, " 3", "integer", None, id="ENV-07-leading-space"),
+        pytest.param(_INTEGER, "3 # c", "integer", "3 # c", id="ENV-07-comment"),
+        pytest.param(_INTEGER, "[1]", "integer", "[1]", id="ENV-07-array"),
+        pytest.param(_INTEGER, '"3"', "integer", '"3"', id="ENV-07-quoted"),
+        pytest.param(_INTEGER, "1" * 5000, "integer", "1" * 5000, id="ENV-07-huge"),
+        pytest.param(_BOOLEAN, "True", "boolean", "True", id="ENV-07-capitalized-boolean"),
+        pytest.param(_BOOLEAN, "yes", "boolean", "yes", id="ENV-07-yes"),
+    ],
+)
+def test_env_07_typed_value_refused_without_value(
+    tmp_path: Path, setting: str, raw: str, kind: str, marker: str | None
+) -> None:
+    path = _write(tmp_path / "config.toml", INVALID_TOML)
+    variable = variable_name(setting)
+
+    with pytest.raises(ValueError) as excinfo:
+        load_config(path, environ={variable: raw})
+
+    exc = excinfo.value
+    assert variable in str(exc)
+    assert kind in str(exc)
+    assert "the value is not shown" in str(exc)
+    if marker is not None:
+        assert marker not in str(exc)
+        assert marker not in _formatted(exc)
+
+
+# ENV-11
+
+
+@pytest.mark.parametrize(
+    "case",
+    [
+        "ENV-11-existing-file",
+        "ENV-11-missing-file",
+        "ENV-11-absolute",
+        "ENV-11-empty-screenshot-dir",
+        "ENV-11-transaction",
+    ],
+)
+def test_env_11_relative_path_resolves_against_config_dir(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, case: str
+) -> None:
+    project = tmp_path / "project"
+    project.mkdir()
+    elsewhere = tmp_path / "elsewhere"
+    elsewhere.mkdir()
+    monkeypatch.chdir(elsewhere)
+    path = project / "config.toml"
+    if case != "ENV-11-missing-file":
+        _write(path, '[queue]\ndb_path = "queue.db"\n')
+
+    if case in ("ENV-11-existing-file", "ENV-11-missing-file"):
+        config = load_config(path, environ={"RPACORE__QUEUE__DB_PATH": "data/q.db"})
+        assert config["queue"]["db_path"] == str(project / "data" / "q.db")
+    elif case == "ENV-11-absolute":
+        absolute = str(elsewhere / "q.db")
+        config = load_config(path, environ={"RPACORE__QUEUE__DB_PATH": absolute})
+        assert config["queue"]["db_path"] == absolute
+    elif case == "ENV-11-empty-screenshot-dir":
+        config = load_config(path, environ={"RPACORE__SCREENSHOT_DIR": ""})
+        assert config["screenshot_dir"] == ""
+    else:
+        config = load_config(path, environ={"RPACORE__TRANSACTION_DB_PATH": "runs.db"})
+        assert config["transaction_db_path"] == str(project / "runs.db")
+
+
+# ENV-12
+
+
+def _base_exception(exc: BaseException) -> type[TypeError] | type[ValueError]:
+    return TypeError if isinstance(exc, TypeError) else ValueError
+
+
+@pytest.mark.parametrize(
+    ("setting", "raw", "file_text", "marker"),
+    [
+        pytest.param("max_retries", "-1", "max_retries = -1\n", "-1", id="ENV-12-max-retries"),
+        pytest.param(
+            "log_format",
+            "xml-secret-7f3a",
+            'log_format = "xml-secret-7f3a"\n',
+            "xml-secret-7f3a",
+            id="ENV-12-log-format",
+        ),
+        pytest.param(
+            "transaction_db_path",
+            ":memory:",
+            'transaction_db_path = ":memory:"\n',
+            ":memory:",
+            id="ENV-12-memory-path",
+        ),
+        pytest.param(
+            "credential_provider",
+            "vault-secret-7f3a",
+            'credential_provider = "vault-secret-7f3a"\n',
+            "vault-secret-7f3a",
+            id="ENV-12-credential-provider",
+        ),
+        pytest.param(
+            "queue.db_path",
+            " ",
+            '[queue]\ndb_path = " "\n',
+            None,
+            id="ENV-12-blank-queue-path",
+        ),
+    ],
+)
+def test_env_12_root_override_fails_like_file_without_value(
+    tmp_path: Path, setting: str, raw: str, file_text: str, marker: str | None
+) -> None:
+    file_path = _write(tmp_path / "file.toml", file_text)
+    with pytest.raises((TypeError, ValueError)) as file_excinfo:
+        load_config(file_path, environ={})
+    file_exc = file_excinfo.value
+    rule = str(file_exc).split("; got ")[0]
+    variable = variable_name(setting)
+
+    override_path = _write(tmp_path / "override.toml", "")
+    with pytest.raises((TypeError, ValueError)) as excinfo:
+        load_config(override_path, environ={variable: raw})
+
+    exc = excinfo.value
+    assert isinstance(exc, _base_exception(file_exc))
+    assert variable in str(exc)
+    # The rule survives, with any value it quotes redacted as the override value is.
+    expected_rule = rule if not raw.strip() else rule.replace(raw, "<value not shown>")
+    assert expected_rule in str(exc)
+    assert "value=" not in str(exc)
+    if marker is not None:
+        assert marker not in str(exc)
+        assert marker not in _formatted(exc)
+
+
+def test_env_12_type_error_is_redacted(tmp_path: Path) -> None:
+    path = _write(tmp_path / "config.toml", 'max_retries = "secret-7f3a"\n')
+
+    with pytest.raises(TypeError) as excinfo:
+        load_config(path, environ={"RPACORE__LOG_LEVEL": "debug"})
+
+    exc = excinfo.value
+    assert type(exc) is OverrideTypeError
+    assert "max_retries expected int" in str(exc)
+    assert "with environment overrides RPACORE__LOG_LEVEL" in str(exc)
+    assert "secret-7f3a" not in str(exc)
+    assert "secret-7f3a" not in _formatted(exc)
+
+
+# ENV-14
+
+
+def _env_14_created(tmp_path: Path) -> None:
+    path = _write(tmp_path / "config.toml", "")
+    config = load_config(path, environ={"RPACORE__QUEUE__LEASE_TIMEOUT": "60"})
+
+    assert config["queue"] == {"lease_timeout": 60}
+
+
+def _env_14_queue_not_table(tmp_path: Path) -> None:
+    path = _write(tmp_path / "config.toml", "queue = 5\n")
+    with pytest.raises(TypeError, match="queue"):
+        load_config(path, environ={"RPACORE__QUEUE__LEASE_TIMEOUT": "60"})
+
+
+def _env_14_notification_not_table(tmp_path: Path) -> None:
+    path = _write(tmp_path / "config.toml", 'notification = "x"\n')
+    with pytest.raises(TypeError, match="notification"):
+        load_config(
+            path, environ={"RPACORE__NOTIFICATION__EMAIL__HOST": "smtp.example.com"}
+        )
+
+
+def _env_14_nested_not_table(tmp_path: Path) -> None:
+    path = _write(tmp_path / "config.toml", "[notification]\nemail = 5\n")
+    with pytest.raises(TypeError, match="notification.email"):
+        load_config(
+            path, environ={"RPACORE__NOTIFICATION__EMAIL__HOST": "smtp.example.com"}
+        )
+
+
+_ENV_14_CASES: dict[str, Callable[[Path], None]] = {
+    "ENV-14-created": _env_14_created,
+    "ENV-14-queue-not-table": _env_14_queue_not_table,
+    "ENV-14-notification-not-table": _env_14_notification_not_table,
+    "ENV-14-nested-not-table": _env_14_nested_not_table,
+}
+
+
+@pytest.mark.parametrize("case", list(_ENV_14_CASES), ids=list(_ENV_14_CASES))
+def test_env_14_missing_section_created_and_non_table_refused(
+    tmp_path: Path, case: str
+) -> None:
+    _ENV_14_CASES[case](tmp_path)
