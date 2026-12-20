@@ -47,6 +47,10 @@ def _section(markdown: str, heading: str) -> str:
     return rest if end is None else rest[: end.start()]
 
 
+def _normalized_section(heading: str) -> str:
+    return " ".join(_section(_page_text(), heading).split())
+
+
 def _cli_env() -> dict[str, str]:
     env = os.environ.copy()
     existing = env.get("PYTHONPATH")
@@ -114,7 +118,7 @@ def test_doc_01_page_is_indexed(case: str) -> None:
     ],
 )
 def test_win_02_scheduler_requirements(phrase: str) -> None:
-    section = " ".join(_section(_page_text(), "## What every scheduler must provide").split())
+    section = _normalized_section("## What every scheduler must provide")
 
     assert phrase in section
 
@@ -195,7 +199,7 @@ def test_win_06_scheduled_task_xml(case: str) -> None:
     ],
 )
 def test_win_07_register_and_check_a_task(phrase: str) -> None:
-    section = " ".join(_section(_page_text(), "### Register and check a task").split())
+    section = _normalized_section("### Register and check a task")
 
     assert phrase in section
 
@@ -243,6 +247,197 @@ def test_win_10_last_run_result_table(value: str, meaning: str) -> None:
 
     assert len(rows) == 1, rows
     assert meaning in rows[0]
+
+
+@pytest.mark.parametrize(
+    "phrase",
+    [
+        "Run only when user is logged on",
+        "`InteractiveToken`",
+        "The only mode that runs in the user's desktop session",
+        "required by steps that drive a UI",
+        "Run whether user is logged on or not",
+        "`Password`",
+        "headless",
+        "Recommended when the project uses the `keyring` credential provider",
+        "`S4U`",
+        "no access to the network or to encrypted files",
+        "needs an elevated prompt",
+        '"Run with highest privileges" is not needed by RPA Core',
+    ],
+    ids=[
+        "WIN-09-interactive-option",
+        "WIN-09-interactive-token",
+        "WIN-09-desktop-session",
+        "WIN-09-ui-steps",
+        "WIN-09-password-option",
+        "WIN-09-password-logon-type",
+        "WIN-09-headless",
+        "WIN-09-keyring",
+        "WIN-09-s4u",
+        "WIN-09-s4u-limits",
+        "WIN-09-s4u-elevated",
+        "WIN-09-no-highest-privileges",
+    ],
+)
+def test_win_09_logon_modes(phrase: str) -> None:
+    assert phrase in _normalized_section("### Choose how the task logs on")
+
+
+@pytest.mark.parametrize(
+    "phrase",
+    [
+        "General",
+        "Triggers",
+        "Actions",
+        "Start in",
+        'clear "Start the task only if the computer is on AC power"',
+        'and "Stop if the computer switches to battery power"',
+        '"Daily" at 06:00',
+        '"At log on" with "Repeat task every"',
+        "choose the logon option from [Choose how the task logs on](#choose-how-the-task-logs-on)",
+        "Stop the task if it runs longer than",
+        "Run task as soon as possible after a scheduled start is missed",
+        "Do not start a new instance",
+        "Export",
+        "Import",
+        "writes the same XML",
+    ],
+    ids=[
+        "WIN-08-general-tab",
+        "WIN-08-trigger",
+        "WIN-08-action",
+        "WIN-08-start-in",
+        "WIN-08-ac-power",
+        "WIN-08-battery-power",
+        "WIN-08-daily-trigger",
+        "WIN-08-worker-trigger",
+        "WIN-08-logon-option",
+        "WIN-08-time-limit",
+        "WIN-08-start-when-available",
+        "WIN-08-ignore-new",
+        "WIN-08-export",
+        "WIN-08-import",
+        "WIN-08-same-xml",
+    ],
+)
+def test_win_08_gui_steps(phrase: str) -> None:
+    assert phrase in _normalized_section("### Create the task in the GUI")
+
+
+@pytest.mark.parametrize(
+    "phrase",
+    [
+        "terminates the process without running any Python handler",
+        "does not resume the interrupted one",
+        "new transaction",
+        "`transaction_db_path`",
+        "after the item's lease expires",
+        "at least once",
+        "resumes the bound transaction",
+        "may run again",
+        "durability.md",
+    ],
+    ids=[
+        "WIN-11-no-python-handler",
+        "WIN-11-new-transaction",
+        "WIN-11-starts-new",
+        "WIN-11-transaction-db-path",
+        "WIN-11-lease-expires",
+        "WIN-11-at-least-once",
+        "WIN-11-resumes-bound",
+        "WIN-11-may-run-again",
+        "WIN-11-durability-link",
+    ],
+)
+def test_win_11_what_a_stop_does(phrase: str) -> None:
+    assert phrase in _normalized_section("### When Task Scheduler stops a task")
+
+
+@pytest.mark.parametrize(
+    "case", ["no-graceful", "no-exactly-once"], ids=["WIN-11-no-graceful", "WIN-11-no-exactly-once"]
+)
+def test_win_11_never_promises_graceful_exactly_once(case: str) -> None:
+    text = " ".join(_page_text().split())
+    if case == "no-graceful":
+        assert "graceful" not in _normalized_section("### When Task Scheduler stops a task").lower()
+    else:
+        assert re.search(r"(?<!not )exactly[- ]once", text, re.IGNORECASE) is None
+
+
+@pytest.mark.parametrize(
+    "phrase",
+    [
+        "`ExecutionTimeLimit` kills the run mid-step",
+        "must exceed the longest run the project expects",
+        "`PT2H` in the example XML is an example",
+        "`--max-duration` plus the longest item",
+        "defaults leave one hour",
+        "lower `--max-duration` for longer items",
+    ],
+    ids=[
+        "WIN-13-kills-mid-step",
+        "WIN-13-scheduled-limit",
+        "WIN-13-pt2h-example",
+        "WIN-13-worker-limit",
+        "WIN-13-defaults-one-hour",
+        "WIN-13-lower-max-duration",
+    ],
+)
+def test_win_13_time_limits(phrase: str) -> None:
+    assert phrase in _normalized_section("## What every scheduler must provide")
+
+
+@pytest.mark.parametrize(
+    "case",
+    ["statement", "no-secret-assignment", "no-password-element"],
+    ids=["DOC-03-statement", "DOC-03-no-secret-assignment", "DOC-03-no-password-element"],
+)
+def test_doc_03_no_secrets_in_recipe(case: str) -> None:
+    if case == "statement":
+        section = _normalized_section("## What every scheduler must provide")
+        assert "No secret goes in a wrapper, task XML, crontab or unit file" in section
+        assert "`keyring` credential provider" in section
+        assert "environment variables set outside those files" in section
+        return
+
+    for name, body in extract_recipe(_page_text()).items():
+        if case == "no-password-element":
+            assert re.search(r"<Password\b", body, re.IGNORECASE) is None, name
+        else:
+            names = re.findall(r"([A-Za-z_][A-Za-z0-9_]*)\s*=", body)
+            bad = [
+                assigned
+                for assigned in names
+                if any(word in assigned.upper() for word in ("PASSWORD", "SECRET", "TOKEN"))
+            ]
+            assert bad == [], (name, bad)
+
+
+@pytest.mark.parametrize(
+    "phrase",
+    [
+        "RPA Core itself needs no desktop",
+        "Steps that drive a UI need the logged-on mode",
+        "unlocked interactive session",
+    ],
+    ids=["DOC-06-no-desktop", "DOC-06-ui-logged-on", "DOC-06-unlocked-session"],
+)
+def test_doc_06_desktop(phrase: str) -> None:
+    assert phrase in _normalized_section("## What every scheduler must provide")
+
+
+@pytest.mark.parametrize(
+    "phrase",
+    [
+        "Task Scheduler sets no per-task environment",
+        "non-secret `RPACORE__` overrides go in the wrapper with `set`",
+        "config.md#environment-overrides",
+    ],
+    ids=["DOC-07-no-task-environment", "DOC-07-wrapper-set", "DOC-07-environment-link"],
+)
+def test_doc_07_environment(phrase: str) -> None:
+    assert phrase in _normalized_section("## What every scheduler must provide")
 
 
 @pytest.mark.parametrize(

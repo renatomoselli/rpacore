@@ -11,7 +11,46 @@ must start it in the project directory. On Windows, `schtasks /Create` has no
 option that sets that directory; the task XML below sets it through the Exec
 action's `WorkingDirectory`.
 
+Beyond the working directory, every scheduler needs a time limit, an
+environment, a place for secrets, and, for some steps, a desktop:
+
+- **Time limits.** Reaching the limit kills the program. On Windows,
+  `ExecutionTimeLimit` kills the run mid-step (see
+  [When Task Scheduler stops a task](#when-task-scheduler-stops-a-task)). The
+  scheduled task's limit must exceed the longest run the project expects;
+  `PT2H` in the example XML is an example, not a recommendation. The worker
+  task's limit must exceed the worker's `--max-duration` plus the longest item
+  it may process: the defaults leave one hour (23 hours of worker under a
+  24-hour limit), so lower `--max-duration` for longer items.
+- **Environment.** Task Scheduler sets no per-task environment, so non-secret
+  `RPACORE__` overrides go in the wrapper with `set`, as the comment in
+  `run-scheduled.cmd` shows; see
+  [Environment overrides](config.md#environment-overrides).
+- **Secrets.** No secret goes in a wrapper, task XML, crontab or unit file.
+  Use the `keyring` credential provider, or environment variables set outside
+  those files; the headless task registration prompts for the password instead
+  of reading it from a file (see [Choose how the task logs on](#choose-how-the-task-logs-on)).
+- **Desktop.** RPA Core itself needs no desktop. Steps that drive a UI need the
+  logged-on mode and an unlocked interactive session (see
+  [Choose how the task logs on](#choose-how-the-task-logs-on)).
+
 ## Windows Task Scheduler
+
+### Choose how the task logs on
+
+The General tab's logon option decides whether the task can use a desktop:
+
+| Option | `LogonType` | When to use it |
+| --- | --- | --- |
+| Run only when user is logged on | `InteractiveToken` | The only mode that runs in the user's desktop session, required by steps that drive a UI. The user must be logged on and the session unlocked. |
+| Run whether user is logged on or not, with the password stored | `Password` | Runs headless, with no desktop. Recommended when the project uses the `keyring` credential provider. |
+| Run whether user is logged on or not, with "Do not store password" | `S4U` | Stores no password, but the task has no access to the network or to encrypted files, and registering it needs an elevated prompt. |
+
+"Run with highest privileges" is not needed by RPA Core; turn it on only if a
+step of the project itself needs administrator rights.
+
+The example XML uses `InteractiveToken`; the headless worker task uses
+`Password` (see [Register and check a task](#register-and-check-a-task)).
 
 ### Scheduled run
 
@@ -138,3 +177,45 @@ Scheduler GUI:
 | `0x41301` | The task is still running. |
 | `0x41303` | The task has not run yet. |
 | `0x41306` | The task ended by the operator, or reached its time limit. |
+
+### Create the task in the GUI
+
+Task Scheduler's **Create Task** (not **Create Basic Task**) produces the same
+task as the XML:
+
+1. **General**: name the task, choose the logon option from
+   [Choose how the task logs on](#choose-how-the-task-logs-on), and leave "Run
+   with highest privileges" cleared.
+2. **Triggers → New**: "Daily" at 06:00 for the scheduled run. The worker uses
+   "At log on" with "Repeat task every" 5 minutes for an indefinite duration.
+3. **Actions → New**: "Start a program"; Program/script `cmd.exe`; Add
+   arguments `/c call "C:\Robots\invoices\run-scheduled.cmd"`; Start in
+   `C:\Robots\invoices`.
+4. **Conditions**: clear "Start the task only if the computer is on AC power"
+   and "Stop if the computer switches to battery power".
+5. **Settings**: check "Run task as soon as possible after a scheduled
+   start is missed"; check "Stop the task if it runs longer than" and give it 2
+   hours; set "If the task is already running, then the following rule
+   applies" to "Do not start a new instance".
+6. Click OK.
+
+Right-clicking the task and choosing **Export** writes the same XML as
+`rpacore-scheduled.xml`, and **Import** reads that XML back, so the GUI and the
+file exchange the same task.
+
+### When Task Scheduler stops a task
+
+Ending a task (the GUI's **End** or `schtasks /End`), or reaching its time
+limit, terminates the process without running any Python handler: `SIGTERM`,
+`SIGBREAK` and `SIGINT` handlers are not called, and the Last Run Result reads
+`0x41306`. It is a hard kill, not a request the program can refuse.
+
+After that:
+
+- A generated entrypoint run again starts a new transaction; it does not resume
+  the interrupted one.
+- A queue runner configured with `transaction_db_path` resumes the bound
+  transaction after the item's lease expires, so a step that had already started
+  may run again. Delivery is at least once, so make steps idempotent.
+
+See [Durability and Storage](durability.md) for transaction and lease recovery.
