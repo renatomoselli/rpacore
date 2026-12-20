@@ -3,10 +3,12 @@
 from __future__ import annotations
 
 import os
+import re
 import subprocess
 import sys
 import xml.etree.ElementTree as ET
 from collections.abc import Iterator
+from datetime import datetime
 from pathlib import Path
 
 import pytest
@@ -38,10 +40,11 @@ def _page_text() -> str:
 
 
 def _section(markdown: str, heading: str) -> str:
+    level = len(heading) - len(heading.lstrip("#"))
     start = markdown.index(heading) + len(heading)
     rest = markdown[start:]
-    end = rest.find("\n## ")
-    return rest if end == -1 else rest[:end]
+    end = re.search(rf"\n#{{1,{level}}} ", rest)
+    return rest if end is None else rest[: end.start()]
 
 
 def _cli_env() -> dict[str, str]:
@@ -66,10 +69,12 @@ def _init_project(parent: Path) -> Path:
     return project
 
 
-def _run_wrapper(project: Path) -> subprocess.CompletedProcess[str]:
+def _run_wrapper(
+    project: Path, *, cwd: Path | None = None
+) -> subprocess.CompletedProcess[str]:
     return subprocess.run(
         ["cmd", "/c", str(project / "run-scheduled.cmd")],
-        cwd=project,
+        cwd=cwd or project,
         env=_cli_env(),
         capture_output=True,
         text=True,
@@ -159,6 +164,88 @@ def test_win_06_scheduled_task_xml(case: str) -> None:
 
 
 @pytest.mark.parametrize(
+    "phrase",
+    [
+        "schtasks /Create /XML",
+        "/TN",
+        "UTF-16 LE",
+        "ASCII",
+        "refuses a UTF-8 file that declares its encoding",
+        "schtasks /Run",
+        "Get-ScheduledTaskInfo",
+        "LastTaskResult",
+        "/RU <user>",
+        "and no `/RP`",
+        "prompts for the password",
+        "never appears on a command line or in a file",
+    ],
+    ids=[
+        "WIN-07-create-command",
+        "WIN-07-task-name",
+        "WIN-07-utf16",
+        "WIN-07-ascii",
+        "WIN-07-utf8-declaration-refused",
+        "WIN-07-run-command",
+        "WIN-07-get-task-info",
+        "WIN-07-last-task-result",
+        "WIN-07-run-as-user",
+        "WIN-07-no-password-flag",
+        "WIN-07-password-prompt",
+        "WIN-07-password-not-in-file",
+    ],
+)
+def test_win_07_register_and_check_a_task(phrase: str) -> None:
+    section = " ".join(_section(_page_text(), "### Register and check a task").split())
+
+    assert phrase in section
+
+
+@pytest.mark.parametrize("case", ["no-rp-command"], ids=["WIN-07-no-rp-command"])
+def test_win_07_section_uses_no_rp_flag(case: str) -> None:
+    section = _section(_page_text(), "### Register and check a task")
+    commands = [
+        line.strip() for line in section.splitlines() if line.strip().startswith("schtasks")
+    ]
+
+    assert commands
+    assert all("/RP" not in command for command in commands)
+
+
+@pytest.mark.parametrize(
+    "value,meaning",
+    [
+        ("0x0", "succeeded"),
+        ("0x1", "raised"),
+        ("0x2", "manifest"),
+        ("0x7", "hexadecimal"),
+        ("0x4B", "max-duration"),
+        ("0xA", "rpacore.toml"),
+        ("0x41301", "still running"),
+        ("0x41303", "not run yet"),
+        ("0x41306", "operator"),
+    ],
+    ids=[
+        "WIN-10-0x0",
+        "WIN-10-0x1",
+        "WIN-10-0x2",
+        "WIN-10-0x7",
+        "WIN-10-0x4B",
+        "WIN-10-0xA",
+        "WIN-10-0x41301",
+        "WIN-10-0x41303",
+        "WIN-10-0x41306",
+    ],
+)
+def test_win_10_last_run_result_table(value: str, meaning: str) -> None:
+    rows = [
+        line for line in _page_text().splitlines() if line.startswith(f"| `{value}` |")
+    ]
+
+    assert len(rows) == 1, rows
+    assert meaning in rows[0]
+
+
+@pytest.mark.parametrize(
     "case,expected",
     [
         ("success", 0),
@@ -203,6 +290,59 @@ def test_win_03_wrapper_in_project_with_space(tmp_path: Path, case: str) -> None
     result = _run_wrapper(project)
 
     assert result.returncode == 0, result.stdout + result.stderr
+
+
+@WINDOWS_ONLY
+@pytest.mark.parametrize("case", ["two-runs"], ids=["WIN-04-two-runs"])
+def test_win_04_wrapper_appends_both_streams(tmp_path: Path, case: str) -> None:
+    project = _init_project(tmp_path)
+    materialize(
+        extract_recipe(_page_text()),
+        project_dir=project,
+        rpacore_exe=_write_rpacore_shim(tmp_path),
+    )
+    before = datetime.now().date()
+
+    first = _run_wrapper(project)
+    assert first.returncode == 0, first.stdout + first.stderr
+    logs = list((project / "logs").glob("scheduled-*.log"))
+    assert len(logs) == 1
+    run_date = logs[0].stem.removeprefix("scheduled-")
+    assert run_date in {before.isoformat(), datetime.now().date().isoformat()}
+    first_text = logs[0].read_text(encoding="utf-8")
+    assert "INFO | transaction_started" in first_text
+    assert "rpacore transaction show" in first_text
+
+    second = _run_wrapper(project)
+    assert second.returncode == 0, second.stdout + second.stderr
+    second_text = logs[0].read_text(encoding="utf-8")
+
+    assert second_text.startswith(first_text)
+    assert second_text.count("rpacore transaction show") == 2
+
+
+@WINDOWS_ONLY
+@pytest.mark.parametrize("case", ["non-cp1252-path"], ids=["WIN-05-non-cp1252-path"])
+def test_win_05_wrapper_with_non_cp1252_project_path(tmp_path: Path, case: str) -> None:
+    project = _init_project(tmp_path / "\u03a9 project")
+    written = materialize(
+        extract_recipe(_page_text()),
+        project_dir=project,
+        rpacore_exe=_write_rpacore_shim(tmp_path),
+    )
+    wrapper = written["run-scheduled.cmd"].read_bytes()
+
+    assert str(project.resolve()) not in wrapper.decode("ascii")
+    assert b"PYTHONIOENCODING" in wrapper
+    assert b"PYTHONUTF8" not in wrapper
+
+    result = _run_wrapper(project, cwd=tmp_path)
+
+    assert result.returncode == 0, result.stdout + result.stderr
+    logs = list((project / "logs").glob("scheduled-*.log"))
+    assert len(logs) == 1
+    text = logs[0].read_bytes().decode("utf-8")
+    assert str(project.resolve()) in text
 
 
 @WINDOWS_ONLY

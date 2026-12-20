@@ -97,3 +97,44 @@ another time.
   </Actions>
 </Task>
 ```
+
+### Register and check a task
+
+Save the XML as UTF-16 LE with a BOM, or as plain ASCII with no encoding
+declaration. `schtasks` refuses a UTF-8 file that declares its encoding
+("unable to switch the encoding"), and a UTF-8 BOM is refused too. Then register
+it, replacing the file and task names:
+
+```powershell
+schtasks /Create /XML rpacore-scheduled.xml /TN "\rpacore\invoices\scheduled"
+```
+
+A headless task is registered with `/RU <user>` and no `/RP`. `schtasks` then
+prompts for the password, so it never appears on a command line or in a file:
+
+```powershell
+schtasks /Create /XML rpacore-worker-headless.xml /TN "\rpacore\invoices\worker" /RU robot
+```
+
+Run the task now and read the result:
+
+```powershell
+schtasks /Run /TN "\rpacore\invoices\scheduled"
+"0x{0:X}" -f (Get-ScheduledTaskInfo -TaskPath "\rpacore\invoices\" -TaskName scheduled).LastTaskResult
+```
+
+`LastTaskResult` is a number, so it reads the same on every Windows language;
+the command above prints it in hexadecimal, matching this table and the Task
+Scheduler GUI:
+
+| Last Run Result | Meaning |
+| --- | --- |
+| `0x0` | `rpacore run` succeeded (exit code 0). |
+| `0x1` | The entrypoint raised an exception (exit code 1). |
+| `0x2` | The manifest `rpacore.toml` was invalid (exit code 2). |
+| `0x7` | Any other integer an entrypoint returns appears as itself in hexadecimal: a return of `7` reads `0x7`. |
+| `0x4B` | The worker recycled after `--max-duration` (exit code 75). |
+| `0xA` | No `rpacore.toml` beside the wrapper (the wrapper's exit code 10). |
+| `0x41301` | The task is still running. |
+| `0x41303` | The task has not run yet. |
+| `0x41306` | The task ended by the operator, or reached its time limit. |
