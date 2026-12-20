@@ -134,11 +134,12 @@ database or reading a credential. An override that creates or completes a
 section must therefore leave the whole section valid, and a failure is
 reported at load, not later at first use.
 
-A refused override raises `TypeError` or `ValueError` naming the variable and
-the setting, exactly as the same value in `config.toml` would. Neither the
-message nor its traceback contains the value, and `rpacore doctor` lists only
-the overridden setting names (`details.overrides`) or the failing variable
-names (`details.variables`), never values.
+A refused override raises `TypeError` or `ValueError`. A value the parser
+refuses names the variable and the expected kind; a validation failure names
+the setting, its rule and the variable that set it. Neither the message nor its
+traceback contains the value, and `rpacore doctor` lists only the overridden
+setting names (`details.overrides`) or the failing variable names
+(`details.variables`), never values.
 
 On Windows, environment names are case-insensitive (`os.environ` upper-cases
 them), so `rpacore__log_level` is read as `RPACORE__LOG_LEVEL`; elsewhere a
