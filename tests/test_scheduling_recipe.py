@@ -168,6 +168,176 @@ def test_win_06_scheduled_task_xml(case: str) -> None:
 
 
 @pytest.mark.parametrize(
+    "case",
+    ["no-declaration", "logon-trigger", "single-instance", "battery", "time-limit", "time-limit-exceeds-duration", "logon", "action"],
+    ids=[
+        "WRK-05-no-encoding-declaration",
+        "WRK-05-logon-trigger-repeat",
+        "WRK-05-ignore-new",
+        "WRK-05-battery",
+        "WRK-05-time-limit",
+        "WRK-05-time-limit-exceeds-duration",
+        "WRK-05-logon",
+        "WRK-05-action",
+    ],
+)
+def test_wrk_05_worker_task_xml(case: str) -> None:
+    recipe = extract_recipe(_page_text())
+    xml_text = recipe["rpacore-worker.xml"]
+    if case == "time-limit-exceeds-duration":
+        limit = ET.fromstring(xml_text).findtext("t:Settings/t:ExecutionTimeLimit", namespaces=TASK_NS)
+        duration = re.search(r"--max-duration (\d+)", recipe["run-worker.cmd"])
+        assert limit is not None and duration is not None
+        hours = int(limit.removeprefix("PT").removesuffix("H"))
+        assert hours * 3600 > int(duration.group(1))
+        return
+    if case == "no-declaration":
+        assert not xml_text.lstrip().startswith("<?xml")
+        return
+
+    root = ET.fromstring(xml_text)
+    settings = root.find("t:Settings", TASK_NS)
+    assert settings is not None
+    if case == "logon-trigger":
+        trigger = root.find("t:Triggers/t:LogonTrigger", TASK_NS)
+        assert trigger is not None
+        assert trigger.findtext("t:Repetition/t:Interval", namespaces=TASK_NS) == "PT5M"
+        assert trigger.find("t:Repetition/t:Duration", TASK_NS) is None
+        children = [child.tag.rsplit("}", 1)[-1] for child in trigger]
+        assert children.index("Repetition") < children.index("Enabled")
+    elif case == "single-instance":
+        assert settings.findtext("t:MultipleInstancesPolicy", namespaces=TASK_NS) == "IgnoreNew"
+    elif case == "battery":
+        assert settings.findtext("t:DisallowStartIfOnBatteries", namespaces=TASK_NS) == "false"
+        assert settings.findtext("t:StopIfGoingOnBatteries", namespaces=TASK_NS) == "false"
+    elif case == "time-limit":
+        assert settings.findtext("t:ExecutionTimeLimit", namespaces=TASK_NS) == "PT24H"
+    elif case == "logon":
+        principal = root.find("t:Principals/t:Principal", TASK_NS)
+        assert principal is not None
+        assert principal.findtext("t:LogonType", namespaces=TASK_NS) == "InteractiveToken"
+        assert principal.find("t:UserId", TASK_NS) is None
+    else:
+        action = root.find("t:Actions/t:Exec", TASK_NS)
+        assert action is not None
+        assert action.findtext("t:Command", namespaces=TASK_NS) == "cmd.exe"
+        assert (
+            action.findtext("t:Arguments", namespaces=TASK_NS)
+            == '/c call "C:\\Robots\\invoices\\run-worker.cmd"'
+        )
+        assert action.findtext("t:WorkingDirectory", namespaces=TASK_NS) == r"C:\Robots\invoices"
+
+
+@pytest.mark.parametrize(
+    "case",
+    ["no-declaration", "boot-trigger", "single-instance", "battery", "time-limit", "logon", "action", "matches-logged-on-task", "page-registration"],
+    ids=[
+        "WRK-08-no-encoding-declaration",
+        "WRK-08-boot-trigger-repeat",
+        "WRK-08-ignore-new",
+        "WRK-08-battery",
+        "WRK-08-time-limit",
+        "WRK-08-password-logon",
+        "WRK-08-action",
+        "WRK-08-matches-logged-on-task",
+        "WRK-08-elevated-registration",
+    ],
+)
+def test_wrk_08_headless_worker_task_xml(case: str) -> None:
+    recipe = extract_recipe(_page_text())
+    if case == "page-registration":
+        section = _normalized_section("### Long-running worker")
+        assert "elevated prompt" in section
+        assert "/RU <user>" in section
+        return
+    if case == "matches-logged-on-task":
+        logged = ET.fromstring(recipe["rpacore-worker.xml"])
+        headless = ET.fromstring(recipe["rpacore-worker-headless.xml"])
+        assert ET.tostring(logged.find("t:Settings", TASK_NS)) == ET.tostring(
+            headless.find("t:Settings", TASK_NS)
+        )
+        assert ET.tostring(logged.find("t:Actions", TASK_NS)) == ET.tostring(
+            headless.find("t:Actions", TASK_NS)
+        )
+        assert logged.findtext("t:Principals/t:Principal/t:LogonType", namespaces=TASK_NS) == "InteractiveToken"
+        return
+
+    xml_text = recipe["rpacore-worker-headless.xml"]
+    if case == "no-declaration":
+        assert not xml_text.lstrip().startswith("<?xml")
+        return
+
+    root = ET.fromstring(xml_text)
+    settings = root.find("t:Settings", TASK_NS)
+    assert settings is not None
+    if case == "boot-trigger":
+        trigger = root.find("t:Triggers/t:BootTrigger", TASK_NS)
+        assert trigger is not None
+        assert trigger.findtext("t:Repetition/t:Interval", namespaces=TASK_NS) == "PT5M"
+        assert trigger.find("t:Repetition/t:Duration", TASK_NS) is None
+        children = [child.tag.rsplit("}", 1)[-1] for child in trigger]
+        assert children.index("Repetition") < children.index("Enabled")
+    elif case == "single-instance":
+        assert settings.findtext("t:MultipleInstancesPolicy", namespaces=TASK_NS) == "IgnoreNew"
+    elif case == "battery":
+        assert settings.findtext("t:DisallowStartIfOnBatteries", namespaces=TASK_NS) == "false"
+        assert settings.findtext("t:StopIfGoingOnBatteries", namespaces=TASK_NS) == "false"
+    elif case == "time-limit":
+        assert settings.findtext("t:ExecutionTimeLimit", namespaces=TASK_NS) == "PT24H"
+    elif case == "logon":
+        principal = root.find("t:Principals/t:Principal", TASK_NS)
+        assert principal is not None
+        assert principal.findtext("t:LogonType", namespaces=TASK_NS) == "Password"
+        assert principal.find("t:UserId", TASK_NS) is None
+    else:
+        action = root.find("t:Actions/t:Exec", TASK_NS)
+        assert action is not None
+        assert action.findtext("t:Command", namespaces=TASK_NS) == "cmd.exe"
+        assert (
+            action.findtext("t:Arguments", namespaces=TASK_NS)
+            == '/c call "C:\\Robots\\invoices\\run-worker.cmd"'
+        )
+        assert action.findtext("t:WorkingDirectory", namespaces=TASK_NS) == r"C:\Robots\invoices"
+
+
+@pytest.mark.parametrize(
+    "phrase",
+    [
+        "The worker's exit codes and what each supervisor does with them",
+        "`0` - stopped on purpose",
+        "Leave it stopped",
+        "systemd's `Restart=on-failure` does not restart it",
+        "`75` - recycled after `--max-duration`",
+        "`1` - crashed",
+        "Start it again",
+        "Each copy of `run-worker.cmd` needs its own `WORKER_ID`",
+        "`IgnoreNew` keeps one worker per task",
+        "`worker.stop` stops every worker of the project after the item in flight",
+        "while it exists each start exits `0` at once without claiming an item",
+        "Ending the task kills the worker",
+        "when-task-scheduler-stops-a-task",
+    ],
+    ids=[
+        "WRK-07-exit-codes",
+        "WRK-07-exit-zero",
+        "WRK-07-zero-stays-stopped",
+        "WRK-07-systemd-no-restart",
+        "WRK-07-exit-recycle",
+        "WRK-07-exit-crash",
+        "WRK-07-restarts",
+        "WRK-07-own-worker-id",
+        "WRK-07-ignore-new",
+        "WRK-07-stop-file-all-workers",
+        "WRK-07-stop-file-exits-zero",
+        "WRK-07-end-kills",
+        "WRK-07-end-kills-link",
+    ],
+)
+def test_wrk_07_worker_operating_rules(phrase: str) -> None:
+    assert phrase in _normalized_section("### Long-running worker")
+
+
+@pytest.mark.parametrize(
     "phrase",
     [
         "schtasks /Create /XML",
@@ -465,6 +635,7 @@ def test_win_03_wrapper_exit_code(tmp_path: Path, case: str, expected: int) -> N
         extract_recipe(_page_text()),
         project_dir=project,
         rpacore_exe=_write_rpacore_shim(tmp_path),
+        python_exe=Path(sys.executable),
     )
 
     result = _run_wrapper(project)
@@ -480,6 +651,7 @@ def test_win_03_wrapper_in_project_with_space(tmp_path: Path, case: str) -> None
         extract_recipe(_page_text()),
         project_dir=project,
         rpacore_exe=_write_rpacore_shim(tmp_path),
+        python_exe=Path(sys.executable),
     )
 
     result = _run_wrapper(project)
@@ -495,6 +667,7 @@ def test_win_04_wrapper_appends_both_streams(tmp_path: Path, case: str) -> None:
         extract_recipe(_page_text()),
         project_dir=project,
         rpacore_exe=_write_rpacore_shim(tmp_path),
+        python_exe=Path(sys.executable),
     )
     before = datetime.now().date()
 
@@ -524,6 +697,7 @@ def test_win_05_wrapper_with_non_cp1252_project_path(tmp_path: Path, case: str) 
         extract_recipe(_page_text()),
         project_dir=project,
         rpacore_exe=_write_rpacore_shim(tmp_path),
+        python_exe=Path(sys.executable),
     )
     wrapper = written["run-scheduled.cmd"].read_bytes()
 
@@ -548,6 +722,7 @@ def test_win_12_wrapper_without_manifest(tmp_path: Path, case: str) -> None:
         extract_recipe(_page_text()),
         project_dir=lonely,
         rpacore_exe=_write_rpacore_shim(tmp_path),
+        python_exe=Path(sys.executable),
     )
 
     result = _run_wrapper(lonely)
@@ -588,8 +763,12 @@ def test_extract_recipe_refuses(markdown: str, message: str) -> None:
 
 def test_materialize_writes_ascii_crlf_wrapper(tmp_path: Path) -> None:
     shim = tmp_path / "bin" / "rpacore.exe"
+    python = tmp_path / "bin" / "python.exe"
     written = materialize(
-        extract_recipe(_page_text()), project_dir=tmp_path / "project", rpacore_exe=shim
+        extract_recipe(_page_text()),
+        project_dir=tmp_path / "project",
+        rpacore_exe=shim,
+        python_exe=python,
     )
 
     data = written["run-scheduled.cmd"].read_bytes()
@@ -599,43 +778,75 @@ def test_materialize_writes_ascii_crlf_wrapper(tmp_path: Path) -> None:
     assert str(shim).encode("ascii") in data
     assert rb"%PROJECT%\.venv\Scripts\rpacore.exe" not in data
 
+    worker_data = written["run-worker.cmd"].read_bytes()
+
+    worker_data.decode("ascii")
+    assert worker_data.count(b"\r\n") == worker_data.count(b"\n")
+    assert str(python).encode("ascii") in worker_data
+    assert rb"%PROJECT%\.venv\Scripts\python.exe" not in worker_data
+
 
 def test_materialize_writes_utf16_xml_with_bom(tmp_path: Path) -> None:
     project = tmp_path / "project"
     written = materialize(
-        extract_recipe(_page_text()), project_dir=project, rpacore_exe=tmp_path / "rpacore.exe"
+        extract_recipe(_page_text()),
+        project_dir=project,
+        rpacore_exe=tmp_path / "rpacore.exe",
+        python_exe=tmp_path / "python.exe",
     )
 
-    data = written["rpacore-scheduled.xml"].read_bytes()
-    text = data.decode("utf-16")
+    for name, wrapper in (
+        ("rpacore-scheduled.xml", "run-scheduled.cmd"),
+        ("rpacore-worker.xml", "run-worker.cmd"),
+        ("rpacore-worker-headless.xml", "run-worker.cmd"),
+    ):
+        data = written[name].read_bytes()
+        text = data.decode("utf-16")
 
-    assert data.startswith(b"\xff\xfe")
-    assert r"C:\Robots\invoices" not in text
-    action = ET.fromstring(text).find("t:Actions/t:Exec", TASK_NS)
-    assert action is not None
-    assert action.findtext("t:WorkingDirectory", namespaces=TASK_NS) == str(project)
-    assert action.findtext("t:Arguments", namespaces=TASK_NS) == f'/c call "{project}\\run-scheduled.cmd"'
+        assert data.startswith(b"\xff\xfe"), name
+        assert r"C:\Robots\invoices" not in text, name
+        action = ET.fromstring(text).find("t:Actions/t:Exec", TASK_NS)
+        assert action is not None, name
+        assert action.findtext("t:WorkingDirectory", namespaces=TASK_NS) == str(project), name
+        assert action.findtext("t:Arguments", namespaces=TASK_NS) == (
+            f'/c call "{project}\\{wrapper}"'
+        ), name
 
 
-def test_materialize_escapes_xml_special_characters(tmp_path: Path) -> None:
+@pytest.mark.parametrize(
+    "name", ["rpacore-scheduled.xml", "rpacore-worker.xml", "rpacore-worker-headless.xml"]
+)
+def test_materialize_escapes_xml_special_characters(tmp_path: Path, name: str) -> None:
     project = tmp_path / "a&b"
     written = materialize(
-        extract_recipe(_page_text()), project_dir=project, rpacore_exe=tmp_path / "rpacore.exe"
+        extract_recipe(_page_text()),
+        project_dir=project,
+        rpacore_exe=tmp_path / "rpacore.exe",
+        python_exe=tmp_path / "python.exe",
     )
+    wrapper = "run-scheduled.cmd" if name == "rpacore-scheduled.xml" else "run-worker.cmd"
 
-    action = ET.parse(written["rpacore-scheduled.xml"]).find("t:Actions/t:Exec", TASK_NS)
+    action = ET.parse(written[name]).find("t:Actions/t:Exec", TASK_NS)
 
     assert action is not None
     assert action.findtext("t:WorkingDirectory", namespaces=TASK_NS) == str(project)
-    assert action.findtext("t:Arguments", namespaces=TASK_NS) == f'/c call "{project}\\run-scheduled.cmd"'
+    assert action.findtext("t:Arguments", namespaces=TASK_NS) == f'/c call "{project}\\{wrapper}"'
 
 
-def test_materialize_refuses_missing_recipe_block(tmp_path: Path) -> None:
+@pytest.mark.parametrize(
+    "name", ["rpacore-scheduled.xml", "rpacore-worker.xml", "rpacore-worker-headless.xml"]
+)
+def test_materialize_refuses_missing_recipe_block(tmp_path: Path, name: str) -> None:
     recipe = extract_recipe(_page_text())
-    del recipe["rpacore-scheduled.xml"]
+    del recipe[name]
 
     with pytest.raises(ValueError, match="missing recipe block"):
-        materialize(recipe, project_dir=tmp_path, rpacore_exe=tmp_path / "rpacore.exe")
+        materialize(
+            recipe,
+            project_dir=tmp_path,
+            rpacore_exe=tmp_path / "rpacore.exe",
+            python_exe=tmp_path / "python.exe",
+        )
 
 
 def test_materialize_refuses_non_ascii_executable(tmp_path: Path) -> None:
@@ -644,14 +855,34 @@ def test_materialize_refuses_non_ascii_executable(tmp_path: Path) -> None:
             extract_recipe(_page_text()),
             project_dir=tmp_path,
             rpacore_exe=tmp_path / "\u03a9" / "rpacore.exe",
+            python_exe=tmp_path / "python.exe",
         )
 
 
-def test_materialize_refuses_missing_substitution(tmp_path: Path) -> None:
+def test_materialize_refuses_non_ascii_python(tmp_path: Path) -> None:
+    with pytest.raises(ValueError, match="ASCII"):
+        materialize(
+            extract_recipe(_page_text()),
+            project_dir=tmp_path,
+            rpacore_exe=tmp_path / "rpacore.exe",
+            python_exe=tmp_path / "\u03a9" / "python.exe",
+        )
+
+
+@pytest.mark.parametrize("name", ["run-scheduled.cmd", "run-worker.cmd"])
+def test_materialize_refuses_missing_substitution(tmp_path: Path, name: str) -> None:
     recipe = extract_recipe(_page_text())
-    recipe["run-scheduled.cmd"] = recipe["run-scheduled.cmd"].replace(
-        r'set "RPACORE=%PROJECT%\.venv\Scripts\rpacore.exe"', "rem removed"
+    line = (
+        r'set "RPACORE=%PROJECT%\.venv\Scripts\rpacore.exe"'
+        if name == "run-scheduled.cmd"
+        else r'set "PYTHON=%PROJECT%\.venv\Scripts\python.exe"'
     )
+    recipe[name] = recipe[name].replace(line, "rem removed")
 
     with pytest.raises(ValueError, match="does not contain"):
-        materialize(recipe, project_dir=tmp_path, rpacore_exe=tmp_path / "rpacore.exe")
+        materialize(
+            recipe,
+            project_dir=tmp_path,
+            rpacore_exe=tmp_path / "rpacore.exe",
+            python_exe=tmp_path / "python.exe",
+        )

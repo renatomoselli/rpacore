@@ -9,6 +9,7 @@ import subprocess
 import sys
 import time
 from collections.abc import Callable, Iterator
+from datetime import datetime
 from pathlib import Path
 
 import pytest
@@ -48,6 +49,7 @@ def _project(tmp_path: Path) -> Path:
         extract_recipe(PAGE.read_text(encoding="utf-8")),
         project_dir=project,
         rpacore_exe=tmp_path / "bin" / "rpacore.exe",
+        python_exe=Path(sys.executable),
     )
     return project
 
@@ -248,3 +250,70 @@ def test_wrk_04_signal(tmp_path: Path, name: str) -> None:
                 process.wait()
 
     assert code == 0, log_path.read_text(encoding="utf-8", errors="replace")
+
+
+@pytest.mark.parametrize(
+    "case",
+    [
+        pytest.param(
+            "stop-file",
+            id="WRK-06-stop-file-exit-0",
+            marks=pytest.mark.skipif(os.name != "nt", reason="runs the .cmd wrapper on Windows"),
+        ),
+        pytest.param(
+            "recycle",
+            id="WRK-06-recycle-exit-75",
+            marks=pytest.mark.skipif(os.name != "nt", reason="runs the .cmd wrapper on Windows"),
+        ),
+        pytest.param(
+            "crash",
+            id="WRK-06-crash-exit-1",
+            marks=pytest.mark.skipif(os.name != "nt", reason="runs the .cmd wrapper on Windows"),
+        ),
+        pytest.param(
+            "outside-cwd",
+            id="WRK-06-outside-cwd",
+            marks=pytest.mark.skipif(os.name != "nt", reason="runs the .cmd wrapper on Windows"),
+        ),
+    ],
+)
+def test_wrk_06_wrapper_exit_code_and_log(tmp_path: Path, case: str) -> None:
+    project = _project(tmp_path)
+    worker_id = "test-worker"
+    wrapper = project / "run-worker.cmd"
+    cwd = tmp_path if case == "outside-cwd" else project
+    if case in ("stop-file", "outside-cwd"):
+        (project / "worker.stop").write_text("", encoding="utf-8")
+    elif case == "recycle":
+        # The page's wrapper runs a full day; shorten it so the recycle is observable.
+        data = wrapper.read_bytes()
+        assert b"--max-duration 82800" in data
+        wrapper.write_bytes(data.replace(b"--max-duration 82800", b"--max-duration 3"))
+    else:
+        (project / "config.toml").write_text("max_retries = [", encoding="utf-8")
+    env = _env()
+    env["WORKER_ID"] = worker_id
+    before = datetime.now().date()
+
+    result = subprocess.run(
+        ["cmd", "/c", str(wrapper)],
+        cwd=cwd,
+        env=env,
+        capture_output=True,
+        text=True,
+        timeout=15,
+        check=False,
+    )
+
+    expected = {"stop-file": 0, "outside-cwd": 0, "recycle": 75, "crash": 1}[case]
+    assert result.returncode == expected, result.stdout + result.stderr
+    logs = list((project / "logs").glob(f"worker-{worker_id}-*.log"))
+    assert len(logs) == 1
+    run_date = logs[0].stem.removeprefix(f"worker-{worker_id}-")
+    assert run_date in {before.isoformat(), datetime.now().date().isoformat()}
+    log_text = logs[0].read_text(encoding="utf-8", errors="replace")
+    assert f"starting worker {worker_id}" in log_text
+    if case == "crash":
+        assert "Traceback" in log_text
+    else:
+        assert ("stop file present" if case != "recycle" else "max_duration") in log_text

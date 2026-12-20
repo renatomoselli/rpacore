@@ -13,12 +13,16 @@ from xml.sax.saxutils import escape
 # Files this module provides. Later slices extend this tuple.
 RECIPE_FILES: tuple[str, ...] = (
     "run-scheduled.cmd",
+    "run-worker.cmd",
     "rpacore-scheduled.xml",
+    "rpacore-worker.xml",
+    "rpacore-worker-headless.xml",
     "worker.py",
 )
 
 _EXAMPLE_PROJECT_PATH = r"C:\Robots\invoices"
 _RPACORE_LINE = r'set "RPACORE=%PROJECT%\.venv\Scripts\rpacore.exe"'
+_PYTHON_LINE = r'set "PYTHON=%PROJECT%\.venv\Scripts\python.exe"'
 _MARKER = re.compile(r"^<!-- recipe: (?P<name>\S+) -->$")
 
 
@@ -66,16 +70,30 @@ def _crlf(text: str) -> str:
     return text.replace("\r\n", "\n").replace("\n", "\r\n")
 
 
+def _ascii_path(path: Path, label: str) -> str:
+    resolved = str(path.resolve())
+    try:
+        resolved.encode("ascii")
+    except UnicodeEncodeError as exc:
+        raise ValueError(f"{label} path is not ASCII: {resolved}") from exc
+    return resolved
+
+
+def _write_wrapper(path: Path, text: str) -> None:
+    path.write_bytes(_crlf(text).encode("ascii"))
+
+
+def _write_task(path: Path, text: str) -> None:
+    path.write_bytes(b"\xff\xfe" + text.encode("utf-16-le"))
+
+
 def materialize(
-    recipe: dict[str, str], *, project_dir: Path, rpacore_exe: Path
+    recipe: dict[str, str], *, project_dir: Path, rpacore_exe: Path, python_exe: Path
 ) -> dict[str, Path]:
     """Write the recipe's files into ``project_dir`` and return their paths."""
     project_dir = project_dir.resolve()
-    executable = str(rpacore_exe.resolve())
-    try:
-        executable.encode("ascii")
-    except UnicodeEncodeError as exc:
-        raise ValueError(f"rpacore executable path is not ASCII: {executable}") from exc
+    executable = _ascii_path(rpacore_exe, "rpacore executable")
+    python = _ascii_path(python_exe, "Python executable")
     for name in RECIPE_FILES:
         if name not in recipe:
             raise ValueError(f"missing recipe block: {name}")
@@ -83,22 +101,28 @@ def materialize(
     project_dir.mkdir(parents=True, exist_ok=True)
     written: dict[str, Path] = {}
 
-    wrapper = _replace(recipe["run-scheduled.cmd"], _RPACORE_LINE, f'set "RPACORE={executable}"')
-    wrapper_path = project_dir / "run-scheduled.cmd"
-    wrapper_path.write_bytes(_crlf(wrapper).encode("ascii"))
-    written["run-scheduled.cmd"] = wrapper_path
+    wrappers = {
+        "run-scheduled.cmd": (_RPACORE_LINE, f'set "RPACORE={executable}"'),
+        "run-worker.cmd": (_PYTHON_LINE, f'set "PYTHON={python}"'),
+    }
+    for name, (old, new) in wrappers.items():
+        path = project_dir / name
+        _write_wrapper(path, _replace(recipe[name], old, new))
+        written[name] = path
 
-    task = _replace(
-        recipe["rpacore-scheduled.xml"],
-        _EXAMPLE_PROJECT_PATH,
-        escape(str(project_dir)),
-    )
-    task_path = project_dir / "rpacore-scheduled.xml"
-    task_path.write_bytes(b"\xff\xfe" + task.encode("utf-16-le"))
-    written["rpacore-scheduled.xml"] = task_path
+    for name in RECIPE_FILES:
+        if name.endswith(".xml"):
+            path = project_dir / name
+            task = _replace(recipe[name], _EXAMPLE_PROJECT_PATH, escape(str(project_dir)))
+            _write_task(path, task)
+            written[name] = path
 
     worker_path = project_dir / "worker.py"
     worker_path.write_bytes(recipe["worker.py"].encode("utf-8"))
     written["worker.py"] = worker_path
+
+    unwritten = set(RECIPE_FILES) - set(written)
+    if unwritten:
+        raise ValueError(f"materialize does not handle: {', '.join(sorted(unwritten))}")
 
     return written

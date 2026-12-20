@@ -281,6 +281,165 @@ if __name__ == "__main__":
     raise SystemExit(main())
 ```
 
+Copy `run-worker.cmd` next to `worker.py`. It starts `worker.py` with the
+project's virtual environment from its own directory, passes `--worker-id` from
+`WORKER_ID`, appends both streams to `logs\worker-<WORKER_ID>-YYYY-MM-DD.log`,
+and exits with the worker's exit code.
+
+<!-- recipe: run-worker.cmd -->
+
+```bat
+@echo off
+setlocal
+rem Keep this file in the project directory, next to rpacore.toml.
+rem Keep secrets out of this file.
+set "PROJECT=%~dp0"
+set "PROJECT=%PROJECT:~0,-1%"
+set "PYTHON=%PROJECT%\.venv\Scripts\python.exe"
+if not defined WORKER_ID set "WORKER_ID=%COMPUTERNAME%-worker"
+rem Non-secret configuration overrides, for example:
+rem set "RPACORE__LOG_FORMAT=json"
+set "PYTHONIOENCODING=utf-8"
+set "PYTHONUNBUFFERED=1"
+cd /d "%PROJECT%"
+if not exist logs mkdir logs
+for /f %%d in ('powershell -NoProfile -Command "Get-Date -Format yyyy-MM-dd"') do set "TODAY=%%d"
+set "LOG=logs\worker-%WORKER_ID%-%TODAY%.log"
+echo [%TODAY%] starting worker %WORKER_ID% >> "%LOG%"
+"%PYTHON%" worker.py --worker-id "%WORKER_ID%" --max-duration 82800 >> "%LOG%" 2>&1
+exit /b %ERRORLEVEL%
+```
+
+`WORKER_ID` defaults to `%COMPUTERNAME%-worker`; set it in the environment or in
+the file. Each copy of `run-worker.cmd` needs its own `WORKER_ID`, because it
+names the log file and the worker identifier recorded on every claim.
+
+`rpacore-worker.xml` runs the wrapper at logon and repeats every five minutes
+with no end. `IgnoreNew` keeps one worker per task: a repetition while the
+worker runs starts nothing.
+
+<!-- recipe: rpacore-worker.xml -->
+
+```xml
+<Task version="1.2" xmlns="http://schemas.microsoft.com/windows/2004/02/mit/task">
+  <RegistrationInfo>
+    <Description>Keeps one rpacore queue worker running for this project.</Description>
+  </RegistrationInfo>
+  <Triggers>
+    <LogonTrigger>
+      <Repetition>
+        <Interval>PT5M</Interval>
+      </Repetition>
+      <Enabled>true</Enabled>
+    </LogonTrigger>
+  </Triggers>
+  <Principals>
+    <Principal id="Author">
+      <LogonType>InteractiveToken</LogonType>
+      <RunLevel>LeastPrivilege</RunLevel>
+    </Principal>
+  </Principals>
+  <Settings>
+    <MultipleInstancesPolicy>IgnoreNew</MultipleInstancesPolicy>
+    <DisallowStartIfOnBatteries>false</DisallowStartIfOnBatteries>
+    <StopIfGoingOnBatteries>false</StopIfGoingOnBatteries>
+    <AllowHardTerminate>true</AllowHardTerminate>
+    <StartWhenAvailable>true</StartWhenAvailable>
+    <RunOnlyIfNetworkAvailable>false</RunOnlyIfNetworkAvailable>
+    <IdleSettings>
+      <StopOnIdleEnd>false</StopOnIdleEnd>
+      <RestartOnIdle>false</RestartOnIdle>
+    </IdleSettings>
+    <AllowStartOnDemand>true</AllowStartOnDemand>
+    <Enabled>true</Enabled>
+    <Hidden>false</Hidden>
+    <RunOnlyIfIdle>false</RunOnlyIfIdle>
+    <WakeToRun>false</WakeToRun>
+    <ExecutionTimeLimit>PT24H</ExecutionTimeLimit>
+    <Priority>7</Priority>
+  </Settings>
+  <Actions Context="Author">
+    <Exec>
+      <Command>cmd.exe</Command>
+      <Arguments>/c call "C:\Robots\invoices\run-worker.cmd"</Arguments>
+      <WorkingDirectory>C:\Robots\invoices</WorkingDirectory>
+    </Exec>
+  </Actions>
+</Task>
+```
+
+For a robot nobody logs on to, use `rpacore-worker-headless.xml`: a boot
+trigger, the same repetition, and the `Password` logon type. Register it from an
+elevated prompt with `/RU <user>`; `schtasks` then prompts for the password (see
+[Register and check a task](#register-and-check-a-task)):
+
+<!-- recipe: rpacore-worker-headless.xml -->
+
+```xml
+<Task version="1.2" xmlns="http://schemas.microsoft.com/windows/2004/02/mit/task">
+  <RegistrationInfo>
+    <Description>Keeps one rpacore queue worker running for this project.</Description>
+  </RegistrationInfo>
+  <Triggers>
+    <BootTrigger>
+      <Repetition>
+        <Interval>PT5M</Interval>
+      </Repetition>
+      <Enabled>true</Enabled>
+    </BootTrigger>
+  </Triggers>
+  <Principals>
+    <Principal id="Author">
+      <LogonType>Password</LogonType>
+      <RunLevel>LeastPrivilege</RunLevel>
+    </Principal>
+  </Principals>
+  <Settings>
+    <MultipleInstancesPolicy>IgnoreNew</MultipleInstancesPolicy>
+    <DisallowStartIfOnBatteries>false</DisallowStartIfOnBatteries>
+    <StopIfGoingOnBatteries>false</StopIfGoingOnBatteries>
+    <AllowHardTerminate>true</AllowHardTerminate>
+    <StartWhenAvailable>true</StartWhenAvailable>
+    <RunOnlyIfNetworkAvailable>false</RunOnlyIfNetworkAvailable>
+    <IdleSettings>
+      <StopOnIdleEnd>false</StopOnIdleEnd>
+      <RestartOnIdle>false</RestartOnIdle>
+    </IdleSettings>
+    <AllowStartOnDemand>true</AllowStartOnDemand>
+    <Enabled>true</Enabled>
+    <Hidden>false</Hidden>
+    <RunOnlyIfIdle>false</RunOnlyIfIdle>
+    <WakeToRun>false</WakeToRun>
+    <ExecutionTimeLimit>PT24H</ExecutionTimeLimit>
+    <Priority>7</Priority>
+  </Settings>
+  <Actions Context="Author">
+    <Exec>
+      <Command>cmd.exe</Command>
+      <Arguments>/c call "C:\Robots\invoices\run-worker.cmd"</Arguments>
+      <WorkingDirectory>C:\Robots\invoices</WorkingDirectory>
+    </Exec>
+  </Actions>
+</Task>
+```
+
+The worker's exit codes and what each supervisor does with them:
+
+- `0` - stopped on purpose (`worker.stop` or a signal). Leave it stopped:
+  systemd's `Restart=on-failure` does not restart it. Task Scheduler's
+  repetition starts the task again, but while `worker.stop` exists it exits at
+  once.
+- `75` - recycled after `--max-duration`. Start it again: systemd restarts the
+  failed unit, and the next repetition starts the task again.
+- `1` - crashed. Start it again, the same as `75`.
+
+`worker.stop` stops every worker of the project after the item in flight, and
+while it exists each start exits `0` at once without claiming an item. Remove it
+to let the workers run again.
+
+Ending the task kills the worker without running any Python handler; see
+[When Task Scheduler stops a task](#when-task-scheduler-stops-a-task).
+
 ### Register and check a task
 
 Save the XML as UTF-16 LE with a BOM, or as plain ASCII with no encoding
