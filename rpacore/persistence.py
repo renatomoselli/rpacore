@@ -124,7 +124,7 @@ def _open_for_inspection(
     readonly: bool,
     probe_header: bool = True,
 ) -> sqlite3.Connection:
-    """Open a database for inspection: read-only by default, writable on request.
+    """Open a database for inspection: read-only when ``readonly`` is true.
 
     The read-only branch checks that the file exists first, opens SQLite with
     ``mode=ro`` and refuses an older schema with the migration remedy; it never
