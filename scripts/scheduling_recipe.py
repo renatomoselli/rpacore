@@ -7,11 +7,17 @@ an operator copies sits in a fenced block preceded by ``<!-- recipe: NAME -->``.
 from __future__ import annotations
 
 import re
+import shlex
 from pathlib import Path
 from xml.sax.saxutils import escape
 
-# Files this module provides. Later slices extend this tuple.
-RECIPE_FILES: tuple[str, ...] = (
+# Files the page defines. The Linux files are parsed from the page, never
+# written into a project, so they are kept apart from the materialized ones.
+_LINUX_ONLY = frozenset(
+    {"crontab", "rpacore-scheduled.service", "rpacore-scheduled.timer", "rpacore-worker.service"}
+)
+
+MATERIALIZED_FILES: tuple[str, ...] = (
     "run-scheduled.cmd",
     "run-worker.cmd",
     "rpacore-scheduled.xml",
@@ -20,9 +26,13 @@ RECIPE_FILES: tuple[str, ...] = (
     "worker.py",
 )
 
+RECIPE_FILES: tuple[str, ...] = MATERIALIZED_FILES + tuple(sorted(_LINUX_ONLY))
+
 _EXAMPLE_PROJECT_PATH = r"C:\Robots\invoices"
 _RPACORE_LINE = r'set "RPACORE=%PROJECT%\.venv\Scripts\rpacore.exe"'
 _PYTHON_LINE = r'set "PYTHON=%PROJECT%\.venv\Scripts\python.exe"'
+_CRON_EXAMPLE_PROJECT = "/opt/robots/invoices"
+_CRON_EXAMPLE_RPACORE = ".venv/bin/rpacore"
 _MARKER = re.compile(r"^<!-- recipe: (?P<name>\S+) -->$")
 
 
@@ -87,6 +97,20 @@ def _write_task(path: Path, text: str) -> None:
     path.write_bytes(b"\xff\xfe" + text.encode("utf-16-le"))
 
 
+def crontab_command(
+    recipe: dict[str, str], *, project_dir: Path, rpacore_exe: Path
+) -> str:
+    """Return the crontab line's command with the page's example paths replaced."""
+    line = recipe["crontab"].strip()
+    fields = line.split(None, 5)
+    if len(fields) != 6:
+        raise ValueError(f"crontab line has no command: {line}")
+    command = _replace(fields[5], _CRON_EXAMPLE_PROJECT, shlex.quote(str(project_dir)))
+    command = _replace(command, _CRON_EXAMPLE_RPACORE, shlex.quote(str(rpacore_exe)))
+    # cron reads an unescaped % as end-of-command and feeds the rest as stdin.
+    return command.replace("%", r"\%")
+
+
 def materialize(
     recipe: dict[str, str], *, project_dir: Path, rpacore_exe: Path, python_exe: Path
 ) -> dict[str, Path]:
@@ -94,7 +118,7 @@ def materialize(
     project_dir = project_dir.resolve()
     executable = _ascii_path(rpacore_exe, "rpacore executable")
     python = _ascii_path(python_exe, "Python executable")
-    for name in RECIPE_FILES:
+    for name in MATERIALIZED_FILES:
         if name not in recipe:
             raise ValueError(f"missing recipe block: {name}")
 
@@ -121,7 +145,7 @@ def materialize(
     worker_path.write_bytes(recipe["worker.py"].encode("utf-8"))
     written["worker.py"] = worker_path
 
-    unwritten = set(RECIPE_FILES) - set(written)
+    unwritten = set(MATERIALIZED_FILES) - set(written)
     if unwritten:
         raise ValueError(f"materialize does not handle: {', '.join(sorted(unwritten))}")
 

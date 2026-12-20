@@ -522,3 +522,96 @@ After that:
   may run again. Delivery is at least once, so make steps idempotent.
 
 See [Durability and Storage](durability.md) for transaction and lease recovery.
+
+## Linux
+
+The same two shapes run with cron and systemd. Use the project's virtual
+environment, keep one instance at a time, and write the logs inside the project.
+
+### cron
+
+`crontab -e` opens the user's crontab. This line runs `rpacore run` every 15
+minutes:
+
+<!-- recipe: crontab -->
+
+```crontab
+*/15 * * * * cd /opt/robots/invoices && mkdir -p logs && flock -n .rpacore-scheduled.lock .venv/bin/rpacore run >> logs/scheduled.log 2>&1
+```
+
+Replace `/opt/robots/invoices` with the project directory. `cd` makes
+`rpacore.toml` and the log path resolve in the project, `flock -n` takes the lock
+`.rpacore-scheduled.lock` in the project and exits at once when another copy
+holds it, so a slow run is never overlapped, and `>> ... 2>&1` appends both
+streams to the log. The line has no `%`: cron reads an unescaped `%` as a
+newline. `logs/scheduled.log` grows forever; rotate it yourself, for example
+with `logrotate`.
+
+### systemd
+
+Put these units in `/etc/systemd/system/`, replace `/opt/robots/invoices` and
+`robot`, then run `systemctl daemon-reload`.
+
+`rpacore-scheduled.service` runs `rpacore run` once, and its timer starts it
+every day:
+
+<!-- recipe: rpacore-scheduled.service -->
+
+```ini
+[Unit]
+Description=Run rpacore for this project
+
+[Service]
+Type=oneshot
+WorkingDirectory=/opt/robots/invoices
+User=robot
+ExecStart=/opt/robots/invoices/.venv/bin/rpacore run
+```
+
+<!-- recipe: rpacore-scheduled.timer -->
+
+```ini
+[Unit]
+Description=Run rpacore for this project on a schedule
+
+[Timer]
+OnCalendar=*-*-* 06:00:00
+Persistent=true
+
+[Install]
+WantedBy=timers.target
+```
+
+`OnCalendar` sets the schedule and `Persistent=true` runs a firing missed while
+the machine was off at the next boot. A timer does not start the service again
+while it is still running. Enable it with
+`systemctl enable --now rpacore-scheduled.timer`.
+
+`rpacore-worker.service` keeps one worker alive. `Restart=on-failure` restarts
+it after a recycle (`75`) or a crash (`1`), and leaves a deliberate stop (`0`)
+stopped:
+
+<!-- recipe: rpacore-worker.service -->
+
+```ini
+[Unit]
+Description=Keep one rpacore queue worker running for this project
+
+[Service]
+WorkingDirectory=/opt/robots/invoices
+User=robot
+ExecStart=/opt/robots/invoices/.venv/bin/python worker.py --max-duration 82800
+Restart=on-failure
+RestartSec=60
+TimeoutStopSec=1h
+
+[Install]
+WantedBy=multi-user.target
+```
+
+`RestartSec` is the pause before a restart. `TimeoutStopSec` is how long systemd
+waits after `SIGTERM` before it sends `SIGKILL`: it must exceed the longest item
+the worker may process, or an item in flight is killed mid-step when you stop or
+restart the unit. The worker stops after its current item on `SIGTERM`; raise
+`TimeoutStopSec` when an item can run longer than an hour. Enable it with
+`systemctl enable --now rpacore-worker.service`.

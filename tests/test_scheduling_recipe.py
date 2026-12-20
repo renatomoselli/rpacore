@@ -2,10 +2,14 @@
 
 from __future__ import annotations
 
+import configparser
 import os
 import re
+import shlex
+import shutil
 import subprocess
 import sys
+import time
 import xml.etree.ElementTree as ET
 from collections.abc import Iterator
 from datetime import datetime
@@ -14,12 +18,21 @@ from pathlib import Path
 import pytest
 
 from rpacore.cli import main as cli_main
-from scripts.scheduling_recipe import RECIPE_FILES, extract_recipe, materialize
+from scripts.scheduling_recipe import (
+    RECIPE_FILES,
+    crontab_command,
+    extract_recipe,
+    materialize,
+)
 
 REPO_ROOT = Path(__file__).resolve().parents[1]
 PAGE = REPO_ROOT / "docs" / "scheduling.md"
 TASK_NS = {"t": "http://schemas.microsoft.com/windows/2004/02/mit/task"}
 WINDOWS_ONLY = pytest.mark.skipif(os.name != "nt", reason="runs the .cmd wrapper on Windows")
+POSIX_FLOCK = pytest.mark.skipif(
+    os.name == "nt" or shutil.which("flock") is None,
+    reason="needs a POSIX shell with flock",
+)
 
 
 @pytest.fixture(autouse=True)
@@ -886,3 +899,219 @@ def test_materialize_refuses_missing_substitution(tmp_path: Path, name: str) -> 
             rpacore_exe=tmp_path / "rpacore.exe",
             python_exe=tmp_path / "python.exe",
         )
+
+
+@pytest.mark.parametrize(
+    "case",
+    ["flock", "cd-project", "both-streams", "no-percent", "venv-rpacore-run"],
+    ids=["LNX-01-flock", "LNX-01-cd-project", "LNX-01-both-streams", "LNX-01-no-percent", "LNX-01-venv-rpacore-run"],
+)
+def test_lnx_01_crontab_line(case: str) -> None:
+    line = extract_recipe(_page_text())["crontab"]
+    if case == "flock":
+        assert "flock -n" in line
+        assert ".rpacore-scheduled.lock" in line
+    elif case == "cd-project":
+        assert "cd /opt/robots/invoices" in line
+    elif case == "both-streams":
+        assert ">> logs/scheduled.log 2>&1" in line
+    elif case == "venv-rpacore-run":
+        assert ".venv/bin/rpacore run" in line
+    else:
+        assert "%" not in line
+
+
+@pytest.mark.parametrize(
+    "case", ["exact", "missing", "percent", "no-command", "missing-rpacore"], ids=["LNX-01-crontab-command-exact", "LNX-01-crontab-command-missing", "LNX-01-crontab-command-percent", "LNX-01-crontab-command-no-command", "LNX-01-crontab-command-missing-rpacore"]
+)
+def test_lnx_01_crontab_command(tmp_path: Path, case: str) -> None:
+    recipe = extract_recipe(_page_text())
+    project = tmp_path / "in voices"
+    exe = tmp_path / "bin" / "rpacore"
+    if case == "percent":
+        command = crontab_command(recipe, project_dir=tmp_path / "100% robot", rpacore_exe=exe)
+        assert command.count("%") == command.count(r"\%")
+        return
+    if case == "no-command":
+        recipe["crontab"] = "*/15 * * * *\n"
+        with pytest.raises(ValueError, match="has no command"):
+            crontab_command(recipe, project_dir=project, rpacore_exe=exe)
+        return
+    if case == "missing-rpacore":
+        recipe["crontab"] = recipe["crontab"].replace(".venv/bin/rpacore", "/usr/bin/rpacore")
+        with pytest.raises(ValueError, match="does not contain"):
+            crontab_command(recipe, project_dir=project, rpacore_exe=exe)
+        return
+    if case == "missing":
+        recipe["crontab"] = recipe["crontab"].replace("/opt/robots/invoices", "/elsewhere")
+        with pytest.raises(ValueError, match="does not contain"):
+            crontab_command(recipe, project_dir=project, rpacore_exe=exe)
+        return
+
+    command = crontab_command(recipe, project_dir=project, rpacore_exe=exe)
+
+    assert command == (
+        f"cd {shlex.quote(str(project))} && mkdir -p logs && "
+        f"flock -n .rpacore-scheduled.lock {shlex.quote(str(exe))} run "
+        ">> logs/scheduled.log 2>&1"
+    )
+    assert "/opt/robots/invoices" not in command
+    assert ".venv/bin/rpacore" not in command
+
+
+@POSIX_FLOCK
+@pytest.mark.parametrize("case", ["single-instance"], ids=["LNX-01-flock-single-instance"])
+def test_lnx_01_flock_runs_one_copy(tmp_path: Path, case: str) -> None:
+    project = tmp_path / "project"
+    project.mkdir()
+    stand_in = tmp_path / "rpacore"
+    stand_in.write_text("#!/bin/sh\necho run >> runs.txt\nsleep 3\n", encoding="utf-8")
+    stand_in.chmod(0o755)
+    command = crontab_command(
+        extract_recipe(_page_text()), project_dir=project, rpacore_exe=stand_in
+    )
+    runs = project / "runs.txt"
+
+    first = subprocess.Popen(["sh", "-c", command], cwd=tmp_path)
+    try:
+        deadline = time.monotonic() + 10
+        while not runs.exists() and time.monotonic() < deadline:
+            time.sleep(0.05)
+        assert runs.exists(), "the first copy never started"
+        second = subprocess.run(
+            ["sh", "-c", command], cwd=tmp_path, capture_output=True, text=True, timeout=10
+        )
+        assert second.returncode != 0
+        assert runs.read_text(encoding="utf-8").count("run") == 1
+    finally:
+        first.wait(timeout=30)
+
+
+def _unit(name: str) -> configparser.ConfigParser:
+    parser = configparser.ConfigParser(interpolation=None)
+    parser.optionxform = str
+    parser.read_string(extract_recipe(_page_text())[name])
+    return parser
+
+
+@pytest.mark.parametrize(
+    "directive,value",
+    [
+        ("Type", "oneshot"),
+        ("WorkingDirectory", "/opt/robots/invoices"),
+        ("User", "robot"),
+        ("ExecStart", "/opt/robots/invoices/.venv/bin/rpacore run"),
+    ],
+    ids=["LNX-02-type-oneshot", "LNX-02-working-directory", "LNX-02-user", "LNX-02-exec-start"],
+)
+def test_lnx_02_scheduled_service(directive: str, value: str) -> None:
+    assert _unit("rpacore-scheduled.service")["Service"][directive] == value
+
+
+@pytest.mark.parametrize(
+    "directive,value",
+    [("OnCalendar", "*-*-* 06:00:00"), ("Persistent", "true")],
+    ids=["LNX-02-timer-on-calendar", "LNX-02-timer-persistent"],
+)
+def test_lnx_02_scheduled_timer(directive: str, value: str) -> None:
+    assert _unit("rpacore-scheduled.timer")["Timer"][directive] == value
+
+
+@pytest.mark.parametrize(
+    "case",
+    [
+        "working-directory",
+        "user",
+        "exec-start",
+        "restart",
+        "restart-sec",
+        "timeout-stop-sec",
+        "no-kill-signal",
+        "install-target",
+    ],
+    ids=[
+        "LNX-03-working-directory",
+        "LNX-03-user",
+        "LNX-03-exec-start",
+        "LNX-03-restart-on-failure",
+        "LNX-03-restart-sec",
+        "LNX-03-timeout-stop-sec",
+        "LNX-03-no-kill-signal",
+        "LNX-03-install-target",
+    ],
+)
+def test_lnx_03_worker_service(case: str) -> None:
+    unit = _unit("rpacore-worker.service")
+    service = unit["Service"]
+    if case == "working-directory":
+        assert service["WorkingDirectory"] == "/opt/robots/invoices"
+    elif case == "user":
+        assert service["User"] == "robot"
+    elif case == "exec-start":
+        assert service["ExecStart"] == (
+            "/opt/robots/invoices/.venv/bin/python worker.py --max-duration 82800"
+        )
+    elif case == "restart":
+        assert service["Restart"] == "on-failure"
+    elif case == "restart-sec":
+        assert service["RestartSec"] == "60"
+    elif case == "timeout-stop-sec":
+        assert service["TimeoutStopSec"] == "1h"
+    elif case == "install-target":
+        assert unit["Install"]["WantedBy"] == "multi-user.target"
+    else:
+        assert "KillSignal" not in service
+
+
+@pytest.mark.parametrize("case", ["install-target"], ids=["LNX-02-timer-install-target"])
+def test_lnx_02_timer_install(case: str) -> None:
+    assert _unit("rpacore-scheduled.timer")["Install"]["WantedBy"] == "timers.target"
+
+
+@pytest.mark.parametrize(
+    "phrase",
+    [
+        "must exceed the longest item",
+        "after a recycle (`75`) or a crash (`1`)",
+        "leaves a deliberate stop (`0`) stopped",
+    ],
+    ids=[
+        "LNX-03-timeout-exceeds-item",
+        "LNX-03-restart-recycle-and-crash",
+        "LNX-03-restart-deliberate-stop",
+    ],
+)
+def test_lnx_03_timeout_stop_sec_explained(phrase: str) -> None:
+    assert phrase in _normalized_section("## Linux")
+
+
+def test_materialize_ignores_linux_only_blocks(tmp_path: Path) -> None:
+    recipe = extract_recipe(_page_text())
+    del recipe["crontab"]
+
+    written = materialize(
+        recipe,
+        project_dir=tmp_path,
+        rpacore_exe=tmp_path / "rpacore.exe",
+        python_exe=tmp_path / "python.exe",
+    )
+
+    assert "crontab" not in written
+
+
+def test_materialize_writes_only_its_files(tmp_path: Path) -> None:
+    written = materialize(
+        extract_recipe(_page_text()),
+        project_dir=tmp_path / "project",
+        rpacore_exe=tmp_path / "rpacore.exe",
+        python_exe=tmp_path / "python.exe",
+    )
+
+    assert set(written) == {
+        "run-scheduled.cmd",
+        "run-worker.cmd",
+        "rpacore-scheduled.xml",
+        "rpacore-worker.xml",
+        "rpacore-worker-headless.xml",
+        "worker.py",
+    }
