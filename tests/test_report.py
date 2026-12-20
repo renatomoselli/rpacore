@@ -5,7 +5,7 @@ from __future__ import annotations
 import dataclasses
 import json
 import sys
-from datetime import datetime, timedelta, timezone
+from datetime import datetime, timezone
 from html.parser import HTMLParser
 from pathlib import Path
 
@@ -22,7 +22,6 @@ from rpacore.persistence import (
 from rpacore.report import (
     ArtifactReport,
     ReportRecord,
-    StepReport,
     TransactionReport,
     generate_report,
     render_html,
@@ -976,7 +975,9 @@ class TestListTransactions:
         return tx
 
     def test_empty_returns_empty(self, tmp_path):
-        result = list_transactions(str(tmp_path / "rpacore.db"))
+        db = str(tmp_path / "rpacore.db")
+        assert list_transactions(db, readonly=False) == []
+        result = list_transactions(db)
         assert result == []
 
     def test_returns_saved_transactions(self, tmp_path):

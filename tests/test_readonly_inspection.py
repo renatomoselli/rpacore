@@ -1,8 +1,10 @@
 """Explicit transaction migration and read-only inspection contracts (P10-181)."""
 
 import ast
+import inspect
 import logging
 import sqlite3
+import time
 from pathlib import Path
 
 import pytest
@@ -15,10 +17,13 @@ import rpacore.runner as runner_module
 from rpacore import (
     Transaction,
     TransactionDatabaseMigration,
+    list_transactions,
     load_transaction,
     migrate_transaction_database,
+    query_transactions,
     save_transaction,
 )
+from rpacore.persistence import iter_transactions
 from rpacore.credentials import EnvCredentialProvider
 from rpacore.engine import Engine
 from rpacore.queue import QueueItem, SqliteQueue
@@ -406,7 +411,27 @@ def test_rdo_01_probe_p3_creates_nothing(tmp_path) -> None:
     assert list(tmp_path.iterdir()) == []
 
 
-@pytest.mark.parametrize("reader", ["load"], ids=["RDO-03-load"])
+@pytest.mark.parametrize("reader", ["list", "iter"], ids=["RDO-02-list", "RDO-02-iter"])
+def test_rdo_02_missing_path_list_iter_create_nothing(reader, tmp_path) -> None:
+    path = tmp_path / "typo.db"
+    assert not path.exists()
+
+    if reader == "list":
+        with pytest.raises(FileNotFoundError) as excinfo:
+            list_transactions(str(path))
+        assert str(path.resolve()) in str(excinfo.value)
+    else:
+        iterator = iter_transactions(str(path))
+        assert not path.exists()
+        with pytest.raises(FileNotFoundError) as excinfo:
+            list(iterator)
+        assert str(path.resolve()) in str(excinfo.value)
+
+    assert not path.exists()
+    assert list(tmp_path.iterdir()) == []
+
+
+@pytest.mark.parametrize("reader", ["load", "list", "iter"], ids=["RDO-03-load", "RDO-03-list", "RDO-03-iter"])
 def test_rdo_03_current_database_read_without_writing(reader, tmp_path) -> None:
     source_path = tmp_path / "source.db"
     transactions = [
@@ -420,24 +445,49 @@ def test_rdo_03_current_database_read_without_writing(reader, tmp_path) -> None:
     explicit_path = tmp_path / "explicit.db"
     default_path.write_bytes(data)
     explicit_path.write_bytes(data)
+    expected_ids = {transaction.id for transaction in transactions}
 
     before = snapshot(default_path)
+    explicit_before = snapshot(explicit_path)
     if reader == "load":
         default_result = load_transaction(transactions[0].id, str(default_path))
         explicit_result = load_transaction(
             transactions[0].id, str(explicit_path), readonly=False
         )
-    else:  # pragma: no cover - the slice adds load; list and iter follow
-        raise AssertionError(reader)
+        assert default_result.id == transactions[0].id
+    elif reader == "list":
+        default_result = list_transactions(str(default_path))
+        explicit_result = list_transactions(str(explicit_path), readonly=False)
+        assert len(default_result) == len(transactions)
+        assert {transaction.id for transaction in default_result} == expected_ids
+        assert [transaction.id for transaction in default_result] == [
+            transaction.id for transaction in explicit_result
+        ]
+    else:
+        default_result = list(iter_transactions(str(default_path)))
+        explicit_result = list(iter_transactions(str(explicit_path), readonly=False))
+        assert len(default_result) == len(transactions)
+        assert {transaction.id for transaction in default_result} == expected_ids
+        assert [transaction.id for transaction in default_result] == [
+            transaction.id for transaction in explicit_result
+        ]
 
     assert default_result == explicit_result
     assert snapshot(default_path) == before
+    assert snapshot(explicit_path) == explicit_before
 
 
 @pytest.mark.parametrize(
     ("reader", "source_version"),
-    [("load", 0), ("load", 1), ("load", 11)],
-    ids=["RDO-05-load-legacy", "RDO-05-load-v1", "RDO-05-load-v11"],
+    [
+        pytest.param(
+            reader,
+            version,
+            id=f"RDO-05-{reader}-{'legacy' if version == 0 else f'v{version}'}",
+        )
+        for reader in ("load", "list", "iter", "query")
+        for version in (0, 1, 11)
+    ],
 )
 def test_rdo_05_older_schema_refused_with_remedy(reader, source_version, tmp_path) -> None:
     path = tmp_path / "transactions.db"
@@ -447,36 +497,170 @@ def test_rdo_05_older_schema_refused_with_remedy(reader, source_version, tmp_pat
         create_versioned_db(str(path), source_version)
     before = snapshot(path)
 
-    if reader == "load":
-        with pytest.raises(RuntimeError) as excinfo:
+    with pytest.raises(RuntimeError) as excinfo:
+        if reader == "load":
             load_transaction("any", str(path))
-    else:  # pragma: no cover - the slice adds load; list, iter and query follow
-        raise AssertionError(reader)
+        elif reader == "list":
+            list_transactions(str(path))
+        elif reader == "iter":
+            list(iter_transactions(str(path)))
+        else:
+            query_transactions(str(path))
 
+    assert type(excinfo.value) is RuntimeError
     message = str(excinfo.value)
-    assert f"Unsupported transaction schema version {source_version}; expected 12" in message
+    assert message.startswith(
+        f"Unsupported transaction schema version {source_version}; expected 12"
+    )
     assert "inspection does not migrate databases" in message
-    assert "migrate_transaction_database" in message
+    assert "call migrate_transaction_database()" in message
     assert snapshot(path) == before
 
 
 @pytest.mark.parametrize(
-    "state",
-    ["missing", "v11"],
-    ids=["RDO-08-load-missing", "RDO-08-load-v11"],
+    ("reader", "state"),
+    [
+        pytest.param(reader, state, id=f"RDO-08-{reader}-{state}")
+        for reader in ("load", "list", "iter", "query")
+        for state in ("missing", "v11")
+    ],
 )
-def test_rdo_08_explicit_writer_creates_or_migrates(state, tmp_path) -> None:
+def test_rdo_08_explicit_writer_creates_or_migrates(reader, state, tmp_path) -> None:
     path = tmp_path / "transactions.db"
 
     if state == "missing":
-        with pytest.raises(KeyError):
-            load_transaction("nope", str(path), readonly=False)
+        assert not path.exists()
+        if reader == "load":
+            with pytest.raises(KeyError):
+                load_transaction("nope", str(path), readonly=False)
+        elif reader == "list":
+            assert list_transactions(str(path), readonly=False) == []
+        elif reader == "iter":
+            assert list(iter_transactions(str(path), readonly=False)) == []
+        else:
+            page = query_transactions(str(path), readonly=False)
+            assert page.transactions == ()
+            assert page.has_more is False
+            assert page.next_cursor is None
+            assert page.format_version == 1
+        assert path.is_file()
     else:
         transaction_id = create_versioned_db(str(path), 11)
-        loaded = load_transaction(transaction_id, str(path), readonly=False)
-        assert loaded.id == transaction_id
+        if reader == "load":
+            loaded = load_transaction(transaction_id, str(path), readonly=False)
+            assert loaded.id == transaction_id
+            assert loaded.reference == "v1-ref"
+        elif reader == "list":
+            result = list_transactions(str(path), readonly=False)
+            assert len(result) == 1
+            assert result[0].id == transaction_id
+            assert result[0].reference == "v1-ref"
+        elif reader == "iter":
+            result = list(iter_transactions(str(path), readonly=False))
+            assert len(result) == 1
+            assert result[0].id == transaction_id
+            assert result[0].reference == "v1-ref"
+        else:
+            page = query_transactions(str(path), readonly=False)
+            assert len(page.transactions) == 1
+            assert page.transactions[0].id == transaction_id
+            assert page.transactions[0].reference == "v1-ref"
+            assert page.has_more is False
+            assert page.next_cursor is None
+            assert page.format_version == 1
+        assert path.is_file()
 
     assert transaction_version(path) == 12
+
+
+@pytest.mark.parametrize("reader", ["load", "list", "iter"], ids=["RDO-04-load", "RDO-04-list", "RDO-04-iter"])
+def test_rdo_04_reads_beside_held_write_transaction(reader, tmp_path) -> None:
+    path = tmp_path / "transactions.db"
+    committed = [
+        Transaction(reference=f"committed-{index}", definition_identity="tests.readonly/v1")
+        for index in range(2)
+    ]
+    for transaction in committed:
+        save_transaction(transaction, str(path))
+
+    holder = sqlite3.connect(path, isolation_level=None, timeout=1)
+    try:
+        holder.execute("BEGIN IMMEDIATE")
+        holder.execute(
+            "INSERT INTO transactions "
+            "(id, reference, status, retry_count, created_at, created_at_utc, state) "
+            "VALUES ('held', 'held', 'pending', 0, '', '', '{}')"
+        )
+
+        started = time.monotonic()
+        if reader == "load":
+            result = [load_transaction(transaction.id, str(path)) for transaction in committed]
+        elif reader == "list":
+            result = list_transactions(str(path))
+        else:
+            result = list(iter_transactions(str(path)))
+        elapsed = time.monotonic() - started
+
+        holder.execute("COMMIT")
+    finally:
+        holder.close()
+
+    assert elapsed < 1
+    assert len(result) == len(committed)
+    assert {transaction.id for transaction in result} == {transaction.id for transaction in committed}
+    assert {transaction.reference for transaction in result} == {
+        transaction.reference for transaction in committed
+    }
+    assert "held" not in {transaction.id for transaction in result}
+    refreshed = list_transactions(str(path))
+    assert "held" in {transaction.id for transaction in refreshed}
+    assert len(refreshed) == len(committed) + 1
+
+
+def test_rdo_11_readonly_signature() -> None:
+    for function in (
+        load_transaction,
+        list_transactions,
+        iter_transactions,
+        query_transactions,
+    ):
+        signature = inspect.signature(function)
+        assert "readonly" in signature.parameters
+        parameter = signature.parameters["readonly"]
+        assert parameter.kind is inspect.Parameter.KEYWORD_ONLY
+        assert parameter.default is True
+        assert parameter.annotation in (bool, "bool")
+
+
+@pytest.mark.parametrize(
+    ("reader", "value"),
+    [
+        pytest.param(reader, value, id=f"RDO-10-{reader}-{value}")
+        for reader in ("load", "list", "iter", "query")
+        for value in (None, 0, 1, "yes")
+    ],
+)
+def test_rdo_10_non_bool_readonly_refused_before_io(reader, value, tmp_path) -> None:
+    path = tmp_path / "typo.db"
+    assert not path.exists()
+
+    with pytest.raises(TypeError) as excinfo:
+        if reader == "load":
+            load_transaction("nope", str(path), readonly=value)
+        elif reader == "list":
+            list_transactions(str(path), readonly=value)
+        elif reader == "iter":
+            iterator = iter_transactions(str(path), readonly=value)
+            assert not path.exists()
+            list(iterator)
+        else:
+            query_transactions(str(path), readonly=value)
+
+    assert str(excinfo.value).startswith("readonly expected bool")
+    assert type(value).__name__ in str(excinfo.value)
+    assert repr(value) in str(excinfo.value)
+    assert not path.exists()
+    assert list(tmp_path.iterdir()) == []
 
 
 class _NoopStep(Step):
