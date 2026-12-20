@@ -11,7 +11,11 @@ from pathlib import Path
 from xml.sax.saxutils import escape
 
 # Files this module provides. Later slices extend this tuple.
-RECIPE_FILES: tuple[str, ...] = ("run-scheduled.cmd", "rpacore-scheduled.xml")
+RECIPE_FILES: tuple[str, ...] = (
+    "run-scheduled.cmd",
+    "rpacore-scheduled.xml",
+    "worker.py",
+)
 
 _EXAMPLE_PROJECT_PATH = r"C:\Robots\invoices"
 _RPACORE_LINE = r'set "RPACORE=%PROJECT%\.venv\Scripts\rpacore.exe"'
@@ -92,5 +96,9 @@ def materialize(
     task_path = project_dir / "rpacore-scheduled.xml"
     task_path.write_bytes(b"\xff\xfe" + task.encode("utf-16-le"))
     written["rpacore-scheduled.xml"] = task_path
+
+    worker_path = project_dir / "worker.py"
+    worker_path.write_bytes(recipe["worker.py"].encode("utf-8"))
+    written["worker.py"] = worker_path
 
     return written

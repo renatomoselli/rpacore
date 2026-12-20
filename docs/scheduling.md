@@ -137,6 +137,150 @@ another time.
 </Task>
 ```
 
+### Long-running worker
+
+`worker.py` keeps one queue worker running: it processes items as they fall due,
+waits for items added later, and stops after the item in flight when `worker.stop`
+appears in the project directory or it receives `SIGINT`, `SIGTERM` or (on
+Windows) `CTRL_BREAK_EVENT`. It recycles after `--max-duration` seconds so the
+scheduler can start it fresh. Keep it next to `rpacore.toml` and `config.toml`;
+it takes the project directory from its own location. Its exit codes are `0`
+stopped on purpose, `75` recycled after `--max-duration`, and `1` crashed.
+Replace `build_transaction` with the project's own steps.
+
+<!-- recipe: worker.py -->
+
+```python
+"""Run this project's queue until stopped: keep it next to rpacore.toml.
+
+Exit codes: 0 stopped on purpose (worker.stop or a signal), 75 recycled after
+--max-duration (start it again), 1 crashed (an exception escaped main).
+"""
+
+from __future__ import annotations
+
+import argparse
+import logging
+import os
+import signal
+import socket
+import threading
+from pathlib import Path
+
+from rpacore import (
+    Engine,
+    QueueItem,
+    QueueWorkerStopReason,
+    SqliteQueue,
+    Transaction,
+    build_credential_provider,
+    configure_logger,
+    load_config,
+    load_project_manifest,
+    run_queue_worker,
+)
+from steps.greeting import WriteGreeting
+
+PROJECT_DIR = Path(__file__).resolve().parent
+STOP_FILE = PROJECT_DIR / "worker.stop"
+EXIT_STOPPED, EXIT_RECYCLE = 0, 75
+
+
+def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
+    parser = argparse.ArgumentParser(description="Run this project's queue worker.")
+    parser.add_argument(
+        "--max-duration",
+        type=float,
+        default=82800.0,
+        help="recycle after this many seconds (default: 82800, 23 hours)",
+    )
+    parser.add_argument(
+        "--worker-id",
+        default=f"{socket.gethostname()}-worker",
+        help="worker identifier recorded on every claim",
+    )
+    return parser.parse_args(argv)
+
+
+def _watch_stop_file(stop: threading.Event, log: logging.Logger) -> None:
+    while not stop.wait(2.0):
+        if STOP_FILE.exists():
+            stop.set()
+            log.info("stop file found, stopping after the current item: %s", STOP_FILE)
+
+
+def build_transaction(item: QueueItem) -> Transaction:
+    # Replace this with the project's own steps.
+    return Transaction(
+        reference=item.reference,
+        definition_identity="scheduled-worker/v1",
+        steps=[
+            WriteGreeting(
+                name="write_greeting",
+                execution_order=1,
+                arguments={
+                    "name": item.reference,
+                    "output_path": str(PROJECT_DIR / "out" / f"{item.id}.txt"),
+                },
+            ),
+        ],
+    )
+
+
+def main(argv: list[str] | None = None) -> int:
+    args = parse_args(argv)
+    os.chdir(PROJECT_DIR)
+    config = load_config(PROJECT_DIR / "config.toml")
+    log_level = str(config["log_level"])
+    log = configure_logger(
+        level="DEBUG" if log_level == "NOTSET" else log_level,
+        fmt=str(config["log_format"]),
+    )
+    if STOP_FILE.exists():
+        log.warning("stop file present, not starting: %s", STOP_FILE)
+        return EXIT_STOPPED
+
+    (PROJECT_DIR / "out").mkdir(exist_ok=True)
+    stop = threading.Event()
+    for name in ("SIGINT", "SIGTERM", "SIGBREAK"):
+        number = getattr(signal, name, None)
+        if number is not None:
+            signal.signal(number, lambda signum, frame: stop.set())
+    threading.Thread(target=_watch_stop_file, args=(stop, log), daemon=True).start()
+
+    manifest = load_project_manifest(PROJECT_DIR)
+    credentials = build_credential_provider(str(config["credential_provider"]))
+    engine = Engine(
+        max_retries=int(config["max_retries"]),
+        retry_delay=float(config["retry_delay"]),
+        retry_backoff=float(config["retry_backoff"]),
+        screenshot_dir=str(config["screenshot_dir"]),
+    )
+    summary = run_queue_worker(
+        SqliteQueue(config.get("queue") or {}),
+        engine,
+        build_transaction,
+        config,
+        credentials,
+        worker_id=args.worker_id,
+        stop_event=stop,
+        max_duration=args.max_duration,
+        max_poll_interval=5.0,
+        transaction_db_path=manifest.transaction_db_path,
+    )
+    reason = summary.stop_reason.value if summary.stop_reason is not None else "unknown"
+    log.info("worker stopped: %s", reason)
+    return (
+        EXIT_RECYCLE
+        if summary.stop_reason is QueueWorkerStopReason.MAX_DURATION
+        else EXIT_STOPPED
+    )
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())
+```
+
 ### Register and check a task
 
 Save the XML as UTF-16 LE with a BOM, or as plain ASCII with no encoding
