@@ -7,6 +7,7 @@ from dataclasses import dataclass
 from difflib import get_close_matches
 from pathlib import Path
 
+from rpacore._config_env import StaticCredentials
 from rpacore._doctor_check import NOT_APPLICABLE, PASS, WARNING, DoctorCheck, input_failure
 from rpacore._notify_transport import is_cleartext_remote_url
 from rpacore.config import _DEFAULTS, _load_config
@@ -61,13 +62,6 @@ def _typo_advisories(source: dict[str, object]) -> list[_TypoAdvisory]:
     ]
 
 
-class _StaticCredentials:
-    """Stand-in provider for static checks: doctor reads no credential."""
-
-    def get(self, name: str) -> str:
-        raise AssertionError("notifier constructors must not read a credential")
-
-
 def _notification_sections(source: dict[str, object]) -> dict[str, object]:
     notification = source.get("notification")
     return notification if isinstance(notification, dict) else {}
@@ -96,7 +90,7 @@ def _invalid_sections(source: dict[str, object]) -> list[str]:
             continue
         try:
             # The constructors open no connection and read no credential.
-            notifier_class(source, _StaticCredentials())
+            notifier_class(source, StaticCredentials())
         except (TypeError, ValueError):
             # The message is dropped on purpose: it can hold a configured value.
             invalid.append(f"notification.{name}")

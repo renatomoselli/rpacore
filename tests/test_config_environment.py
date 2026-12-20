@@ -1,9 +1,10 @@
-"""Tests for RPACORE__ environment overrides (S1)."""
+"""Tests for RPACORE__ environment overrides."""
 
 from __future__ import annotations
 
 import inspect
 import math
+import socket
 import tomllib
 import traceback
 from collections.abc import Callable, Mapping
@@ -14,12 +15,16 @@ import pytest
 from rpacore._config_env import (
     SETTINGS,
     OverrideTypeError,
+    StaticCredentials,
     apply_overrides,
     read_overrides,
     variable_name,
 )
 from rpacore._doctor_config import _CONTEXT_KEYS
 from rpacore.config import _load_config, load_config
+from rpacore.credentials import EnvCredentialProvider
+from rpacore.notify import EmailNotifier, WebhookNotifier, build_notifiers
+from rpacore.queue import SqliteQueue
 
 MARKER = "secret-7f3a"
 INVALID_TOML = "this is not TOML [\n"
@@ -714,3 +719,240 @@ def test_env_14_missing_section_created_and_non_table_refused(
     tmp_path: Path, case: str
 ) -> None:
     _ENV_14_CASES[case](tmp_path)
+
+
+# ENV-13
+
+
+def _fail_socket(*args: object, **kwargs: object) -> None:
+    raise AssertionError("validation must not open a socket")
+
+
+def _fail_credential(self: StaticCredentials, name: str) -> str:
+    raise AssertionError("validation must not read a credential")
+
+
+def _no_io(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr(socket, "socket", _fail_socket)
+    monkeypatch.setattr(StaticCredentials, "get", _fail_credential)
+
+
+def _file_section_error(config: dict[str, object], setting: str) -> TypeError | ValueError:
+    from rpacore.queue import queue_settings
+
+    try:
+        if setting.startswith("queue."):
+            queue = config["queue"]
+            assert isinstance(queue, dict)
+            queue_settings(queue)
+        elif setting.startswith("notification.email."):
+            EmailNotifier(config, StaticCredentials())
+        else:
+            WebhookNotifier(config, StaticCredentials())
+    except (TypeError, ValueError) as exc:
+        return exc
+    raise AssertionError("the file value was accepted")
+
+
+_EMAIL_FILE = (
+    "[notification.email]\n"
+    'host = "smtp.example.com"\n'
+    'from_addr = "rpacore@example.com"\n'
+    'to_addrs = "admin@example.com"\n'
+)
+
+
+@pytest.mark.parametrize(
+    ("setting", "raw", "file_text", "marker"),
+    [
+        pytest.param(
+            "queue.lease_timeout",
+            "0",
+            '[queue]\ndb_path = "queue.db"\nlease_timeout = 0\n',
+            None,
+            id="ENV-13-lease-timeout",
+        ),
+        pytest.param(
+            "queue.retry_delay",
+            "90000",
+            '[queue]\ndb_path = "queue.db"\nretry_delay = 90000\n',
+            "90000",
+            id="ENV-13-retry-delay",
+        ),
+        pytest.param(
+            "notification.email.security",
+            "none",
+            _EMAIL_FILE + 'security = "none"\n',
+            "none",
+            id="ENV-13-security-none",
+        ),
+        pytest.param(
+            "notification.webhook.url",
+            f"ftp://{MARKER}.example/x",
+            f'[notification.webhook]\nurl = "ftp://{MARKER}.example/x"\n',
+            MARKER,
+            id="ENV-13-webhook-url",
+        ),
+        pytest.param(
+            "notification.email.username",
+            f"sécret-{MARKER}",
+            _EMAIL_FILE + f'username = "sécret-{MARKER}"\n',
+            f"sécret-{MARKER}",
+            id="ENV-13-username",
+        ),
+        pytest.param(
+            "notification.email.to_addrs",
+            " , ",
+            '[notification.email]\nhost = "smtp.example.com"\n'
+            'from_addr = "rpacore@example.com"\nto_addrs = " , "\n',
+            " , ",
+            id="ENV-13-to-addrs",
+        ),
+    ],
+)
+def test_env_13_section_override_fails_like_consumer_without_value(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    setting: str,
+    raw: str,
+    file_text: str,
+    marker: str | None,
+) -> None:
+    _no_io(monkeypatch)
+    file_config = load_config(_write(tmp_path / "file.toml", file_text), environ={})
+    file_exc = _file_section_error(file_config, setting)
+
+    override_path = _write(tmp_path / "override.toml", _BASELINE_CONFIG)
+    with pytest.raises((TypeError, ValueError)) as excinfo:
+        load_config(override_path, environ={variable_name(setting): raw})
+
+    exc = excinfo.value
+    assert isinstance(exc, _base_exception(file_exc))
+    assert variable_name(setting) in str(exc)
+    if "; got " in str(file_exc):
+        rule = str(file_exc).split("; got ")[0]
+        expected_rule = rule
+        if SETTINGS[setting] in ("text", "path") and raw.strip():
+            expected_rule = rule.replace(raw, "<value not shown>")
+        assert expected_rule in str(exc)
+    assert "value=" not in str(exc)
+    if marker is not None:
+        assert marker not in str(exc)
+        assert marker not in _formatted(exc)
+    assert not (tmp_path / "queue.db").exists()
+
+
+# One refused value per setting whose consumer can refuse one; None means no
+# parsed value is refused (the type is accepted as-is). The marker is the
+# distinctive part asserted absent, or None when the rule itself names it.
+_REFUSED_VALUES: Mapping[str, tuple[str, str | None] | None] = {
+    "max_retries": ("-1", "-1"),
+    "retry_delay": ("-1", "-1"),
+    "retry_backoff": ("0.5", "0.5"),
+    "log_level": ("LOUD-secret-7f3a", "LOUD-secret-7f3a"),
+    "log_format": ("xml-secret-7f3a", "xml-secret-7f3a"),
+    "transaction_db_path": (":memory:", None),
+    "screenshot_dir": (" ", None),
+    "credential_provider": ("vault-secret-7f3a", "vault-secret-7f3a"),
+    "queue.db_path": (" ", None),
+    "queue.lease_timeout": ("-1", "-1"),
+    "queue.max_retries": ("-1", "-1"),
+    "queue.retry_delay": ("90000", "90000"),
+    "queue.retry_backoff": ("0.5", "0.5"),
+    "notification.email.host": None,
+    "notification.email.port": None,
+    "notification.email.from_addr": ("", None),
+    "notification.email.to_addrs": (" , ", " , "),
+    "notification.email.timeout": ("-1", "-1"),
+    "notification.email.attach_screenshots": None,
+    "notification.email.security": ("bogus-secret-7f3a", "bogus-secret-7f3a"),
+    "notification.email.auth": None,
+    "notification.email.username": ("sécret-7f3a", "sécret-7f3a"),
+    "notification.email.notify_on": ("sometimes-secret-7f3a", "sometimes-secret-7f3a"),
+    "notification.email.summary": None,
+    "notification.email.summary_interval": ("-1", "-1"),
+    "notification.email.summary_every_items": ("0", None),
+    "notification.webhook.url": ("ftp://secret-7f3a.example/x", "secret-7f3a"),
+    "notification.webhook.timeout": ("-1", "-1"),
+    "notification.webhook.include_transaction": None,
+    "notification.webhook.include_report": None,
+    "notification.webhook.notify_on": ("sometimes-secret-7f3a", "sometimes-secret-7f3a"),
+    "notification.webhook.summary": None,
+    "notification.webhook.summary_interval": ("-1", "-1"),
+    "notification.webhook.summary_every_items": ("0", None),
+}
+
+
+@pytest.mark.parametrize("setting", _ALLOWED_SETTINGS, ids=lambda s: f"ENV-13-{s}")
+def test_env_13_no_refused_value_is_ever_shown(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, setting: str
+) -> None:
+    _no_io(monkeypatch)
+    path = _write(tmp_path / "config.toml", _BASELINE_CONFIG)
+    refused = _REFUSED_VALUES[setting]
+    if refused is None:
+        load_config(path, environ={variable_name(setting): _SAMPLES[setting]})
+        return
+    raw, marker = refused
+
+    with pytest.raises((TypeError, ValueError)) as excinfo:
+        load_config(path, environ={variable_name(setting): raw})
+
+    exc = excinfo.value
+    assert variable_name(setting) in str(exc)
+    assert "value=" not in str(exc)
+    if marker is not None:
+        assert marker not in str(exc)
+        assert marker not in _formatted(exc)
+
+
+# ENV-16
+
+
+@pytest.mark.parametrize(
+    "case", ["ENV-16-queue", "ENV-16-email", "ENV-16-webhook"]
+)
+def test_env_16_consumers_use_overrides(tmp_path: Path, case: str) -> None:
+    if case == "ENV-16-queue":
+        path = _write(
+            tmp_path / "config.toml",
+            '[queue]\ndb_path = "queue.db"\nlease_timeout = 30\n'
+            "max_retries = 3\nretry_delay = 1\nretry_backoff = 2\n",
+        )
+        config = load_config(
+            path,
+            environ={
+                "RPACORE__QUEUE__LEASE_TIMEOUT": "60",
+                "RPACORE__QUEUE__RETRY_DELAY": "0.5",
+            },
+        )
+        queue = SqliteQueue(config["queue"])
+        assert queue.lease_timeout == 60
+        assert queue.retry_delay == 0.5
+    elif case == "ENV-16-email":
+        path = _write(tmp_path / "config.toml", _EMAIL_FILE)
+        config = load_config(
+            path,
+            environ={
+                "RPACORE__NOTIFICATION__EMAIL__HOST": "smtp-7f3a.example",
+                "RPACORE__NOTIFICATION__EMAIL__PORT": "2525",
+            },
+        )
+        (notifier,) = build_notifiers(config, EnvCredentialProvider())
+        assert isinstance(notifier, EmailNotifier)
+        assert notifier.host == "smtp-7f3a.example"
+        assert notifier.port == 2525
+    else:
+        path = _write(
+            tmp_path / "config.toml",
+            '[notification.webhook]\nurl = "https://hooks.example.com/base"\n',
+        )
+        config = load_config(
+            path,
+            environ={
+                "RPACORE__NOTIFICATION__WEBHOOK__URL": "https://hooks-7f3a.example/x"
+            },
+        )
+        (notifier,) = build_notifiers(config, EnvCredentialProvider())
+        assert isinstance(notifier, WebhookNotifier)
+        assert notifier.url == "https://hooks-7f3a.example/x"

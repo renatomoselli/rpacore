@@ -16,6 +16,7 @@ from rpacore._config_env import (
     read_overrides,
     redacted,
     resolve_path_value,
+    validate_touched_sections,
 )
 from rpacore._validation import type_error, value_error
 from rpacore._sqlite import validate_durable_sqlite_path
@@ -197,6 +198,7 @@ def _load_config(
         raise redacted(exc, root_overrides) from None
     if base_dir is not None:
         _resolve_config_paths(config, base_dir=base_dir)
+    validate_touched_sections(config, overrides)
     return _LoadedConfig(
         config=config,
         source=source,

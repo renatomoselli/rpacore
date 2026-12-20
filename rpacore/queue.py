@@ -11,7 +11,7 @@ from contextlib import contextmanager
 from dataclasses import dataclass, field
 from datetime import datetime, timezone
 from enum import StrEnum
-from typing import Iterable, Protocol, runtime_checkable
+from typing import Iterable, NamedTuple, Protocol, runtime_checkable
 
 from rpacore._clock import _Clock, _SYSTEM_CLOCK
 from rpacore._json_state import JsonStateError, validate_json_object
@@ -679,6 +679,44 @@ def _record_poison_event(
     )
 
 
+class QueueSettings(NamedTuple):
+    db_path: str
+    lease_timeout: int
+    max_retries: int
+    retry_delay: float
+    retry_backoff: float
+
+
+def queue_settings(cfg: dict[str, object]) -> QueueSettings:
+    """Validate one [queue] section without opening storage."""
+    validation_config = {f"queue.{key}": value for key, value in cfg.items()}
+    db_path = optional_config(
+        validation_config,
+        "queue.db_path",
+        str,
+        _DEFAULT_DB_PATH,
+    )
+    lease_timeout = optional_config(
+        validation_config,
+        "queue.lease_timeout",
+        int,
+        _DEFAULT_LEASE_TIMEOUT,
+    )
+    max_retries = optional_config(
+        validation_config,
+        "queue.max_retries",
+        int,
+        _DEFAULT_MAX_RETRIES,
+    )
+    if lease_timeout <= 0:
+        raise value_error("queue.lease_timeout", "int > 0", lease_timeout)
+    if max_retries < 0:
+        raise value_error("queue.max_retries", "int >= 0", max_retries)
+    retry_delay, retry_backoff = retry_policy(cfg)
+    validate_durable_sqlite_path(db_path, field="queue.db_path")
+    return QueueSettings(db_path, lease_timeout, max_retries, retry_delay, retry_backoff)
+
+
 class SqliteQueue:
     """Priority-ordered work queue backed by SQLite.
 
@@ -702,38 +740,13 @@ class SqliteQueue:
 
     def __init__(self, config: dict[str, object] | None = None) -> None:
         cfg: dict[str, object] = config or {}
+        settings = queue_settings(cfg)
 
-        validation_config = {f"queue.{key}": value for key, value in cfg.items()}
-        db_path = optional_config(
-            validation_config,
-            "queue.db_path",
-            str,
-            _DEFAULT_DB_PATH,
-        )
-        lease_timeout = optional_config(
-            validation_config,
-            "queue.lease_timeout",
-            int,
-            _DEFAULT_LEASE_TIMEOUT,
-        )
-        max_retries = optional_config(
-            validation_config,
-            "queue.max_retries",
-            int,
-            _DEFAULT_MAX_RETRIES,
-        )
-        if lease_timeout <= 0:
-            raise value_error("queue.lease_timeout", "int > 0", lease_timeout)
-        if max_retries < 0:
-            raise value_error("queue.max_retries", "int >= 0", max_retries)
-        retry_delay, retry_backoff = retry_policy(cfg)
-        validate_durable_sqlite_path(db_path, field="queue.db_path")
-
-        self.db_path: str = db_path
-        self.lease_timeout: int = lease_timeout
-        self.max_retries: int = max_retries
-        self.retry_delay: float = retry_delay
-        self.retry_backoff: float = retry_backoff
+        self.db_path: str = settings.db_path
+        self.lease_timeout: int = settings.lease_timeout
+        self.max_retries: int = settings.max_retries
+        self.retry_delay: float = settings.retry_delay
+        self.retry_backoff: float = settings.retry_backoff
         self._clock: _Clock = _SYSTEM_CLOCK
 
         # The constructor is the only queue entry point that retries: it
@@ -741,7 +754,7 @@ class SqliteQueue:
         # resolved only if a retry happens, so a construction that never
         # waits leaves the application's logging configuration untouched.
         _run_preparation_with_retries(
-            lambda: _prepare_queue_database(db_path, clock=self._clock),
+            lambda: _prepare_queue_database(self.db_path, clock=self._clock),
             max_attempts=_PREPARE_ATTEMPTS,
             delay_seconds=_PREPARE_RETRY_DELAY_SECONDS,
             clock=self._clock,

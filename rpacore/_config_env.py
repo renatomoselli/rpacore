@@ -213,3 +213,52 @@ def redacted(
         prefix = f"with environment overrides {', '.join(variables)}: "
     error_type = OverrideTypeError if isinstance(exc, TypeError) else OverrideValueError
     return error_type(f"{prefix}{message}; the value is not shown", variables)
+
+
+class StaticCredentials:
+    """Stand-in provider for static checks: validation reads no credential."""
+
+    def get(self, name: str) -> str:
+        raise AssertionError("notifier constructors must not read a credential")
+
+
+def _scope_overrides(
+    overrides: tuple[Override, ...], scope: str
+) -> tuple[Override, ...]:
+    return tuple(
+        override for override in overrides if override.setting.startswith(f"{scope}.")
+    )
+
+
+def validate_touched_sections(
+    config: dict[str, object], overrides: tuple[Override, ...]
+) -> None:
+    """Check each overridden section whole with the rules its consumer applies."""
+    if not overrides:
+        return
+    # Imported here so importing rpacore.config stays light.
+    from rpacore.notify import EmailNotifier, WebhookNotifier
+    from rpacore.queue import queue_settings
+
+    queue_overrides = _scope_overrides(overrides, "queue")
+    if queue_overrides:
+        queue = config.get("queue")
+        assert isinstance(queue, dict)
+        try:
+            queue_settings(queue)
+        except (TypeError, ValueError) as exc:
+            raise redacted(exc, queue_overrides) from None
+
+    email_overrides = _scope_overrides(overrides, "notification.email")
+    if email_overrides:
+        try:
+            EmailNotifier(config, StaticCredentials())
+        except (TypeError, ValueError) as exc:
+            raise redacted(exc, email_overrides) from None
+
+    webhook_overrides = _scope_overrides(overrides, "notification.webhook")
+    if webhook_overrides:
+        try:
+            WebhookNotifier(config, StaticCredentials())
+        except (TypeError, ValueError) as exc:
+            raise redacted(exc, webhook_overrides) from None
