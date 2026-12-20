@@ -1,0 +1,322 @@
+"""The scheduling recipe page, its extractor, and the scheduled wrapper."""
+
+from __future__ import annotations
+
+import os
+import subprocess
+import sys
+import xml.etree.ElementTree as ET
+from collections.abc import Iterator
+from pathlib import Path
+
+import pytest
+
+from rpacore.cli import main as cli_main
+from scripts.scheduling_recipe import RECIPE_FILES, extract_recipe, materialize
+
+REPO_ROOT = Path(__file__).resolve().parents[1]
+PAGE = REPO_ROOT / "docs" / "scheduling.md"
+TASK_NS = {"t": "http://schemas.microsoft.com/windows/2004/02/mit/task"}
+WINDOWS_ONLY = pytest.mark.skipif(os.name != "nt", reason="runs the .cmd wrapper on Windows")
+
+
+@pytest.fixture(autouse=True)
+def scheduling_workspace(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Iterator[None]:
+    """TST-01: every test runs in its own directory and leaves no root database."""
+
+    def stray_databases() -> list[str]:
+        return [name for name in ("rpacore.db", "queue.db") if (REPO_ROOT / name).exists()]
+
+    assert stray_databases() == []
+    monkeypatch.chdir(tmp_path)
+    yield
+    assert stray_databases() == []
+
+
+def _page_text() -> str:
+    return PAGE.read_text(encoding="utf-8")
+
+
+def _section(markdown: str, heading: str) -> str:
+    start = markdown.index(heading) + len(heading)
+    rest = markdown[start:]
+    end = rest.find("\n## ")
+    return rest if end == -1 else rest[:end]
+
+
+def _cli_env() -> dict[str, str]:
+    env = os.environ.copy()
+    existing = env.get("PYTHONPATH")
+    env["PYTHONPATH"] = str(REPO_ROOT) if not existing else str(REPO_ROOT) + os.pathsep + existing
+    return env
+
+
+def _write_rpacore_shim(directory: Path) -> Path:
+    """Stand in for the installed ``rpacore.exe`` the wrapper would call."""
+    shim = directory / "rpacore.cmd"
+    shim.write_bytes(
+        ("\r\n".join(("@echo off", f'"{sys.executable}" -m rpacore.cli %*')) + "\r\n").encode("ascii")
+    )
+    return shim
+
+
+def _init_project(parent: Path) -> Path:
+    project = parent / "demo"
+    assert cli_main(["init", str(project)]) == 0
+    return project
+
+
+def _run_wrapper(project: Path) -> subprocess.CompletedProcess[str]:
+    return subprocess.run(
+        ["cmd", "/c", str(project / "run-scheduled.cmd")],
+        cwd=project,
+        env=_cli_env(),
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+
+
+@pytest.mark.parametrize(
+    "case",
+    ["page-title", "intro", "readme-entry"],
+    ids=["DOC-01-page-title", "DOC-01-intro", "DOC-01-readme-entry"],
+)
+def test_doc_01_page_is_indexed(case: str) -> None:
+    text = _page_text()
+    if case == "page-title":
+        assert text.startswith("# Running on a Schedule\n")
+    elif case == "intro":
+        intro = " ".join(text.split("\n## ", 1)[0].split())
+        assert "no built-in scheduler" in intro
+        assert "operating system's scheduler" in intro
+    else:
+        index = (REPO_ROOT / "docs" / "README.md").read_text(encoding="utf-8")
+        assert "[Running on a Schedule](scheduling.md)" in index
+
+
+@pytest.mark.parametrize(
+    "phrase",
+    [
+        "`rpacore run` finds `rpacore.toml` from the working directory",
+        "must start it in the project directory",
+        "`schtasks /Create` has no option that sets that directory",
+    ],
+    ids=[
+        "WIN-02-working-directory",
+        "WIN-02-project-directory",
+        "WIN-02-schtasks-no-directory",
+    ],
+)
+def test_win_02_scheduler_requirements(phrase: str) -> None:
+    section = " ".join(_section(_page_text(), "## What every scheduler must provide").split())
+
+    assert phrase in section
+
+
+@pytest.mark.parametrize(
+    "case",
+    ["no-declaration", "single-instance", "battery", "time-limit", "start-when-available", "logon", "action"],
+    ids=[
+        "WIN-06-no-encoding-declaration",
+        "WIN-06-ignore-new",
+        "WIN-06-battery",
+        "WIN-06-time-limit",
+        "WIN-06-start-when-available",
+        "WIN-06-logon",
+        "WIN-06-action",
+    ],
+)
+def test_win_06_scheduled_task_xml(case: str) -> None:
+    xml_text = extract_recipe(_page_text())["rpacore-scheduled.xml"]
+    if case == "no-declaration":
+        assert not xml_text.lstrip().startswith("<?xml")
+        return
+
+    root = ET.fromstring(xml_text)
+    settings = root.find("t:Settings", TASK_NS)
+    assert settings is not None
+    if case == "single-instance":
+        assert settings.findtext("t:MultipleInstancesPolicy", namespaces=TASK_NS) == "IgnoreNew"
+    elif case == "battery":
+        assert settings.findtext("t:DisallowStartIfOnBatteries", namespaces=TASK_NS) == "false"
+        assert settings.findtext("t:StopIfGoingOnBatteries", namespaces=TASK_NS) == "false"
+    elif case == "time-limit":
+        assert settings.findtext("t:ExecutionTimeLimit", namespaces=TASK_NS) == "PT2H"
+    elif case == "start-when-available":
+        assert settings.findtext("t:StartWhenAvailable", namespaces=TASK_NS) == "true"
+    elif case == "logon":
+        principal = root.find("t:Principals/t:Principal", TASK_NS)
+        assert principal is not None
+        assert principal.findtext("t:LogonType", namespaces=TASK_NS) == "InteractiveToken"
+        assert principal.find("t:UserId", TASK_NS) is None
+    else:
+        action = root.find("t:Actions/t:Exec", TASK_NS)
+        assert action is not None
+        assert action.findtext("t:Command", namespaces=TASK_NS) == "cmd.exe"
+        assert action.findtext("t:Arguments", namespaces=TASK_NS) == '/c call "C:\\Robots\\invoices\\run-scheduled.cmd"'
+        assert action.findtext("t:WorkingDirectory", namespaces=TASK_NS) == r"C:\Robots\invoices"
+
+
+@pytest.mark.parametrize(
+    "case,expected",
+    [
+        ("success", 0),
+        ("returns-7", 7),
+        ("raises", 1),
+        ("invalid-manifest", 2),
+    ],
+    ids=["WIN-03-success", "WIN-03-returns-7", "WIN-03-raises", "WIN-03-invalid-manifest"],
+)
+@WINDOWS_ONLY
+def test_win_03_wrapper_exit_code(tmp_path: Path, case: str, expected: int) -> None:
+    project = _init_project(tmp_path)
+    if case == "returns-7":
+        with (project / "main.py").open("a", encoding="utf-8") as handle:
+            handle.write("\n\ndef main() -> int:\n    return 7\n")
+    elif case == "raises":
+        with (project / "main.py").open("a", encoding="utf-8") as handle:
+            handle.write("\n\ndef main() -> int:\n    raise RuntimeError('scheduled run failure')\n")
+    elif case == "invalid-manifest":
+        (project / "rpacore.toml").write_text("[project\nentrypoint =", encoding="utf-8")
+    materialize(
+        extract_recipe(_page_text()),
+        project_dir=project,
+        rpacore_exe=_write_rpacore_shim(tmp_path),
+    )
+
+    result = _run_wrapper(project)
+
+    assert result.returncode == expected, result.stdout + result.stderr
+
+
+@WINDOWS_ONLY
+@pytest.mark.parametrize("case", ["space-in-path"], ids=["WIN-03-space-in-path"])
+def test_win_03_wrapper_in_project_with_space(tmp_path: Path, case: str) -> None:
+    project = _init_project(tmp_path / "my project")
+    materialize(
+        extract_recipe(_page_text()),
+        project_dir=project,
+        rpacore_exe=_write_rpacore_shim(tmp_path),
+    )
+
+    result = _run_wrapper(project)
+
+    assert result.returncode == 0, result.stdout + result.stderr
+
+
+@WINDOWS_ONLY
+@pytest.mark.parametrize("case", ["no-manifest"], ids=["WIN-12-no-manifest"])
+def test_win_12_wrapper_without_manifest(tmp_path: Path, case: str) -> None:
+    lonely = tmp_path / "lonely"
+    materialize(
+        extract_recipe(_page_text()),
+        project_dir=lonely,
+        rpacore_exe=_write_rpacore_shim(tmp_path),
+    )
+
+    result = _run_wrapper(lonely)
+
+    assert result.returncode == 10
+    assert not (lonely / "rpacore.db").exists()
+    assert not (lonely / "logs").exists()
+
+
+@pytest.mark.parametrize("case", ["cwd-is-tmp-path"], ids=["TST-01-cwd-is-tmp-path"])
+def test_tst_01_runs_in_tmp_path(case: str, tmp_path: Path) -> None:
+    assert case == "cwd-is-tmp-path"
+    assert Path.cwd() == tmp_path
+
+
+def test_page_holds_every_recipe_file() -> None:
+    assert set(extract_recipe(_page_text())) == set(RECIPE_FILES)
+
+
+@pytest.mark.parametrize(
+    "markdown,message",
+    [
+        (
+            "<!-- recipe: run-scheduled.cmd -->\n```\na\n```\n"
+            "<!-- recipe: run-scheduled.cmd -->\n```\nb\n```\n",
+            "duplicate recipe block",
+        ),
+        ("<!-- recipe: run-scheduled.cmd -->\nplain text\n", "without a fenced block"),
+        ("<!-- recipe: run-scheduled.cmd -->\n```\na\n", "unterminated fenced block"),
+        ("<!-- recipe: run-scheduled.cmd -->\n```\na\n```\n", "missing recipe blocks"),
+    ],
+    ids=["duplicate", "marker-without-block", "unterminated", "missing-name"],
+)
+def test_extract_recipe_refuses(markdown: str, message: str) -> None:
+    with pytest.raises(ValueError, match=message):
+        extract_recipe(markdown)
+
+
+def test_materialize_writes_ascii_crlf_wrapper(tmp_path: Path) -> None:
+    shim = tmp_path / "bin" / "rpacore.exe"
+    written = materialize(
+        extract_recipe(_page_text()), project_dir=tmp_path / "project", rpacore_exe=shim
+    )
+
+    data = written["run-scheduled.cmd"].read_bytes()
+
+    data.decode("ascii")
+    assert data.count(b"\r\n") == data.count(b"\n")
+    assert str(shim).encode("ascii") in data
+    assert rb"%PROJECT%\.venv\Scripts\rpacore.exe" not in data
+
+
+def test_materialize_writes_utf16_xml_with_bom(tmp_path: Path) -> None:
+    project = tmp_path / "project"
+    written = materialize(
+        extract_recipe(_page_text()), project_dir=project, rpacore_exe=tmp_path / "rpacore.exe"
+    )
+
+    data = written["rpacore-scheduled.xml"].read_bytes()
+    text = data.decode("utf-16")
+
+    assert data.startswith(b"\xff\xfe")
+    assert r"C:\Robots\invoices" not in text
+    action = ET.fromstring(text).find("t:Actions/t:Exec", TASK_NS)
+    assert action is not None
+    assert action.findtext("t:WorkingDirectory", namespaces=TASK_NS) == str(project)
+    assert action.findtext("t:Arguments", namespaces=TASK_NS) == f'/c call "{project}\\run-scheduled.cmd"'
+
+
+def test_materialize_escapes_xml_special_characters(tmp_path: Path) -> None:
+    project = tmp_path / "a&b"
+    written = materialize(
+        extract_recipe(_page_text()), project_dir=project, rpacore_exe=tmp_path / "rpacore.exe"
+    )
+
+    action = ET.parse(written["rpacore-scheduled.xml"]).find("t:Actions/t:Exec", TASK_NS)
+
+    assert action is not None
+    assert action.findtext("t:WorkingDirectory", namespaces=TASK_NS) == str(project)
+    assert action.findtext("t:Arguments", namespaces=TASK_NS) == f'/c call "{project}\\run-scheduled.cmd"'
+
+
+def test_materialize_refuses_missing_recipe_block(tmp_path: Path) -> None:
+    recipe = extract_recipe(_page_text())
+    del recipe["rpacore-scheduled.xml"]
+
+    with pytest.raises(ValueError, match="missing recipe block"):
+        materialize(recipe, project_dir=tmp_path, rpacore_exe=tmp_path / "rpacore.exe")
+
+
+def test_materialize_refuses_non_ascii_executable(tmp_path: Path) -> None:
+    with pytest.raises(ValueError, match="ASCII"):
+        materialize(
+            extract_recipe(_page_text()),
+            project_dir=tmp_path,
+            rpacore_exe=tmp_path / "\u03a9" / "rpacore.exe",
+        )
+
+
+def test_materialize_refuses_missing_substitution(tmp_path: Path) -> None:
+    recipe = extract_recipe(_page_text())
+    recipe["run-scheduled.cmd"] = recipe["run-scheduled.cmd"].replace(
+        r'set "RPACORE=%PROJECT%\.venv\Scripts\rpacore.exe"', "rem removed"
+    )
+
+    with pytest.raises(ValueError, match="does not contain"):
+        materialize(recipe, project_dir=tmp_path, rpacore_exe=tmp_path / "rpacore.exe")

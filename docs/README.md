@@ -16,6 +16,9 @@ Start here:
 - [CLI Reference](cli.md): `rpacore init`, `run`, `doctor`, `version`, and
   transaction inspection/export, read-only queue inspection, and confirmed
   queue administration commands.
+- [Running on a Schedule](scheduling.md): wrappers, task definitions and
+  services that run `rpacore run` and a queue worker from the operating
+  system's scheduler.
 - [Configuration Reference](config.md): `rpacore.toml`, `config.toml`, path
   resolution, queue settings, notifications, and credentials.
 - [Project Manifest Reference](project-manifest.md): `rpacore.toml` schema and
