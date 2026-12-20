@@ -5,10 +5,9 @@ import binascii
 import hashlib
 import json
 import sqlite3
-import warnings
 from collections.abc import Iterable, Iterator
 from dataclasses import dataclass
-from datetime import date, datetime, time, timezone
+from datetime import datetime, timezone
 from pathlib import Path
 
 from rpacore._json_state import validate_json_object
@@ -214,34 +213,6 @@ def _query_timestamp(value: datetime | None, *, field: str) -> str | None:
     if not _is_aware_timestamp(value):
         raise ValueError(f"{field} must be timezone-aware")
     return value.astimezone(timezone.utc).isoformat()
-
-
-def _since_timestamp(value: object) -> str | None:
-    """Normalize a list/iter ``since`` boundary to a UTC ISO string.
-
-    Naive datetimes and dates are still read as UTC but warn; they become an
-    error in 0.5. Call this directly from the public function: ``stacklevel=3``
-    attributes the warning to that function's caller.
-    """
-    if value is None:
-        return None
-    if isinstance(value, datetime):
-        if _is_aware_timestamp(value):
-            return _query_timestamp(value, field="since")
-        boundary = value.replace(tzinfo=timezone.utc)
-        reading = "without a timezone is read as UTC"
-    elif isinstance(value, date):
-        boundary = datetime.combine(value, time(), tzinfo=timezone.utc)
-        reading = "as a date is read as midnight UTC"
-    else:
-        raise TypeError("since must be datetime or None")
-    warnings.warn(
-        f"since {reading}; pass a timezone-aware datetime. "
-        "This will raise an error in rpacore 0.5.",
-        FutureWarning,
-        stacklevel=3,
-    )
-    return boundary.isoformat()
 
 
 def _transaction_id_query(
@@ -810,8 +781,8 @@ def list_transactions(
         db_path: Path to the SQLite database.
         status:  Only return transactions with this status. Returns all if None.
         since:   Only return transactions created at or after this instant.
-                  Pass a timezone-aware datetime; a naive datetime or a date
-                  is read as UTC with a FutureWarning. Legacy rows stored
+                  Must be a timezone-aware datetime; a naive datetime raises
+                  ValueError and a date raises TypeError. Legacy rows stored
                   without a timezone compare as UTC.
         metadata_filter:
                   Exact-match filter for top-level transaction metadata values.
@@ -824,7 +795,7 @@ def list_transactions(
     load is omitted. Every other load failure propagates.
     """
     readonly = _require_bool_readonly(readonly)
-    normalized_since = _since_timestamp(since)
+    normalized_since = _query_timestamp(since, field="since")
     metadata_json = (
         _metadata_to_storage(metadata_filter, path="metadata_filter")
         if metadata_filter is not None
@@ -869,8 +840,7 @@ def iter_transactions(
     """Yield a fixed matching transaction set, newest first by UTC instant.
 
     Filters and ``readonly`` match :func:`list_transactions`, without its
-    limit; argument errors and the ``since`` warning surface on the first
-    iteration.
+    limit; argument errors surface on the first iteration.
 
     Matching identifiers are snapshotted and the inspection connection is
     closed before the first transaction is yielded. Inserts after iteration
@@ -879,7 +849,7 @@ def iter_transactions(
     load is omitted. Every other load failure propagates.
     """
     readonly = _require_bool_readonly(readonly)
-    normalized_since = _since_timestamp(since)
+    normalized_since = _query_timestamp(since, field="since")
     metadata_json = (
         _metadata_to_storage(metadata_filter, path="metadata_filter")
         if metadata_filter is not None

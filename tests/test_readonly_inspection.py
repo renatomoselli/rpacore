@@ -5,7 +5,8 @@ import inspect
 import logging
 import sqlite3
 import time
-from datetime import datetime, timezone
+import warnings
+from datetime import date, datetime, timedelta, timezone
 from pathlib import Path
 
 import pytest
@@ -937,3 +938,137 @@ def test_rdo_12_internal_calls_pass_readonly() -> None:
     assert len(cli_queries) == 1
     readonly = {keyword.arg: keyword.value for keyword in cli_queries[0].keywords}["readonly"]
     assert isinstance(readonly, ast.Constant) and readonly.value is True
+
+
+@pytest.mark.parametrize(
+    "reader,readonly",
+    [("list", True), ("list", False), ("iter", True), ("iter", False)],
+    ids=[
+        "SINCE-01-list-readonly",
+        "SINCE-01-list-writer",
+        "SINCE-01-iter-readonly",
+        "SINCE-01-iter-writer",
+    ],
+)
+def test_since_01_naive_datetime_refused_before_open(reader, readonly, tmp_path) -> None:
+    path = tmp_path / "transactions.db"
+
+    with pytest.raises(ValueError) as excinfo:
+        if reader == "list":
+            list_transactions(str(path), since=datetime(2026, 1, 1), readonly=readonly)
+        else:
+            list(iter_transactions(str(path), since=datetime(2026, 1, 1), readonly=readonly))
+
+    assert str(excinfo.value) == "since must be timezone-aware"
+    assert type(excinfo.value) is ValueError
+    assert list(tmp_path.iterdir()) == []
+
+
+@pytest.mark.parametrize(
+    "reader,readonly",
+    [("list", True), ("list", False), ("iter", True), ("iter", False)],
+    ids=[
+        "SINCE-02-list",
+        "SINCE-02-list-writer",
+        "SINCE-02-iter",
+        "SINCE-02-iter-writer",
+    ],
+)
+def test_since_02_date_refused_before_open(reader, readonly, tmp_path) -> None:
+    path = tmp_path / "transactions.db"
+
+    with pytest.raises(TypeError) as excinfo:
+        if reader == "list":
+            list_transactions(str(path), since=date(2026, 1, 1), readonly=readonly)
+        else:
+            list(iter_transactions(str(path), since=date(2026, 1, 1), readonly=readonly))
+
+    assert str(excinfo.value) == "since must be datetime or None"
+    assert type(excinfo.value) is TypeError
+    assert list(tmp_path.iterdir()) == []
+
+
+@pytest.mark.parametrize("reader", ["list", "iter"], ids=["SINCE-03-list", "SINCE-03-iter"])
+def test_since_03_aware_since_selects_by_utc(reader, tmp_path) -> None:
+    path = tmp_path / "transactions.db"
+    transaction = Transaction(
+        reference="at-noon",
+        definition_identity="tests.readonly/v1",
+        created_at=datetime(2026, 1, 1, 12, 0, tzinfo=timezone.utc),
+    )
+    save_transaction(transaction, str(path))
+    west = timezone(timedelta(hours=-3))
+
+    def ids(since):
+        if reader == "list":
+            return [t.id for t in list_transactions(str(path), since=since)]
+        return [t.id for t in iter_transactions(str(path), since=since)]
+
+    with warnings.catch_warnings(record=True) as caught:
+        warnings.simplefilter("always")
+        assert ids(datetime(2026, 1, 1, 10, 0, tzinfo=west)) == []
+        assert ids(datetime(2026, 1, 1, 13, 0, tzinfo=timezone.utc)) == []
+        assert ids(datetime(2026, 1, 1, 11, 0, tzinfo=timezone.utc)) == [transaction.id]
+
+    assert [w for w in caught if w.category is FutureWarning] == []
+
+
+@pytest.mark.parametrize(
+    "scenario",
+    ["default-current", "writer-missing", "writer-v11"],
+    ids=["RDO-09-default-current", "RDO-09-writer-missing", "RDO-09-writer-v11"],
+)
+def test_rdo_09_no_future_warning_in_any_mode(scenario, tmp_path) -> None:
+    path = tmp_path / "transactions.db"
+    readonly = scenario == "default-current"
+    transaction = Transaction(reference="row", definition_identity="tests.readonly/v1")
+    template = None
+    if scenario == "default-current":
+        save_transaction(transaction, str(path))
+    elif scenario == "writer-v11":
+        save_transaction(transaction, str(path))
+        _downgrade_to_v11(path)
+        template = path.read_bytes()
+
+    since = datetime(2026, 1, 1, tzinfo=timezone.utc)
+    calls = [
+        ("load", lambda target: load_transaction(transaction.id, target, readonly=readonly)),
+        ("list", lambda target: list_transactions(target, since=since, readonly=readonly)),
+        (
+            "iter",
+            lambda target: list(iter_transactions(target, since=since, readonly=readonly)),
+        ),
+        (
+            "query",
+            lambda target: query_transactions(target, since=since, readonly=readonly),
+        ),
+    ]
+
+    def selected(result):
+        if hasattr(result, "transactions"):
+            return [summary.id for summary in result.transactions]
+        if isinstance(result, list):
+            return [item.id for item in result]
+        return [result.id]
+
+    with warnings.catch_warnings(record=True) as caught:
+        warnings.simplefilter("always")
+        for name, call in calls:
+            if scenario == "writer-missing":
+                target = str(tmp_path / f"missing-{name}.db")
+            elif template is not None:
+                # A fresh v11 file per call: the first writer call migrates its own copy.
+                per_call = tmp_path / f"{name}.db"
+                per_call.write_bytes(template)
+                target = str(per_call)
+            else:
+                target = str(path)
+            if scenario == "writer-missing" and name == "load":
+                with pytest.raises(KeyError):
+                    call(target)
+            elif scenario == "writer-missing":
+                assert selected(call(target)) == []
+            else:
+                assert selected(call(target)) == [transaction.id]
+
+    assert [w for w in caught if w.category is FutureWarning] == []

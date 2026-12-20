@@ -3112,14 +3112,6 @@ def test_invalid_fenced_revision_preserves_databases(tmp_path, shared, revision,
 
 
 class TestSinceFilterUtc:
-    _NAIVE_MESSAGE = (
-        "since without a timezone is read as UTC; pass a timezone-aware datetime. "
-        "This will raise an error in rpacore 0.5."
-    )
-    _DATE_MESSAGE = (
-        "since as a date is read as midnight UTC; pass a timezone-aware datetime. "
-        "This will raise an error in rpacore 0.5."
-    )
     _WEST = timezone(timedelta(hours=-3))
     _EAST = timezone(timedelta(hours=9))
 
@@ -3216,56 +3208,28 @@ class TestSinceFilterUtc:
         ) == [legacy_id]
 
     @pytest.mark.parametrize("reader", ["list", "iter"])
-    def test_naive_since_warns_once_and_compares_as_utc(self, reader, db_path) -> None:
-        self._save(
-            db_path, "before-row", datetime(2026, 1, 1, 11, 59, 59, tzinfo=timezone.utc)
-        )
-        at_id = self._save(
-            db_path, "at-row", datetime(2026, 1, 1, 12, 0, tzinfo=timezone.utc)
-        )
-        expected = self._ids(
-            reader,
-            db_path,
-            since=datetime(2026, 1, 1, 12, 0, tzinfo=timezone.utc),
-        )
-        assert expected == [at_id]
+    def test_naive_since_raises_before_opening_database(self, reader, tmp_path) -> None:
+        fresh_path = tmp_path / "naive.db"
 
-        with warnings.catch_warnings(record=True) as caught:
-            warnings.simplefilter("always")
-            ids = self._ids(reader, db_path, since=datetime(2026, 1, 1, 12, 0))
+        with pytest.raises(ValueError) as exc_info:
+            self._ids(reader, str(fresh_path), since=datetime(2026, 1, 1, 12, 0))
 
-        assert ids == expected
-        assert len(caught) == 1
-        assert caught[0].category is FutureWarning
-        assert str(caught[0].message) == self._NAIVE_MESSAGE
-        assert caught[0].filename == __file__
+        assert type(exc_info.value) is ValueError
+        assert str(exc_info.value) == "since must be timezone-aware"
+        assert not fresh_path.exists()
+        assert list(tmp_path.iterdir()) == []
 
     @pytest.mark.parametrize("reader", ["list", "iter"])
-    def test_date_since_warns_once_and_compares_as_utc_midnight(
-        self, reader, db_path
-    ) -> None:
-        self._save(
-            db_path,
-            "before-row",
-            datetime(2025, 12, 31, 23, 59, 59, 999999, tzinfo=timezone.utc),
-        )
-        at_id = self._save(
-            db_path, "at-row", datetime(2026, 1, 1, 0, 0, tzinfo=timezone.utc)
-        )
-        expected = self._ids(
-            reader, db_path, since=datetime(2026, 1, 1, tzinfo=timezone.utc)
-        )
-        assert expected == [at_id]
+    def test_date_since_raises_before_opening_database(self, reader, tmp_path) -> None:
+        fresh_path = tmp_path / "date.db"
 
-        with warnings.catch_warnings(record=True) as caught:
-            warnings.simplefilter("always")
-            ids = self._ids(reader, db_path, since=date(2026, 1, 1))
+        with pytest.raises(TypeError) as exc_info:
+            self._ids(reader, str(fresh_path), since=date(2026, 1, 1))
 
-        assert ids == expected
-        assert len(caught) == 1
-        assert caught[0].category is FutureWarning
-        assert str(caught[0].message) == self._DATE_MESSAGE
-        assert caught[0].filename == __file__
+        assert type(exc_info.value) is TypeError
+        assert str(exc_info.value) == "since must be datetime or None"
+        assert not fresh_path.exists()
+        assert list(tmp_path.iterdir()) == []
 
     @pytest.mark.parametrize("reader", ["list", "iter"])
     def test_non_datetime_since_raises_before_opening_database(
@@ -3284,7 +3248,7 @@ class TestSinceFilterUtc:
             assert not fresh_path.exists()
 
     @pytest.mark.parametrize("reader", ["list", "iter"])
-    def test_naive_since_warning_visible_to_imported_caller(
+    def test_naive_since_error_visible_to_imported_caller(
         self, reader, tmp_path
     ) -> None:
         if reader == "list":
@@ -3323,8 +3287,9 @@ class TestSinceFilterUtc:
             timeout=60,
         )
 
-        assert result.returncode == 0, result.stderr
-        assert "FutureWarning" in result.stderr
+        assert result.returncode == 1
+        assert "ValueError: since must be timezone-aware" in result.stderr
+        assert "FutureWarning" not in result.stderr
         assert "since_caller.py" in result.stderr
 
     @pytest.mark.parametrize("reader", ["list", "iter"])
@@ -3528,36 +3493,30 @@ class TestSinceFilterUtc:
         ] == ["newest", "tie-a", "tie-b"]
 
     @pytest.mark.parametrize(
-        "since,message",
+        "since,error,message",
         [
-            (datetime(2026, 1, 1, 12, 0), "naive"),
-            (date(2026, 1, 1), "date"),
+            (datetime(2026, 1, 1, 12, 0), ValueError, "since must be timezone-aware"),
+            (date(2026, 1, 1), TypeError, "since must be datetime or None"),
         ],
+        ids=["naive", "date"],
     )
-    def test_iter_since_warning_fires_on_first_advance(self, db_path, since, message) -> None:
+    def test_iter_since_error_fires_on_first_advance(
+        self, db_path, since, error, message
+    ) -> None:
         self._save(
             db_path, "at-row", datetime(2026, 1, 1, 12, 0, tzinfo=timezone.utc)
         )
 
-        with warnings.catch_warnings(record=True) as caught:
-            warnings.simplefilter("always")
-            transactions = iter_transactions(db_path, since=since)
-            assert caught == []
-            first = next(transactions)
-            assert first.id == "at-row"
-            assert len(caught) == 1
-            assert caught[0].category is FutureWarning
-            assert str(caught[0].message) == (
-                self._NAIVE_MESSAGE if message == "naive" else self._DATE_MESSAGE
-            )
-            assert caught[0].filename == __file__
-            assert list(transactions) == []
-            assert len(caught) == 1
+        transactions = iter_transactions(db_path, since=since)
+        with pytest.raises(error) as exc_info:
+            next(transactions)
+        assert type(exc_info.value) is error
+        assert str(exc_info.value) == message
+        with pytest.raises(StopIteration):
+            next(transactions)
 
     @pytest.mark.parametrize("reader", ["list", "iter"])
-    def test_since_tzinfo_with_none_offset_compares_as_utc(
-        self, reader, db_path
-    ) -> None:
+    def test_since_tzinfo_with_none_offset_is_refused(self, reader, tmp_path) -> None:
         class _NoOffsetTz(tzinfo):
             def utcoffset(self, dt):
                 return None
@@ -3568,28 +3527,18 @@ class TestSinceFilterUtc:
             def tzname(self, dt):
                 return None
 
-        self._save(
-            db_path,
-            "before-row",
-            datetime(2026, 1, 1, 11, 59, 59, tzinfo=timezone.utc),
-        )
-        at_id = self._save(
-            db_path, "at-row", datetime(2026, 1, 1, 12, 0, tzinfo=timezone.utc)
-        )
-
-        with warnings.catch_warnings(record=True) as caught:
-            warnings.simplefilter("always")
-            ids = self._ids(
+        fresh_path = tmp_path / "no-offset.db"
+        with pytest.raises(ValueError) as exc_info:
+            self._ids(
                 reader,
-                db_path,
+                str(fresh_path),
                 since=datetime(2026, 1, 1, 12, 0, tzinfo=_NoOffsetTz()),
             )
 
-        assert ids == [at_id]
-        assert len(caught) == 1
-        assert caught[0].category is FutureWarning
-        assert str(caught[0].message) == self._NAIVE_MESSAGE
-        assert caught[0].filename == __file__
+        assert type(exc_info.value) is ValueError
+        assert str(exc_info.value) == "since must be timezone-aware"
+        assert not fresh_path.exists()
+        assert list(tmp_path.iterdir()) == []
 
 
 @pytest.mark.parametrize(
