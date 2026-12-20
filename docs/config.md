@@ -139,7 +139,9 @@ refuses names the variable and the expected kind; a validation failure names
 the setting, its rule and the variable that set it. Neither the message nor its
 traceback contains the value, and `rpacore doctor` lists only the overridden
 setting names (`details.overrides`) or the failing variable names
-(`details.variables`), never values.
+(`details.variables`), never values. Doctor reads its own process environment,
+which can differ from a scheduled robot's: run it under the same account and
+environment as the robot to see the configuration the robot loads.
 
 On Windows, environment names are case-insensitive (`os.environ` upper-cases
 them), so `rpacore__log_level` is read as `RPACORE__LOG_LEVEL`; elsewhere a

@@ -206,6 +206,10 @@ gain `details.overrides`, the sorted overridden setting names, while its summary
 states how many apply. A refused override instead fails the check with
 `details.cause` (`invalid_type` or `invalid_value`) and `details.variables`, the
 sorted variable names, and doctor exits `1`. Neither field ever holds a value.
+When the manifest's sibling `config.toml` is absent but `RPACORE__` variables
+are set, doctor checks the overrides against the built-in defaults instead of
+reporting `not_applicable`. Doctor reads its own process environment, so run it
+under the same account and environment as the robot it inspects.
 Clean config checks without overrides retain their existing empty details.
 
 These are [nonfatal heuristics](config.md#static-guidance-before-execution),

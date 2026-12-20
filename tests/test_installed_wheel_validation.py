@@ -252,6 +252,8 @@ class TestInstalledWheelValidationScript:
         assert calls[5][0][1:4] == ["-m", "mypy", "--no-incremental"]
         assert calls[6][0][-1] == "version"
         assert calls[7][0][1:] == ["-c", module._environment_smoke_code()]
+        assert calls[7][0][2].isascii()
+        compile(calls[7][0][2], "<installed-environment-smoke>", "exec")
         assert calls[8][0][1:] == ["-c", module._scaffold_smoke_code()]
         assert calls[8][0][2].isascii()  # Printable on legacy Windows consoles.
         compile(calls[8][0][2], "<installed-scaffold-smoke>", "exec")

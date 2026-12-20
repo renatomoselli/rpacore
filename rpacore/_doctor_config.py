@@ -8,7 +8,12 @@ from dataclasses import dataclass
 from difflib import get_close_matches
 from pathlib import Path
 
-from rpacore._config_env import PREFIX, StaticCredentials
+from rpacore._config_env import (
+    OverrideTypeError,
+    OverrideValueError,
+    StaticCredentials,
+    is_reserved,
+)
 from rpacore._doctor_check import FAIL, NOT_APPLICABLE, PASS, WARNING, DoctorCheck, input_failure
 from rpacore._doctor_errors import input_error_details
 from rpacore._notify_transport import is_cleartext_remote_url
@@ -101,18 +106,17 @@ def _invalid_sections(source: dict[str, object]) -> list[str]:
 
 def _config_failure(exc: Exception) -> DoctorCheck:
     """Report a refused override by cause and variable names; drop every value."""
-    variables = getattr(exc, "variables", None)
-    if variables:
-        cause = str(input_error_details(exc)["cause"])
-        names = list(variables)
-        return DoctorCheck(
-            "project.config",
-            FAIL,
-            f"Configuration environment override: {cause} ({', '.join(names)}); "
-            "check each variable's name and value",
-            {"cause": cause, "variables": names},
-        )
-    return input_failure("project.config", "Configuration file", exc)
+    if not isinstance(exc, (OverrideTypeError, OverrideValueError)):
+        return input_failure("project.config", "Configuration file", exc)
+    cause = str(input_error_details(exc)["cause"])
+    names = list(exc.variables)
+    return DoctorCheck(
+        "project.config",
+        FAIL,
+        f"Configuration environment override: {cause} ({', '.join(names)}); "
+        "check each variable's name and value",
+        {"cause": cause, "variables": names},
+    )
 
 
 def discover_config(
@@ -121,7 +125,6 @@ def discover_config(
     manifest: ProjectManifest | None,
 ) -> tuple[dict[str, object] | None, list[DoctorCheck]]:
     environ = dict(os.environ)
-    has_overrides = any(name.upper().startswith(PREFIX) for name in environ)
     explicit = config_path is not None
     candidate: Path | None = None
     if config_path is not None:
@@ -130,28 +133,20 @@ def discover_config(
         candidate = manifest.project_dir / "config.toml"
     if candidate is None:
         return None, [DoctorCheck("project.config", NOT_APPLICABLE, "No configuration file selected")]
+    require_file = True
     try:
         candidate.stat()
     except FileNotFoundError as exc:
         if explicit:
             return None, [input_failure("project.config", "Configuration file", exc)]
-        if not has_overrides:
+        if not any(is_reserved(name) for name in environ):
             return None, [DoctorCheck("project.config", NOT_APPLICABLE, "No configuration file selected")]
-        try:
-            loaded = _load_config(candidate, environ=environ)
-        except Exception as exc:
-            return None, [_config_failure(exc)]
-        count = len(loaded.overrides)
-        return loaded.config, [DoctorCheck(
-            "project.config",
-            PASS,
-            f"No configuration file; {count} environment override(s) apply to the defaults",
-            {"overrides": list(loaded.overrides)},
-        )]
+        # The manifest's config.toml is absent: overrides apply to the defaults.
+        require_file = False
     except Exception as exc:
         return None, [input_failure("project.config", "Configuration file", exc)]
     try:
-        loaded = _load_config(candidate, require_file=True, environ=environ)
+        loaded = _load_config(candidate, require_file=require_file, environ=environ)
     except Exception as exc:
         return None, [_config_failure(exc)]
     config, source, overrides = loaded.config, loaded.source, loaded.overrides
@@ -179,9 +174,12 @@ def discover_config(
         details["advisories"] = advisories
     if overrides:
         details["overrides"] = list(overrides)
-    suffix = f"; {len(overrides)} environment override(s) apply" if overrides else ""
-    if not advisories:
-        return config, [DoctorCheck("project.config", PASS, f"Configuration file is valid{suffix}", details)]
-    return config, [DoctorCheck(
-        "project.config", WARNING, "; ".join(explanations) + suffix, details,
-    )]
+    if loaded.file_present:
+        parts = list(explanations) or ["Configuration file is valid"]
+    else:
+        parts = ["No configuration file", *explanations]
+    if overrides:
+        target = "" if loaded.file_present else " to the defaults"
+        parts.append(f"{len(overrides)} environment override(s) apply{target}")
+    status = WARNING if advisories else PASS
+    return config, [DoctorCheck("project.config", status, "; ".join(parts), details)]

@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import re
 import tomllib
-from collections.abc import Mapping
+from collections.abc import Callable, Mapping
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Literal
@@ -54,6 +54,8 @@ SETTINGS: Mapping[str, Kind] = {
 
 _EXAMPLES: Mapping[str, str] = {"integer": "3", "number": "2.5", "boolean": "true"}
 
+_NOT_SHOWN = "<value not shown>"
+
 _MESSAGE_TAIL = re.compile(r"^(?P<key>[\w.]+) expected (?P<rule>.+?); got \w+ value=")
 
 
@@ -76,6 +78,16 @@ class OverrideValueError(ValueError):
 def variable_name(setting: str) -> str:
     """Return the environment variable name for a dotted setting path."""
     return PREFIX + setting.upper().replace(".", "__")
+
+
+_SETTING_BY_VARIABLE: Mapping[str, str] = {
+    variable_name(setting): setting for setting in SETTINGS
+}
+
+
+def is_reserved(name: str) -> bool:
+    """Return whether an environment name falls under the reserved prefix."""
+    return name.upper().startswith(PREFIX)
 
 
 def resolve_path_value(base: Path, value: str) -> str:
@@ -113,25 +125,28 @@ def check_environ(environ: object) -> None:
 
 def read_overrides(environ: Mapping[str, str]) -> tuple[Override, ...]:
     """Parse every RPACORE__ variable, refusing names outside the allowlist."""
-    by_variable = {variable_name(setting): setting for setting in SETTINGS}
-    prefixed = [name for name in environ if name.upper().startswith(PREFIX)]
-    unknown = sorted(name for name in prefixed if name not in by_variable)
+    prefixed = [name for name in environ if is_reserved(name)]
+    unknown = sorted(name for name in prefixed if name not in _SETTING_BY_VARIABLE)
     if unknown:
         raise OverrideValueError(
             f"unknown environment variable(s) {', '.join(unknown)}; "
             f"the {PREFIX} prefix is reserved for documented settings",
             tuple(unknown),
         )
-    overrides = [
-        Override(
-            setting=by_variable[name],
-            variable=name,
-            kind=SETTINGS[by_variable[name]],
-            value=_parse_value(name, SETTINGS[by_variable[name]], environ[name]),
-            raw=environ[name],
+    overrides = []
+    for name in prefixed:
+        setting = _SETTING_BY_VARIABLE[name]
+        kind = SETTINGS[setting]
+        raw = environ[name]
+        overrides.append(
+            Override(
+                setting=setting,
+                variable=name,
+                kind=kind,
+                value=_parse_value(name, kind, raw),
+                raw=raw,
+            )
         )
-        for name in prefixed
-    ]
     return tuple(sorted(overrides, key=lambda override: override.setting))
 
 
@@ -153,10 +168,11 @@ def apply_overrides(
             elif not isinstance(child, dict):
                 raise type_error(".".join(parts[: index + 1]), "dict", child)
             section = child
-        value = override.value
-        if override.kind == "path" and isinstance(value, str) and value.strip():
-            value = resolve_path_value(config_dir, value)
-        section[parts[-1]] = value
+        if override.kind == "path":
+            # Blank and :memory: values stay as given for validation to refuse.
+            section[parts[-1]] = resolve_path_value(config_dir, override.raw)
+        else:
+            section[parts[-1]] = override.value
 
 
 def _parse_value(variable: str, kind: Kind, raw: str) -> object:
@@ -192,19 +208,40 @@ def _refused(variable: str, kind: Kind) -> OverrideValueError:
     )
 
 
+def _scrub(
+    text: str, overrides: tuple[Override, ...], *, whole_tokens: bool
+) -> str:
+    for override in overrides:
+        if override.kind not in ("text", "path") or not override.raw.strip():
+            continue
+        text = text.replace(repr(override.raw), _NOT_SHOWN)
+        if whole_tokens:
+            pattern = rf"(?<!\w){re.escape(override.raw)}(?!\w)"
+            text = re.sub(pattern, lambda _match: _NOT_SHOWN, text)
+        else:
+            text = text.replace(override.raw, _NOT_SHOWN)
+    return text
+
+
 def redacted(
     exc: TypeError | ValueError, scope_overrides: tuple[Override, ...]
 ) -> OverrideTypeError | OverrideValueError:
-    """Rebuild a validation failure with the value removed and its variable named."""
+    """Rebuild a validation failure with the value removed and its variable named.
+
+    A ``<key> expected <rule>; got <type> value=<repr>`` message keeps only its
+    key and rule; a rule that quotes the value as a whole token (``not
+    :memory:``) has it scrubbed, but a value inside a word of the rule
+    (``WARN`` in ``WARNING``) leaves the word intact. Any other message has
+    every occurrence of a text or path override's raw value scrubbed.
+    """
     message = str(exc)
     match = _MESSAGE_TAIL.match(message)
     key = match.group("key") if match else None
     if match:
-        message = f"{key} expected {match.group('rule')}"
-    for override in scope_overrides:
-        if override.kind in ("text", "path") and override.raw.strip():
-            message = message.replace(repr(override.raw), "<value not shown>")
-            message = message.replace(override.raw, "<value not shown>")
+        rule = _scrub(match.group("rule"), scope_overrides, whole_tokens=True)
+        message = f"{key} expected {rule}"
+    else:
+        message = _scrub(message, scope_overrides, whole_tokens=False)
     by_setting = {override.setting: override.variable for override in scope_overrides}
     variables = tuple(sorted(by_setting.values()))
     if key is not None and key in by_setting:
@@ -240,25 +277,21 @@ def validate_touched_sections(
     from rpacore.notify import EmailNotifier, WebhookNotifier
     from rpacore.queue import queue_settings
 
-    queue_overrides = _scope_overrides(overrides, "queue")
-    if queue_overrides:
-        queue = config.get("queue")
-        assert isinstance(queue, dict)
-        try:
-            queue_settings(queue)
-        except (TypeError, ValueError) as exc:
-            raise redacted(exc, queue_overrides) from None
+    def check_queue() -> None:
+        queue = config["queue"]
+        assert isinstance(queue, dict)  # apply_overrides created or checked it
+        queue_settings(queue)
 
-    email_overrides = _scope_overrides(overrides, "notification.email")
-    if email_overrides:
+    checks: tuple[tuple[str, Callable[[], object]], ...] = (
+        ("queue", check_queue),
+        ("notification.email", lambda: EmailNotifier(config, StaticCredentials())),
+        ("notification.webhook", lambda: WebhookNotifier(config, StaticCredentials())),
+    )
+    for scope, check in checks:
+        scoped = _scope_overrides(overrides, scope)
+        if not scoped:
+            continue
         try:
-            EmailNotifier(config, StaticCredentials())
+            check()
         except (TypeError, ValueError) as exc:
-            raise redacted(exc, email_overrides) from None
-
-    webhook_overrides = _scope_overrides(overrides, "notification.webhook")
-    if webhook_overrides:
-        try:
-            WebhookNotifier(config, StaticCredentials())
-        except (TypeError, ValueError) as exc:
-            raise redacted(exc, webhook_overrides) from None
+            raise redacted(exc, scoped) from None

@@ -42,6 +42,7 @@ class _LoadedConfig(NamedTuple):
     config: dict[str, object]
     source: dict[str, object]
     overrides: tuple[str, ...] = ()
+    file_present: bool = False
 
 
 def _validate(config: dict[str, object]) -> None:
@@ -175,18 +176,21 @@ def _load_config(
 
     config = dict(_DEFAULTS)
     resolved = Path(path)
-    base_dir: Path | None = None
+    file_exists = resolved.exists()
     source: dict[str, object] = {}
 
-    if resolved.exists():
+    if file_exists:
         with open(resolved, "rb") as f:
             source = tomllib.load(f)
         config.update(deepcopy(source))
-        base_dir = resolved.resolve().parent
     elif require_file:
         raise FileNotFoundError(f"Config file not found: {resolved}")
 
-    apply_overrides(config, overrides, config_dir=resolved.resolve().parent)
+    # The config directory is resolved only when used: relative path overrides
+    # resolve against it whether or not the file exists, file paths only when
+    # the file exists. Without either, the path is never resolved.
+    if overrides:
+        apply_overrides(config, overrides, config_dir=resolved.resolve().parent)
     root_overrides = tuple(
         override for override in overrides if override.setting in _ROOT_SCOPE
     )
@@ -196,11 +200,12 @@ def _load_config(
         if not root_overrides:
             raise
         raise redacted(exc, root_overrides) from None
-    if base_dir is not None:
-        _resolve_config_paths(config, base_dir=base_dir)
+    if file_exists:
+        _resolve_config_paths(config, base_dir=resolved.resolve().parent)
     validate_touched_sections(config, overrides)
     return _LoadedConfig(
         config=config,
         source=source,
         overrides=tuple(override.setting for override in overrides),
+        file_present=file_exists,
     )

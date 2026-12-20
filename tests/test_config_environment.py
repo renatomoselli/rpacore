@@ -174,6 +174,13 @@ def test_env_10_no_override_matches_empty_environ(
         assert _load_config(path).overrides == ()
 
 
+def test_env_10_unresolvable_missing_path_keeps_defaults(tmp_path: Path) -> None:
+    # Path.exists() reports such a path as missing; resolving it would raise.
+    unresolvable = tmp_path / "bad\0dir" / "config.toml"
+
+    assert load_config(unresolvable) == load_config(tmp_path / "missing.toml")
+
+
 # ENV-15
 
 
@@ -679,6 +686,42 @@ def test_env_12_type_error_is_redacted(tmp_path: Path) -> None:
     assert "secret-7f3a" not in _formatted(exc)
 
 
+@pytest.mark.parametrize(
+    ("setting", "raw", "rule"),
+    [
+        pytest.param(
+            "log_level",
+            "WARN",
+            "one of CRITICAL, ERROR, WARNING, INFO, DEBUG, NOTSET",
+            id="ENV-12-inside-rule-word",
+        ),
+        pytest.param(
+            "credential_provider",
+            "key",
+            "one of env, keyring",
+            id="ENV-12-prefix-of-rule-word",
+        ),
+        pytest.param(
+            "notification.email.security",
+            "tls",
+            "'starttls', 'ssl' or 'none'",
+            id="ENV-13-suffix-of-rule-word",
+        ),
+    ],
+)
+def test_env_12_rule_words_are_not_cut_by_redaction(
+    tmp_path: Path, setting: str, raw: str, rule: str
+) -> None:
+    path = _write(tmp_path / "config.toml", _BASELINE_CONFIG)
+
+    with pytest.raises(ValueError) as excinfo:
+        load_config(path, environ={variable_name(setting): raw})
+
+    message = str(excinfo.value)
+    assert f"{variable_name(setting)}: {setting} expected {rule};" in message
+    assert "value=" not in message
+
+
 # ENV-14
 
 
@@ -1123,6 +1166,24 @@ def test_doctor_03_bad_override_fails_check(
     assert "check each variable's name and value" in str(check["summary"])
 
 
+def test_doctor_03_file_type_error_beside_override_fails_check(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    project = _project(tmp_path, f'max_retries = "{MARKER}"\n')
+    monkeypatch.chdir(project)
+    monkeypatch.setenv("RPACORE__LOG_LEVEL", "debug")
+
+    code, out, err = _run_doctor(capsys, "--json")
+
+    check = _config_check(out)
+    assert code == 1
+    assert check["status"] == "fail"
+    assert check["details"] == {"cause": "invalid_type", "variables": ["RPACORE__LOG_LEVEL"]}
+    assert MARKER not in out + err
+
+
 @pytest.mark.parametrize(
     ("environ", "expected"),
     [
@@ -1214,6 +1275,33 @@ def test_doctor_05_effective_config_drives_checks(
         assert {"code": "transaction_path_mismatch"} in checks["project.config"]["details"][
             "advisories"
         ]
+
+
+def test_doctor_04_absent_config_keeps_effective_advisories(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    project = _project(tmp_path, None)
+    monkeypatch.chdir(project)
+    monkeypatch.setenv("RPACORE__NOTIFICATION__WEBHOOK__URL", "http://hooks-7f3a.example/x")
+
+    _, out, err = _run_doctor(capsys, "--json")
+
+    check = _config_check(out)
+    assert check["status"] == "warning"
+    assert check["details"] == {
+        "advisories": [
+            {"code": "notification_cleartext_transport", "setting": "notification.webhook.url"}
+        ],
+        "overrides": ["notification.webhook.url"],
+    }
+    assert check["summary"] == (
+        "No configuration file; "
+        "notification.webhook.url sends notification content without encryption; "
+        "1 environment override(s) apply to the defaults"
+    )
+    assert "7f3a" not in out + err
 
 
 def _all_keys(node: object) -> list[str]:
