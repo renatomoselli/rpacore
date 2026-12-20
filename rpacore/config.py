@@ -3,11 +3,14 @@
 from __future__ import annotations
 
 import math
+import os
 import tomllib
+from collections.abc import Mapping
 from copy import deepcopy
 from pathlib import Path
 from typing import NamedTuple
 
+from rpacore._config_env import apply_overrides, check_environ, read_overrides
 from rpacore._validation import type_error, value_error
 from rpacore._sqlite import validate_durable_sqlite_path
 from rpacore.credentials import SUPPORTED_CREDENTIAL_PROVIDERS
@@ -29,6 +32,7 @@ _LOG_FORMATS = frozenset({"text", "json"})
 class _LoadedConfig(NamedTuple):
     config: dict[str, object]
     source: dict[str, object]
+    overrides: tuple[str, ...] = ()
 
 
 def _validate(config: dict[str, object]) -> None:
@@ -135,7 +139,12 @@ def _resolve_config_paths(config: dict[str, object], *, base_dir: Path) -> None:
         )
 
 
-def load_config(path: str | Path = "config.toml", *, require_file: bool = False) -> dict[str, object]:
+def load_config(
+    path: str | Path = "config.toml",
+    *,
+    require_file: bool = False,
+    environ: Mapping[str, str] | None = None,
+) -> dict[str, object]:
     """Load configuration from a TOML file and return a plain dict.
 
     Missing keys fall back to defaults. A missing file returns defaults without error.
@@ -145,14 +154,25 @@ def load_config(path: str | Path = "config.toml", *, require_file: bool = False)
     lowercase in the returned dict.
     transaction_db_path, queue.db_path, and non-empty screenshot_dir are
     resolved relative to the config file's directory.
+    RPACORE__ environment variables override documented settings after the file;
+    environ=None reads os.environ at call time, a mapping is read instead and
+    environ={} applies no override. An unknown RPACORE__ name raises ValueError.
     """
-    return _load_config(path, require_file=require_file).config
+    return _load_config(path, require_file=require_file, environ=environ).config
 
 
 def _load_config(
-    path: str | Path, *, require_file: bool = False,
+    path: str | Path,
+    *,
+    require_file: bool = False,
+    environ: Mapping[str, str] | None = None,
 ) -> _LoadedConfig:
     """Share one parse and normalization path with static config inspection."""
+    if environ is not None:
+        check_environ(environ)
+    snapshot = dict(os.environ if environ is None else environ)
+    overrides = read_overrides(snapshot)
+
     config = dict(_DEFAULTS)
     resolved = Path(path)
     base_dir: Path | None = None
@@ -166,7 +186,12 @@ def _load_config(
     elif require_file:
         raise FileNotFoundError(f"Config file not found: {resolved}")
 
+    apply_overrides(config, overrides, config_dir=resolved.resolve().parent)
     _validate(config)
     if base_dir is not None:
         _resolve_config_paths(config, base_dir=base_dir)
-    return _LoadedConfig(config=config, source=source)
+    return _LoadedConfig(
+        config=config,
+        source=source,
+        overrides=tuple(override.setting for override in overrides),
+    )
