@@ -8,7 +8,6 @@ import sqlite3
 from collections.abc import Iterable, Iterator
 from dataclasses import dataclass
 from datetime import datetime, timezone
-from pathlib import Path
 
 from rpacore._json_state import validate_json_object
 from rpacore._sqlite import (
@@ -18,8 +17,8 @@ from rpacore._sqlite import (
     ensure_database_compatibility,
     ensure_supported_schema,
     require_current_schema,
+    require_existing_sqlite_file,
     require_rollback_journal_header,
-    validate_durable_sqlite_path,
 )
 from rpacore._transaction_read import (
     _read_transaction_rows,
@@ -77,12 +76,13 @@ class TransactionPage:
 class TransactionDatabaseMigration:
     """What one migrate_transaction_database call found and left."""
 
-    previous_version: int  # 0: created before schema versions were recorded
+    previous_version: int  # 0: no transaction schema version was recorded
     current_version: int
     journal_converted: bool  # this call switched a WAL file to the rollback journal
 
     @property
     def migrated(self) -> bool:
+        """True when this call, not a concurrent peer, changed the schema version."""
         return self.previous_version != self.current_version
 
 
@@ -90,6 +90,7 @@ class TransactionFenceError(RuntimeError):
     """Raised when a queue checkpoint no longer owns its claim or revision."""
 
 
+_DB_FIELD = "transaction_db_path"
 _MIGRATE_REMEDY = "call migrate_transaction_database() to upgrade the database"
 _WAL_REMEDY = (
     "call migrate_transaction_database() to convert the database to the rollback journal"
@@ -97,11 +98,7 @@ _WAL_REMEDY = (
 
 
 def _connect(db_path: str, *, readonly: bool = False) -> sqlite3.Connection:
-    return connect_sqlite(
-        db_path,
-        field="transaction_db_path",
-        readonly=readonly,
-    )
+    return connect_sqlite(db_path, field=_DB_FIELD, readonly=readonly)
 
 
 def _require_bool_readonly(value: object) -> bool:
@@ -111,25 +108,19 @@ def _require_bool_readonly(value: object) -> bool:
     return value
 
 
-def _require_existing_file(db_path: str) -> None:
-    """Raise the shared missing-file error before anything reads the header."""
-    resolved = Path(validate_durable_sqlite_path(db_path, field="transaction_db_path")).resolve()
-    if not resolved.is_file():
-        raise FileNotFoundError(f"SQLite database not found: {resolved}")
-
-
 def _open_for_inspection(
     db_path: str,
     *,
     readonly: bool,
     probe_header: bool = True,
 ) -> sqlite3.Connection:
-    """Open a database for inspection: read-only when ``readonly`` is true.
+    """Open a transaction database for reading: read-only when ``readonly``.
 
-    The read-only branch checks that the file exists first, opens SQLite with
-    ``mode=ro`` and refuses an older schema with the migration remedy; it never
-    reaches ``_ensure_schema``. The writable branch creates or migrates as
-    earlier releases did.
+    The read-only branch never writes and never reaches ``_ensure_schema``: it
+    requires an existing file, refuses a WAL or non-SQLite header before SQLite
+    opens the file (skipped with ``probe_header=False`` when the caller already
+    probed it), opens with ``mode=ro`` and refuses an older schema with the
+    migration remedy. The writable branch creates or migrates the schema.
     """
     if not readonly:
         conn = _connect(db_path)
@@ -139,11 +130,13 @@ def _open_for_inspection(
             conn.close()
             raise
         return conn
-    _require_existing_file(db_path)
+    # The missing-file error comes first: the header probe would raise a bare
+    # OS error for a missing path.
+    require_existing_sqlite_file(db_path, field=_DB_FIELD)
     if probe_header:
         require_rollback_journal_header(
             db_path,
-            field="transaction_db_path",
+            field=_DB_FIELD,
             label="transaction",
             reader="read-only inspection",
             remedy=_WAL_REMEDY,
@@ -505,15 +498,21 @@ def _prepare_transaction_database(db_path: str) -> None:
 def migrate_transaction_database(db_path: str) -> TransactionDatabaseMigration:
     """Upgrade transaction storage to the current schema and report what changed.
 
-    Never creates a database: a missing file raises ``FileNotFoundError``. A
-    file already at the current schema in rollback-journal mode is returned
-    unchanged before any journal pragma or write lock. A WAL file is converted
-    to the rollback journal, and an older schema is migrated in one transaction.
+    Never creates a database: a missing file raises ``FileNotFoundError``, and
+    a non-empty file that is not SQLite raises ``RuntimeError`` before SQLite
+    reads it; an empty file is initialized. A file already at the current
+    schema in rollback-journal mode is returned unchanged before any journal
+    pragma or write lock. A WAL file is converted to the rollback journal, and
+    an older schema is migrated in one transaction.
     """
-    validate_durable_sqlite_path(db_path, field="transaction_db_path")
-    conn = connect_sqlite(db_path, field="transaction_db_path", create=False)
+    # Path and missing-file errors are raised before any SQLite call.
+    resolved = require_existing_sqlite_file(db_path, field=_DB_FIELD)
+    # mode=rw: a file removed after that check raises instead of being created.
+    conn = connect_sqlite(db_path, field=_DB_FIELD, create=False)
     try:
-        journal = database_header_journal_mode(db_path, field="transaction_db_path")
+        journal = database_header_journal_mode(db_path, field=_DB_FIELD)
+        if journal == "not_sqlite" and resolved.stat().st_size > 0:
+            raise RuntimeError(f"Transaction database is not an SQLite database: {db_path}")
         ensure_database_compatibility(conn)
         version = ensure_supported_schema(
             conn,
@@ -565,7 +564,11 @@ def _load_transaction_with_revision(
     readonly: bool = False,
     probe_header: bool = True,
 ) -> tuple[Transaction, int]:
-    """Load domain rows and their fencing revision from the same snapshot."""
+    """Load domain rows and their fencing revision from the same snapshot.
+
+    ``probe_header=False`` skips the read-only header probe for per-row loads
+    of a listing that already probed the file once.
+    """
     conn = _open_for_inspection(db_path, readonly=readonly, probe_header=probe_header)
     try:
         conn.execute("BEGIN")

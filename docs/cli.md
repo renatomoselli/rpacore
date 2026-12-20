@@ -585,7 +585,12 @@ opens it, since a read-only open would leave `-wal` and `-shm` sidecars; convert
 it with `migrate_transaction_database` first. Missing or incompatible databases
 fail with an actionable diagnostic; upgrade storage with
 `migrate_transaction_database` or through the owning application version before
-inspecting it.
+inspecting it. With workers stopped and a backup taken, one command upgrades the
+file and prints what changed:
+
+```bash
+python -c "from rpacore import migrate_transaction_database as m; print(m('rpacore.db'))"
+```
 
 ```bash
 rpacore transaction list

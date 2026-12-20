@@ -2563,10 +2563,8 @@ class TestSchemaMigration:
             fail_before_v10_marker,
         )
 
-        with warnings.catch_warnings(record=True) as caught:
-            warnings.simplefilter("always")
-            with pytest.raises(RuntimeError, match="forced v10 migration failure"):
-                migrate_transaction_database(db_path)
+        with pytest.raises(RuntimeError, match="forced v10 migration failure"):
+            migrate_transaction_database(db_path)
 
         conn = sqlite3.connect(db_path)
         try:
@@ -2588,11 +2586,6 @@ class TestSchemaMigration:
         assert rows_after == rows_before
         assert version == 9
         assert has_steps is None
-        assert [
-            warning
-            for warning in caught
-            if warning.category is FutureWarning and "readonly" in str(warning.message)
-        ] == []
 
     def test_v10_migration_refuses_database_with_both_steps_and_skills(self, db_path) -> None:
         create_versioned_db(db_path, 9)

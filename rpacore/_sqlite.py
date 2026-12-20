@@ -29,6 +29,15 @@ def validate_durable_sqlite_path(db_path: str, *, field: str) -> str:
     return db_path
 
 
+def require_existing_sqlite_file(db_path: str, *, field: str) -> Path:
+    """Return the resolved path of an existing database file without opening it."""
+    validated = validate_durable_sqlite_path(db_path, field=field)
+    resolved = Path(validated).resolve()
+    if not resolved.is_file():
+        raise FileNotFoundError(f"SQLite database not found: {resolved}")
+    return resolved
+
+
 def connect_sqlite(
     db_path: str,
     *,
@@ -44,9 +53,7 @@ def connect_sqlite(
     """
     validated = validate_durable_sqlite_path(db_path, field=field)
     if readonly or not create:
-        resolved = Path(validated).resolve()
-        if not resolved.is_file():
-            raise FileNotFoundError(f"SQLite database not found: {resolved}")
+        resolved = require_existing_sqlite_file(validated, field=field)
         mode = "ro" if readonly else "rw"
         connection = sqlite3.connect(
             f"{resolved.as_uri()}?mode={mode}",

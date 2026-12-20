@@ -102,6 +102,15 @@ def table_rows(path) -> dict[str, list[tuple]]:
         conn.close()
 
 
+# Each public inspection call in its default mode, consuming iter_transactions.
+DEFAULT_READERS = {
+    "load": lambda path: load_transaction("any", path),
+    "list": list_transactions,
+    "iter": lambda path: list(iter_transactions(path)),
+    "query": query_transactions,
+}
+
+
 @pytest.mark.parametrize(
     "source_version",
     [0, *range(1, 12)],
@@ -213,6 +222,29 @@ def test_mig_09_invalid_path_refused_before_io(bad_path, monkeypatch) -> None:
 
     assert type(refused.value) is type(expected.value)
     assert str(refused.value) == str(expected.value)
+
+
+def test_mig_03_not_sqlite_file_refused_unchanged(tmp_path) -> None:
+    path = tmp_path / "garbage.db"
+    path.write_bytes(b"x" * 4096)
+    before = snapshot(path)
+
+    with pytest.raises(RuntimeError) as excinfo:
+        migrate_transaction_database(str(path))
+
+    assert str(excinfo.value) == f"Transaction database is not an SQLite database: {path}"
+    assert snapshot(path) == before
+
+
+def test_mig_01_empty_file_initialized(tmp_path) -> None:
+    path = tmp_path / "empty.db"
+    path.write_bytes(b"")
+
+    result = migrate_transaction_database(str(path))
+
+    assert result == TransactionDatabaseMigration(0, 12, False)
+    assert transaction_version(path) == 12
+    assert list_transactions(str(path)) == []
 
 
 def test_mig_10_public_exports() -> None:
@@ -435,7 +467,9 @@ def test_rdo_02_missing_path_list_iter_create_nothing(reader, tmp_path) -> None:
     assert list(tmp_path.iterdir()) == []
 
 
-@pytest.mark.parametrize("reader", ["load", "list", "iter"], ids=["RDO-03-load", "RDO-03-list", "RDO-03-iter"])
+@pytest.mark.parametrize(
+    "reader", ["load", "list", "iter"], ids=lambda reader: f"RDO-03-{reader}"
+)
 def test_rdo_03_current_database_read_without_writing(reader, tmp_path) -> None:
     source_path = tmp_path / "source.db"
     transactions = [
@@ -502,14 +536,7 @@ def test_rdo_05_older_schema_refused_with_remedy(reader, source_version, tmp_pat
     before = snapshot(path)
 
     with pytest.raises(RuntimeError) as excinfo:
-        if reader == "load":
-            load_transaction("any", str(path))
-        elif reader == "list":
-            list_transactions(str(path))
-        elif reader == "iter":
-            list(iter_transactions(str(path)))
-        else:
-            query_transactions(str(path))
+        DEFAULT_READERS[reader](str(path))
 
     assert type(excinfo.value) is RuntimeError
     message = str(excinfo.value)
@@ -577,7 +604,9 @@ def test_rdo_08_explicit_writer_creates_or_migrates(reader, state, tmp_path) -> 
     assert transaction_version(path) == 12
 
 
-@pytest.mark.parametrize("reader", ["load", "list", "iter"], ids=["RDO-04-load", "RDO-04-list", "RDO-04-iter"])
+@pytest.mark.parametrize(
+    "reader", ["load", "list", "iter"], ids=lambda reader: f"RDO-04-{reader}"
+)
 def test_rdo_04_reads_beside_held_write_transaction(reader, tmp_path) -> None:
     path = tmp_path / "transactions.db"
     committed = [
@@ -667,8 +696,10 @@ def test_rdo_10_non_bool_readonly_refused_before_io(reader, value, tmp_path) -> 
     assert list(tmp_path.iterdir()) == []
 
 
-@pytest.mark.parametrize("reader", ["load-default", "load-readonly", "list", "iter", "query"],
-    ids=["RDO-06-load-default", "RDO-06-load-readonly", "RDO-06-list", "RDO-06-iter", "RDO-06-query"],
+@pytest.mark.parametrize(
+    "reader",
+    ["load-default", "load-readonly", "list", "iter", "query"],
+    ids=lambda reader: f"RDO-06-{reader}",
 )
 def test_rdo_06_wal_refused_before_open(reader, tmp_path) -> None:
     path = tmp_path / "transactions.db"
@@ -683,12 +714,8 @@ def test_rdo_06_wal_refused_before_open(reader, tmp_path) -> None:
             load_transaction(transaction.id, str(path))
         elif reader == "load-readonly":
             load_transaction(transaction.id, str(path), readonly=True)
-        elif reader == "list":
-            list_transactions(str(path))
-        elif reader == "iter":
-            list(iter_transactions(str(path)))
         else:
-            query_transactions(str(path))
+            DEFAULT_READERS[reader](str(path))
 
     assert type(excinfo.value) is RuntimeError
     message = str(excinfo.value)
@@ -737,21 +764,14 @@ def test_rdo_06_queue_and_purge_messages_unchanged(component, tmp_path) -> None:
     assert snapshot(path) == before
 
 
-@pytest.mark.parametrize("reader", ["load", "list", "iter", "query"], ids=["RDO-07-load", "RDO-07-list", "RDO-07-iter", "RDO-07-query"])
+@pytest.mark.parametrize("reader", list(DEFAULT_READERS), ids=lambda reader: f"RDO-07-{reader}")
 def test_rdo_07_not_sqlite_refused(reader, tmp_path) -> None:
     path = tmp_path / "garbage.db"
     path.write_bytes(b"x" * 4096)
     before = path.read_bytes()
 
     with pytest.raises(RuntimeError) as excinfo:
-        if reader == "load":
-            load_transaction("any", str(path))
-        elif reader == "list":
-            list_transactions(str(path))
-        elif reader == "iter":
-            list(iter_transactions(str(path)))
-        else:
-            query_transactions(str(path))
+        DEFAULT_READERS[reader](str(path))
 
     assert str(excinfo.value) == f"Transaction database is not an SQLite database: {path}"
     assert path.read_bytes() == before
