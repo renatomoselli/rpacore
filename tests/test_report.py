@@ -13,7 +13,12 @@ import pytest
 
 from rpacore.exceptions import BusinessException, SystemException
 from rpacore.outcome import OutcomeCategory, RetryDisposition
-from rpacore.persistence import list_transactions, load_transaction, save_transaction
+from rpacore.persistence import (
+    list_transactions,
+    load_transaction,
+    migrate_transaction_database,
+    save_transaction,
+)
 from rpacore.report import (
     ArtifactReport,
     ReportRecord,
@@ -1092,6 +1097,7 @@ class TestListTransactions:
 
         # Now call save_transaction() — this should backfill created_at.
         cutoff = datetime.now(timezone.utc)
+        assert migrate_transaction_database(db).migrated is True
         tx = load_transaction(legacy_id, db)
         assert tx.created_at is None
         save_transaction(tx, db)

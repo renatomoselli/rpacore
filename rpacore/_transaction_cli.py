@@ -141,6 +141,7 @@ def _iter_transaction_pages(
         page = query_transactions(
             db_path, cursor=cursor, limit=page_limit, statuses=statuses,
             since=since, until=until, reference=reference, metadata_filter=metadata_filter,
+            readonly=True,
         )
         # Consumers exhaust these lazy loads before requesting another page.
         yield page, _load_page_records(db_path, page)

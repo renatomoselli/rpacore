@@ -9,6 +9,7 @@ import warnings
 from collections.abc import Iterable, Iterator
 from dataclasses import dataclass
 from datetime import date, datetime, time, timezone
+from pathlib import Path
 
 from rpacore._json_state import validate_json_object
 from rpacore._sqlite import (
@@ -32,6 +33,7 @@ from rpacore._transaction_schema import (
     _is_aware_timestamp,
     _legacy_utc_timestamp,
 )
+from rpacore._validation import type_error
 from rpacore.exceptions import BusinessException, DefinitionIdentityError
 from rpacore.step import Step
 from rpacore.status import Status
@@ -88,12 +90,67 @@ class TransactionFenceError(RuntimeError):
     """Raised when a queue checkpoint no longer owns its claim or revision."""
 
 
+_MIGRATE_REMEDY = "call migrate_transaction_database() to upgrade the database"
+
+
 def _connect(db_path: str, *, readonly: bool = False) -> sqlite3.Connection:
     return connect_sqlite(
         db_path,
         field="transaction_db_path",
         readonly=readonly,
     )
+
+
+def _require_bool_readonly(value: object) -> bool:
+    """Accept only True/False: 0, 1, None and other truthy values are refused."""
+    if not isinstance(value, bool):
+        raise type_error("readonly", "bool", value)
+    return value
+
+
+def _require_existing_file(db_path: str) -> None:
+    """Raise the shared missing-file error before anything reads the header."""
+    resolved = Path(validate_durable_sqlite_path(db_path, field="transaction_db_path")).resolve()
+    if not resolved.is_file():
+        raise FileNotFoundError(f"SQLite database not found: {resolved}")
+
+
+def _open_for_inspection(
+    db_path: str,
+    *,
+    readonly: bool,
+    probe_header: bool = True,
+) -> sqlite3.Connection:
+    """Open a database for inspection: read-only by default, writable on request.
+
+    The read-only branch checks that the file exists first, opens SQLite with
+    ``mode=ro`` and refuses an older schema with the migration remedy; it never
+    reaches ``_ensure_schema``. The writable branch creates or migrates as
+    earlier releases did.
+    """
+    if not readonly:
+        conn = _connect(db_path)
+        try:
+            _ensure_schema(conn)
+        except Exception:
+            conn.close()
+            raise
+        return conn
+    _require_existing_file(db_path)
+    conn = _connect(db_path, readonly=True)
+    try:
+        ensure_database_compatibility(conn)
+        require_current_schema(
+            conn,
+            component=_TRANSACTION_SCHEMA_COMPONENT,
+            supported_version=_TRANSACTION_SCHEMA_VERSION,
+            label="transaction",
+            remedy=_MIGRATE_REMEDY,
+        )
+    except Exception:
+        conn.close()
+        raise
+    return conn
 
 
 def _prepare_inspection_schema(
@@ -538,16 +595,19 @@ def load_transaction(
     transaction_id: str,
     db_path: str = "rpacore.db",
     *,
-    readonly: bool | None = None,
+    readonly: bool = True,
 ) -> Transaction:
-    """Load one coherent transaction; default mode may create or migrate storage.
+    """Load one coherent transaction without writing by default.
 
-    ``readonly=True`` requires an existing current-schema database and never
-    writes. The default ``readonly=None`` behaves as ``readonly=False`` and
-    warns with ``FutureWarning`` when it creates or migrates the database; in
-    rpacore 0.5 the default becomes ``readonly=True``.
+    ``readonly=True`` (the default) requires an existing current-schema database
+    and never creates, migrates or locks for writing. ``readonly=False`` creates
+    or migrates the database as earlier releases did.
     """
-    transaction, _ = _load_transaction_with_revision(transaction_id, db_path, readonly=readonly)
+    transaction, _ = _load_transaction_with_revision(
+        transaction_id,
+        db_path,
+        readonly=_require_bool_readonly(readonly),
+    )
     return transaction
 
 
@@ -555,14 +615,12 @@ def _load_transaction_with_revision(
     transaction_id: str,
     db_path: str,
     *,
-    readonly: bool | None = False,
+    readonly: bool = False,
+    probe_header: bool = True,
 ) -> tuple[Transaction, int]:
     """Load domain rows and their fencing revision from the same snapshot."""
-    conn = _connect(db_path, readonly=bool(readonly))
+    conn = _open_for_inspection(db_path, readonly=readonly, probe_header=probe_header)
     try:
-        _prepare_inspection_schema(
-            conn, readonly=readonly, function="load_transaction", stacklevel=3
-        )
         conn.execute("BEGIN")
         rows = _read_transaction_rows(conn, transaction_id)
     finally:

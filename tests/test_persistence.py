@@ -32,11 +32,13 @@ from rpacore.exceptions import (
 )
 from rpacore.outcome import OutcomeCategory, RetryDisposition
 from rpacore.persistence import (
+    TransactionDatabaseMigration,
     TransactionFenceError,
     TransactionPage,
     iter_transactions,
     list_transactions,
     load_transaction,
+    migrate_transaction_database,
     query_transactions,
     save_transaction,
 )
@@ -1093,6 +1095,8 @@ class TestSaveAndLoad:
         assert loaded_exc.screenshot_path == ""
 
     def test_not_found_raises_key_error(self, db_path) -> None:
+        save_transaction(make_transaction(), db_path)
+
         with pytest.raises(KeyError, match="not-a-real-id"):
             load_transaction("not-a-real-id", db_path)
 
@@ -1853,7 +1857,6 @@ class TestResumeScenario:
             track.exceptions = step.exceptions
             loaded.steps[i] = track
 
-        from rpacore.engine import Engine
         Engine().run(ProcessContext(transaction=loaded))
 
         assert counts["a"] == 0  # already successful, engine skips it
@@ -2212,6 +2215,10 @@ class TestTransactionQuery:
         finally:
             conn.close()
 
+        migration = migrate_transaction_database(db_path)
+
+        assert migration.previous_version == 6
+        assert migration.migrated is True
         loaded = load_transaction(transaction.id, db_path)
         save_transaction(loaded, db_path)
 
@@ -2341,6 +2348,12 @@ class TestSchemaMigration:
     ) -> None:
         transaction_id = create_versioned_db(db_path, source_version)
 
+        migration = migrate_transaction_database(db_path)
+
+        assert migration == TransactionDatabaseMigration(
+            previous_version=source_version, current_version=12, journal_converted=False
+        )
+        assert migration.migrated is True
         loaded = load_transaction(transaction_id, db_path)
 
         conn = sqlite3.connect(db_path)
@@ -2457,6 +2470,10 @@ class TestSchemaMigration:
         finally:
             conn.close()
 
+        migration = migrate_transaction_database(db_path)
+
+        assert migration.previous_version == 9
+        assert migration.migrated is True
         loaded = load_transaction(transaction.id, db_path)
 
         conn = sqlite3.connect(db_path)
@@ -2544,7 +2561,7 @@ class TestSchemaMigration:
         with warnings.catch_warnings(record=True) as caught:
             warnings.simplefilter("always")
             with pytest.raises(RuntimeError, match="forced v10 migration failure"):
-                load_transaction(transaction.id, db_path)
+                migrate_transaction_database(db_path)
 
         conn = sqlite3.connect(db_path)
         try:
@@ -2573,7 +2590,7 @@ class TestSchemaMigration:
         ] == []
 
     def test_v10_migration_refuses_database_with_both_steps_and_skills(self, db_path) -> None:
-        transaction_id = create_versioned_db(db_path, 9)
+        create_versioned_db(db_path, 9)
         conn = sqlite3.connect(db_path)
         try:
             conn.execute("CREATE TABLE steps (id TEXT PRIMARY KEY)")
@@ -2582,12 +2599,12 @@ class TestSchemaMigration:
             conn.close()
 
         with pytest.raises(RuntimeError, match="both steps and skills exist"):
-            load_transaction(transaction_id, db_path)
+            migrate_transaction_database(db_path)
 
         assert _schema_version(db_path) == 9
 
     def test_v10_migration_refuses_steps_with_legacy_child_columns(self, db_path) -> None:
-        transaction_id = create_versioned_db(db_path, 10)
+        create_versioned_db(db_path, 10)
         conn = sqlite3.connect(db_path)
         try:
             conn.execute(
@@ -2600,12 +2617,12 @@ class TestSchemaMigration:
             conn.close()
 
         with pytest.raises(RuntimeError, match="steps table has legacy child columns"):
-            load_transaction(transaction_id, db_path)
+            migrate_transaction_database(db_path)
 
         assert _schema_version(db_path) == 9
 
     def test_v10_migration_refuses_database_missing_skills_table(self, db_path) -> None:
-        transaction_id = create_versioned_db(db_path, 9)
+        create_versioned_db(db_path, 9)
         conn = sqlite3.connect(db_path)
         try:
             conn.execute("DROP TABLE exceptions")
@@ -2616,7 +2633,7 @@ class TestSchemaMigration:
             conn.close()
 
         with pytest.raises(RuntimeError, match="skills table is missing"):
-            load_transaction(transaction_id, db_path)
+            migrate_transaction_database(db_path)
 
         assert _schema_version(db_path) == 9
 
@@ -2633,7 +2650,7 @@ class TestSchemaMigration:
             conn.close()
 
         with pytest.raises(SystemException) as exc_info:
-            load_transaction(transaction_id, db_path)
+            migrate_transaction_database(db_path)
 
         assert exc_info.value.action == "repair transaction timestamps in the persistence database"
         assert "transactions.created_at" in str(exc_info.value)
@@ -2682,6 +2699,10 @@ class TestSchemaMigration:
     def test_legacy_schema_loads_existing_transaction_step_and_exception(self, db_path) -> None:
         transaction_id = create_legacy_db(db_path)
 
+        migration = migrate_transaction_database(db_path)
+
+        assert migration.previous_version == 0
+        assert migration.migrated is True
         loaded = load_transaction(transaction_id, db_path)
 
         assert loaded.id == transaction_id
@@ -2710,6 +2731,7 @@ class TestSchemaMigration:
     def test_legacy_schema_gets_created_at_column(self, db_path) -> None:
         create_legacy_db(db_path)
 
+        assert migrate_transaction_database(db_path).migrated is True
         list_transactions(db_path)
 
         conn = sqlite3.connect(db_path)
@@ -2722,6 +2744,7 @@ class TestSchemaMigration:
     def test_legacy_schema_gets_exception_halts_remaining_steps_column(self, db_path) -> None:
         create_legacy_db(db_path)
 
+        assert migrate_transaction_database(db_path).migrated is True
         list_transactions(db_path)
 
         conn = sqlite3.connect(db_path)
@@ -2734,6 +2757,7 @@ class TestSchemaMigration:
     def test_v1_schema_gets_state_column(self, db_path) -> None:
         create_v1_db(db_path)
 
+        assert migrate_transaction_database(db_path).migrated is True
         list_transactions(db_path)
 
         conn = sqlite3.connect(db_path)
@@ -2746,6 +2770,7 @@ class TestSchemaMigration:
     def test_v1_schema_gets_timestamp_columns_and_history_table(self, db_path) -> None:
         create_v1_db(db_path)
 
+        assert migrate_transaction_database(db_path).migrated is True
         list_transactions(db_path)
 
         conn = sqlite3.connect(db_path)
@@ -2762,6 +2787,7 @@ class TestSchemaMigration:
     def test_v3_schema_gets_metadata_table(self, db_path) -> None:
         create_v3_db(db_path)
 
+        assert migrate_transaction_database(db_path).migrated is True
         list_transactions(db_path)
 
         conn = sqlite3.connect(db_path)
@@ -2776,6 +2802,7 @@ class TestSchemaMigration:
     def test_v3_schema_metadata_filter_migrates_and_returns_no_matches(self, db_path) -> None:
         create_v3_db(db_path)
 
+        assert migrate_transaction_database(db_path).migrated is True
         result = list_transactions(db_path, metadata_filter={"customer": "acme"})
 
         assert result == []
@@ -2783,6 +2810,7 @@ class TestSchemaMigration:
     def test_v4_schema_gets_artifact_table(self, db_path) -> None:
         create_v4_db(db_path)
 
+        assert migrate_transaction_database(db_path).migrated is True
         list_transactions(db_path)
 
         conn = sqlite3.connect(db_path)
@@ -2797,6 +2825,7 @@ class TestSchemaMigration:
     def test_v1_schema_loads_with_empty_state(self, db_path) -> None:
         transaction_id = create_v1_db(db_path)
 
+        assert migrate_transaction_database(db_path).migrated is True
         loaded = load_transaction(transaction_id, db_path)
 
         assert loaded.state == {}
@@ -2805,6 +2834,7 @@ class TestSchemaMigration:
         create_legacy_db(db_path)
         cutoff = datetime.now(timezone.utc)
 
+        assert migrate_transaction_database(db_path).migrated is True
         result = list_transactions(db_path, since=cutoff)
 
         assert result == []
@@ -2812,15 +2842,21 @@ class TestSchemaMigration:
     def test_legacy_schema_migration_is_idempotent(self, db_path) -> None:
         transaction_id = create_legacy_db(db_path)
 
+        first_migration = migrate_transaction_database(db_path)
+        second_migration = migrate_transaction_database(db_path)
         first = list_transactions(db_path)
         second = list_transactions(db_path)
 
+        assert first_migration.migrated is True
+        assert second_migration == TransactionDatabaseMigration(12, 12, False)
         assert [tx.id for tx in first] == [transaction_id]
         assert [tx.id for tx in second] == [transaction_id]
 
     def test_v2_schema_migration_to_latest_is_idempotent(self, db_path) -> None:
         transaction_id = create_v2_db(db_path)
 
+        assert migrate_transaction_database(db_path).migrated is True
+        assert migrate_transaction_database(db_path) == TransactionDatabaseMigration(12, 12, False)
         first = list_transactions(db_path)
         second = list_transactions(db_path)
 
@@ -2868,6 +2904,10 @@ class TestSchemaMigration:
         finally:
             conn.close()
 
+        migration = migrate_transaction_database(db_path)
+
+        assert migration.previous_version == 7
+        assert migration.migrated is True
         loaded = load_transaction(transaction.id, db_path)
 
         assert loaded.outcome_category is OutcomeCategory.UNKNOWN
@@ -2900,6 +2940,10 @@ class TestSchemaMigration:
         finally:
             conn.close()
 
+        migration = migrate_transaction_database(db_path)
+
+        assert migration.previous_version == 8
+        assert migration.migrated is True
         loaded = load_transaction(transaction.id, db_path)
 
         assert loaded.definition_identity == ""
@@ -2918,6 +2962,7 @@ class TestSchemaMigration:
     def test_component_schema_version_is_recorded_after_migration(self, db_path) -> None:
         create_legacy_db(db_path)
 
+        assert migrate_transaction_database(db_path).migrated is True
         list_transactions(db_path)
 
         conn = sqlite3.connect(db_path)
@@ -3689,10 +3734,6 @@ class TestInspectionDefaultDeprecation:
         assert str(warning.message) == expected
         assert warning.filename == __file__
 
-    @classmethod
-    def _assert_one_load_warning(cls, caught) -> None:
-        cls._assert_one_warning(caught, cls._LOAD_WARNING)
-
     @staticmethod
     def _make_v9_db(tmp_path, name: str, transactions) -> str:
         db_path = str(tmp_path / name)
@@ -3746,59 +3787,6 @@ class TestInspectionDefaultDeprecation:
             return master, versions
         finally:
             conn.close()
-
-    @pytest.mark.parametrize(
-        ("scenario", "transaction_id"),
-        [
-            pytest.param("missing", "nope", id="INSP-01"),
-            pytest.param("empty", "nope", id="INSP-01-empty"),
-        ],
-    )
-    def test_default_load_creates_missing_database_with_warning(
-        self, scenario, transaction_id, tmp_path
-    ) -> None:
-        path = tmp_path / "typo.db"
-        if scenario == "empty":
-            path.write_bytes(b"")
-        db_path = str(path)
-
-        with warnings.catch_warnings(record=True) as caught:
-            warnings.simplefilter("always")
-            with pytest.raises(KeyError):
-                load_transaction(transaction_id, db_path)
-
-        self._assert_one_load_warning(caught)
-        assert path.exists()
-        assert _schema_version(db_path) == 12
-
-    @pytest.mark.parametrize(
-        "schema",
-        [
-            pytest.param("legacy", id="INSP-02-legacy"),
-            pytest.param("v1", id="INSP-02-v1"),
-            pytest.param("v4", id="INSP-02-v4"),
-            pytest.param("v9", id="INSP-02-v9"),
-        ],
-    )
-    def test_default_load_migrates_older_schema_with_warning(self, schema, tmp_path) -> None:
-        db_path = str(tmp_path / "tx.db")
-        if schema == "legacy":
-            transaction_id = create_legacy_db(db_path)
-        elif schema == "v9":
-            transaction = make_transaction()
-            save_transaction(transaction, db_path)
-            downgrade_current_db_to_v9(db_path)
-            transaction_id = transaction.id
-        else:
-            transaction_id = create_versioned_db(db_path, int(schema[1:]))
-
-        with warnings.catch_warnings(record=True) as caught:
-            warnings.simplefilter("always")
-            loaded = load_transaction(transaction_id, db_path)
-
-        assert loaded.id == transaction_id
-        self._assert_one_load_warning(caught)
-        assert _schema_version(db_path) == 12
 
     @pytest.mark.parametrize(
         "scenario",
@@ -3876,30 +3864,11 @@ class TestInspectionDefaultDeprecation:
 
         self._assert_no_readonly_warning(caught)
 
-    @pytest.mark.parametrize("expected_version", [pytest.param(9, id="INSP-13")])
-    def test_peer_migration_before_lock_does_not_warn(
-        self, expected_version, tmp_path, monkeypatch
-    ) -> None:
-        transaction = make_transaction()
-        db_path = self._make_v9_db(tmp_path, "tx.db", [transaction])
-        first_reads = self._install_peer_migration(monkeypatch, db_path)
-
-        with warnings.catch_warnings(record=True) as caught:
-            warnings.simplefilter("always")
-            loaded = load_transaction(transaction.id, db_path)
-
-        assert first_reads == [expected_version]
-        assert loaded.id == transaction.id
-        self._assert_no_readonly_warning(caught)
-        assert _schema_version(db_path) == 12
-
     @pytest.mark.parametrize(
         "scenario",
         [
-            pytest.param("future-load", id="INSP-14-future-load"),
             pytest.param("future-list", id="INSP-14-future-list"),
             pytest.param("future-iter", id="INSP-14-future-iter"),
-            pytest.param("not-sqlite", id="INSP-14-not-sqlite"),
             pytest.param("not-sqlite-list", id="INSP-14-not-sqlite-list"),
             pytest.param("not-sqlite-iter", id="INSP-14-not-sqlite-iter"),
         ],
@@ -3926,9 +3895,7 @@ class TestInspectionDefaultDeprecation:
                 with pytest.raises(
                     RuntimeError, match="Unsupported transaction schema version 99"
                 ):
-                    if scenario == "future-load":
-                        load_transaction("any", db_path)
-                    elif scenario == "future-list":
+                    if scenario == "future-list":
                         list_transactions(db_path)
                     else:
                         list(iter_transactions(db_path))
@@ -3945,16 +3912,12 @@ class TestInspectionDefaultDeprecation:
             with warnings.catch_warnings(record=True) as caught:
                 warnings.simplefilter("always")
                 with pytest.raises(Exception) as default_info:
-                    if scenario == "not-sqlite":
-                        load_transaction("nope", str(default_path))
-                    elif scenario == "not-sqlite-list":
+                    if scenario == "not-sqlite-list":
                         list_transactions(str(default_path))
                     else:
                         list(iter_transactions(str(default_path)))
             with pytest.raises(Exception) as explicit_info:
-                if scenario == "not-sqlite":
-                    load_transaction("nope", str(explicit_path), readonly=False)
-                elif scenario == "not-sqlite-list":
+                if scenario == "not-sqlite-list":
                     list_transactions(str(explicit_path), readonly=False)
                 else:
                     list(iter_transactions(str(explicit_path), readonly=False))
@@ -4035,7 +3998,6 @@ class TestInspectionDefaultDeprecation:
     @pytest.mark.parametrize(
         "case",
         [
-            pytest.param("load-none", id="INSP-06-load-none"),
             pytest.param("list-none", id="INSP-06-list-none"),
             pytest.param("iter-none", id="INSP-06-iter-none"),
         ],
@@ -4043,14 +4005,11 @@ class TestInspectionDefaultDeprecation:
     def test_explicit_readonly_none_matches_default_mode(self, case, tmp_path) -> None:
         reader = case.split("-")[0]
         expected = {
-            "load": self._LOAD_WARNING,
             "list": self._LIST_WARNING,
             "iter": self._ITER_WARNING,
         }[reader]
 
-        def call(db_path: str, transaction_id: str | None = None):
-            if reader == "load":
-                return load_transaction(transaction_id, db_path, readonly=None)
+        def call(db_path: str):
             if reader == "list":
                 return list_transactions(db_path, readonly=None)
             return list(iter_transactions(db_path, readonly=None))
@@ -4058,11 +4017,7 @@ class TestInspectionDefaultDeprecation:
         missing_path = tmp_path / "missing.db"
         with warnings.catch_warnings(record=True) as caught:
             warnings.simplefilter("always")
-            if reader == "load":
-                with pytest.raises(KeyError):
-                    call(str(missing_path), "nope")
-            else:
-                assert call(str(missing_path)) == []
+            assert call(str(missing_path)) == []
         self._assert_one_warning(caught, expected)
         assert missing_path.exists()
         assert _schema_version(str(missing_path)) == 12
@@ -4071,11 +4026,8 @@ class TestInspectionDefaultDeprecation:
         db_path = self._make_v9_db(tmp_path, "tx.db", [transaction])
         with warnings.catch_warnings(record=True) as caught:
             warnings.simplefilter("always")
-            result = call(db_path, transaction.id)
-        if reader == "load":
-            assert result.id == transaction.id
-        else:
-            assert [t.id for t in result] == [transaction.id]
+            result = call(db_path)
+        assert [t.id for t in result] == [transaction.id]
         self._assert_one_warning(caught, expected)
         assert _schema_version(db_path) == 12
 
@@ -4119,57 +4071,34 @@ class TestInspectionDefaultDeprecation:
     @pytest.mark.parametrize(
         "scenario",
         [
-            pytest.param("load", id="INSP-08-load"),
             pytest.param("list", id="INSP-08-list"),
             pytest.param("iter", id="INSP-08-iter"),
-            pytest.param("probe-p3", id="INSP-08-probe-p3"),
         ],
     )
     def test_default_mode_matches_explicit_writer(self, scenario, tmp_path) -> None:
-        if scenario == "probe-p3":
-            default_path = tmp_path / "default.db"
-            explicit_path = tmp_path / "explicit.db"
+        transactions = [make_transaction() for _ in range(3)]
+        base_path = self._make_v9_db(tmp_path, "base.db", transactions)
+        data = Path(base_path).read_bytes()
+        default_path = tmp_path / "default.db"
+        explicit_path = tmp_path / "explicit.db"
+        default_path.write_bytes(data)
+        explicit_path.write_bytes(data)
 
-            with warnings.catch_warnings(record=True):
-                warnings.simplefilter("always")
-                with pytest.raises(KeyError):
-                    load_transaction("nope", str(default_path))
-            with pytest.raises(KeyError):
-                load_transaction("nope", str(explicit_path), readonly=False)
-
-            assert self._schema_rows(str(default_path)) == self._schema_rows(
-                str(explicit_path)
-            )
-        else:
-            transactions = [make_transaction() for _ in range(3)]
-            base_path = self._make_v9_db(tmp_path, "base.db", transactions)
-            data = Path(base_path).read_bytes()
-            default_path = tmp_path / "default.db"
-            explicit_path = tmp_path / "explicit.db"
-            default_path.write_bytes(data)
-            explicit_path.write_bytes(data)
-
-            with warnings.catch_warnings(record=True):
-                warnings.simplefilter("always")
-                if scenario == "load":
-                    default_result = load_transaction(transactions[0].id, str(default_path))
-                elif scenario == "list":
-                    default_result = list_transactions(str(default_path))
-                else:
-                    default_result = list(iter_transactions(str(default_path)))
-            if scenario == "load":
-                explicit_result = load_transaction(
-                    transactions[0].id, str(explicit_path), readonly=False
-                )
-            elif scenario == "list":
-                explicit_result = list_transactions(str(explicit_path), readonly=False)
+        with warnings.catch_warnings(record=True):
+            warnings.simplefilter("always")
+            if scenario == "list":
+                default_result = list_transactions(str(default_path))
             else:
-                explicit_result = list(iter_transactions(str(explicit_path), readonly=False))
+                default_result = list(iter_transactions(str(default_path)))
+        if scenario == "list":
+            explicit_result = list_transactions(str(explicit_path), readonly=False)
+        else:
+            explicit_result = list(iter_transactions(str(explicit_path), readonly=False))
 
-            assert default_result == explicit_result
-            assert self._schema_rows(str(default_path)) == self._schema_rows(
-                str(explicit_path)
-            )
+        assert default_result == explicit_result
+        assert self._schema_rows(str(default_path)) == self._schema_rows(
+            str(explicit_path)
+        )
 
     @pytest.mark.parametrize(
         "scenario",
@@ -4241,20 +4170,12 @@ class TestInspectionDefaultDeprecation:
     @pytest.mark.parametrize(
         "reader",
         [
-            pytest.param("load", id="INSP-10-load"),
             pytest.param("list", id="INSP-10-list"),
             pytest.param("iter", id="INSP-10-iter"),
         ],
     )
     def test_default_filters_show_warning_at_caller(self, reader, tmp_path) -> None:
-        if reader == "load":
-            call = (
-                "try:\n"
-                "    load_transaction('nope', db_path)\n"
-                "except KeyError:\n"
-                "    pass\n"
-            )
-        elif reader == "list":
+        if reader == "list":
             call = "list_transactions(db_path)\n"
         else:
             call = "list(iter_transactions(db_path))\n"

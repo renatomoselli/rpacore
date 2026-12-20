@@ -175,15 +175,23 @@ def require_current_schema(
     component: str,
     supported_version: int,
     label: str | None = None,
+    remedy: str | None = None,
 ) -> None:
-    """Require an inspection database to already use the current schema."""
+    """Require an inspection database to already use the current schema.
+
+    ``remedy`` is appended to the message as the caller's upgrade hint; callers
+    that pass nothing keep the plain diagnostic.
+    """
     current_version = component_schema_version(connection, component)
     if current_version != supported_version:
         display_name = label if label is not None else component
-        raise RuntimeError(
+        message = (
             f"Unsupported {display_name} schema version {current_version}; "
             f"expected {supported_version}; inspection does not migrate databases"
         )
+        if remedy is not None:
+            message += f"; {remedy}"
+        raise RuntimeError(message)
 
 
 def configure_rollback_journal(connection: sqlite3.Connection) -> str:

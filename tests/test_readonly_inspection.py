@@ -1,5 +1,7 @@
-"""Explicit transaction migration contracts (P10-181 S1)."""
+"""Explicit transaction migration and read-only inspection contracts (P10-181)."""
 
+import ast
+import logging
 import sqlite3
 from pathlib import Path
 
@@ -9,6 +11,7 @@ import rpacore
 import rpacore._sqlite as sqlite_module
 import rpacore._transaction_schema as transaction_schema_module
 import rpacore.persistence as persistence_module
+import rpacore.runner as runner_module
 from rpacore import (
     Transaction,
     TransactionDatabaseMigration,
@@ -16,6 +19,13 @@ from rpacore import (
     migrate_transaction_database,
     save_transaction,
 )
+from rpacore.credentials import EnvCredentialProvider
+from rpacore.engine import Engine
+from rpacore.queue import QueueItem, SqliteQueue
+from rpacore.recovery import resume_transaction
+from rpacore.runner import run_queue_loop
+from rpacore.status import Status
+from rpacore.step import Step
 from tests.test_persistence import create_legacy_db, create_versioned_db
 
 
@@ -384,3 +394,236 @@ def test_mig_08_held_write_lock_fails_visibly(tmp_path) -> None:
         holder.close()
 
     assert transaction_version(path) == 11
+
+
+def test_rdo_01_probe_p3_creates_nothing(tmp_path) -> None:
+    path = tmp_path / "typo.db"
+
+    with pytest.raises(FileNotFoundError) as excinfo:
+        load_transaction("nope", str(path))
+
+    assert str(path.resolve()) in str(excinfo.value)
+    assert list(tmp_path.iterdir()) == []
+
+
+@pytest.mark.parametrize("reader", ["load"], ids=["RDO-03-load"])
+def test_rdo_03_current_database_read_without_writing(reader, tmp_path) -> None:
+    source_path = tmp_path / "source.db"
+    transactions = [
+        Transaction(reference=f"current-{index}", definition_identity="tests.readonly/v1")
+        for index in range(3)
+    ]
+    for transaction in transactions:
+        save_transaction(transaction, str(source_path))
+    data = source_path.read_bytes()
+    default_path = tmp_path / "default.db"
+    explicit_path = tmp_path / "explicit.db"
+    default_path.write_bytes(data)
+    explicit_path.write_bytes(data)
+
+    before = snapshot(default_path)
+    if reader == "load":
+        default_result = load_transaction(transactions[0].id, str(default_path))
+        explicit_result = load_transaction(
+            transactions[0].id, str(explicit_path), readonly=False
+        )
+    else:  # pragma: no cover - the slice adds load; list and iter follow
+        raise AssertionError(reader)
+
+    assert default_result == explicit_result
+    assert snapshot(default_path) == before
+
+
+@pytest.mark.parametrize(
+    ("reader", "source_version"),
+    [("load", 0), ("load", 1), ("load", 11)],
+    ids=["RDO-05-load-legacy", "RDO-05-load-v1", "RDO-05-load-v11"],
+)
+def test_rdo_05_older_schema_refused_with_remedy(reader, source_version, tmp_path) -> None:
+    path = tmp_path / "transactions.db"
+    if source_version == 0:
+        create_legacy_db(str(path))
+    else:
+        create_versioned_db(str(path), source_version)
+    before = snapshot(path)
+
+    if reader == "load":
+        with pytest.raises(RuntimeError) as excinfo:
+            load_transaction("any", str(path))
+    else:  # pragma: no cover - the slice adds load; list, iter and query follow
+        raise AssertionError(reader)
+
+    message = str(excinfo.value)
+    assert f"Unsupported transaction schema version {source_version}; expected 12" in message
+    assert "inspection does not migrate databases" in message
+    assert "migrate_transaction_database" in message
+    assert snapshot(path) == before
+
+
+@pytest.mark.parametrize(
+    "state",
+    ["missing", "v11"],
+    ids=["RDO-08-load-missing", "RDO-08-load-v11"],
+)
+def test_rdo_08_explicit_writer_creates_or_migrates(state, tmp_path) -> None:
+    path = tmp_path / "transactions.db"
+
+    if state == "missing":
+        with pytest.raises(KeyError):
+            load_transaction("nope", str(path), readonly=False)
+    else:
+        transaction_id = create_versioned_db(str(path), 11)
+        loaded = load_transaction(transaction_id, str(path), readonly=False)
+        assert loaded.id == transaction_id
+
+    assert transaction_version(path) == 12
+
+
+class _NoopStep(Step):
+    def __init__(self) -> None:
+        super().__init__("noop", 1)
+
+    def execute(self, ctx) -> None:
+        pass
+
+
+def _downgrade_to_v11(path) -> None:
+    """Undo exactly what the v12 migration adds, as the installed smoke does."""
+    conn = sqlite3.connect(path)
+    try:
+        conn.execute("DROP TABLE transaction_purges")
+        conn.execute("DROP INDEX idx_exceptions_step_id")
+        conn.execute(
+            "UPDATE rpacore_schema_versions SET version = 11 WHERE component = 'transactions'"
+        )
+        conn.commit()
+    finally:
+        conn.close()
+    assert transaction_version(path) == 11
+
+
+@pytest.mark.parametrize(
+    "scenario",
+    ["save-missing", "resume-v11", "bound-load-v11", "queue-loop-missing", "queue-loop-v11"],
+    ids=[
+        "RDO-12-save-missing",
+        "RDO-12-resume-v11",
+        "RDO-12-bound-load-v11",
+        "RDO-12-queue-loop-missing",
+        "RDO-12-queue-loop-v11",
+    ],
+)
+def test_rdo_12_rpacore_writers_still_create_and_migrate(scenario, tmp_path) -> None:
+    path = tmp_path / "transactions.db"
+
+    if scenario == "save-missing":
+        save_transaction(
+            Transaction(reference="saved", definition_identity="tests.readonly/v1"),
+            str(path),
+        )
+    elif scenario == "resume-v11":
+        step = Step("interrupted", 1)
+        step.status = Status.IN_PROGRESS
+        transaction = Transaction(
+            reference="resume",
+            definition_identity="tests.readonly/v1",
+            status=Status.IN_PROGRESS,
+            steps=[step],
+        )
+        save_transaction(transaction, str(path))
+        _downgrade_to_v11(path)
+
+        resumed = resume_transaction(
+            transaction.id,
+            [Step("interrupted", 1)],
+            definition_identity=transaction.definition_identity,
+            db_path=str(path),
+        )
+
+        assert resumed.id == transaction.id
+    elif scenario == "bound-load-v11":
+        transaction = Transaction(reference="bound", definition_identity="tests.readonly/v1")
+        save_transaction(transaction, str(path))
+        _downgrade_to_v11(path)
+
+        loaded, revision = runner_module._load_bound_transaction_with_retries(
+            transaction.id,
+            db_path=str(path),
+            log=logging.getLogger(__name__),
+            queue_item_id="item-1",
+            worker_id="worker-1",
+            clock=runner_module._SYSTEM_CLOCK,
+        )
+
+        assert loaded.id == transaction.id
+        conn = sqlite3.connect(path)
+        try:
+            stored_revision = conn.execute(
+                "SELECT revision FROM transactions WHERE id = ?", (transaction.id,)
+            ).fetchone()[0]
+        finally:
+            conn.close()
+        assert revision == stored_revision
+    else:
+        if scenario == "queue-loop-v11":
+            save_transaction(
+                Transaction(reference="seed", definition_identity="tests.readonly/v1"),
+                str(path),
+            )
+            _downgrade_to_v11(path)
+        queue = SqliteQueue({"db_path": str(tmp_path / "queue.db"), "retry_delay": 0})
+        queue.add(QueueItem(reference="queued", payload={}))
+
+        summary = run_queue_loop(
+            queue,
+            Engine(max_retries=0),
+            lambda item: Transaction(
+                reference=item.reference,
+                definition_identity="tests.readonly/v1",
+                steps=[_NoopStep()],
+            ),
+            {},
+            EnvCredentialProvider(),
+            transaction_db_path=str(path),
+        )
+
+        assert summary.completed == 1
+
+    assert transaction_version(path) == 12
+
+
+def test_rdo_12_internal_calls_pass_readonly() -> None:
+    names = {
+        "load_transaction",
+        "list_transactions",
+        "iter_transactions",
+        "query_transactions",
+        "_load_transaction_with_revision",
+    }
+    root = Path(__file__).resolve().parents[1] / "rpacore"
+    bad: list[str] = []
+    seen: set[str] = set()
+    trees = {}
+    for source in root.rglob("*.py"):
+        tree = ast.parse(source.read_text(encoding="utf-8"))
+        trees[source.name] = tree
+        for call in ast.walk(tree):
+            if not isinstance(call, ast.Call):
+                continue
+            name = getattr(call.func, "id", getattr(call.func, "attr", None))
+            if name in names:
+                seen.add(name)
+                if not any(keyword.arg == "readonly" for keyword in call.keywords):
+                    bad.append(f"{source}:{call.lineno}")
+
+    assert bad == []
+    # Guard against the name extraction silently matching nothing.
+    assert seen
+    cli_queries = [
+        call
+        for call in ast.walk(trees["_transaction_cli.py"])
+        if isinstance(call, ast.Call) and getattr(call.func, "id", None) == "query_transactions"
+    ]
+    assert len(cli_queries) == 1
+    readonly = {keyword.arg: keyword.value for keyword in cli_queries[0].keywords}["readonly"]
+    assert isinstance(readonly, ast.Constant) and readonly.value is True
