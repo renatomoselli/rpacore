@@ -109,6 +109,12 @@ All notable user-facing changes are recorded here.
   caller's sink (for example logs, metrics, or an audit store) before the
   checkpoint that persists entries first appended in the run, where one is
   configured. No schema change and no examples-repository update is needed.
+- `migrate_transaction_database(db_path)` and the frozen
+  `TransactionDatabaseMigration` result (`previous_version`, `current_version`,
+  `journal_converted`, and a `migrated` property) upgrade a transaction
+  database explicitly, converting a WAL file to the rollback journal and
+  reporting what changed; it never creates a missing database. Both are
+  exported from top-level `rpacore`.
 - `rpacore queue add` adds one item or a whole JSON-lines file of items in one
   transaction, with `--once` skipping references already queued in any status,
   and `rpacore queue stats` reports counts by status, pending due/delayed/
@@ -169,6 +175,22 @@ All notable user-facing changes are recorded here.
   that assumed `transaction_started` opens every run now receives the resume
   facts first on a resumed run. No schema change and no examples-repository
   update is needed.
+- Breaking: transaction inspection is read-only by default in 0.5.
+  `load_transaction`, `list_transactions` and `iter_transactions` take
+  `readonly=True` by default and never create, migrate or lock a transaction
+  database for writing; `query_transactions` already defaulted read-only and now
+  shares the same opener and rejects a non-bool mode. A missing file raises
+  `FileNotFoundError`, an older schema raises `RuntimeError` naming
+  `migrate_transaction_database`, and a WAL or non-SQLite file is refused
+  before SQLite opens it (also for `rpacore transaction list`, `show` and
+  `export`). A non-bool `readonly`, including `readonly=None`, raises
+  `TypeError`; pass `readonly=False` to keep the writing behavior.
+  `list_transactions` and `iter_transactions` now reject a naive `datetime`
+  with `ValueError` and a `date` with `TypeError` for `since` instead of
+  warning. An examples-repository update is required:
+  `examples/json_event_log_processor/tests/unit/test_main_helpers.py` lists a
+  database that was never created and expects an empty result, which now
+  raises `FileNotFoundError`.
 
 ## v0.4.1 - 2026-12-12
 

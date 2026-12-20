@@ -580,9 +580,12 @@ Transaction commands inspect the SQLite database at `[storage].transaction_db_pa
 from `rpacore.toml`. Pass `--db path/to/rpacore.db` to use a specific database.
 Inspection opens an existing database through SQLite's read-only URI mode. It
 does not create a missing database, migrate an older schema, rewrite a future
-schema marker, or change journal mode. Missing or incompatible databases fail
-with an actionable diagnostic; initialize or migrate storage through the
-owning application version before inspecting it.
+schema marker, or change journal mode. A WAL database is refused before SQLite
+opens it, since a read-only open would leave `-wal` and `-shm` sidecars; convert
+it with `migrate_transaction_database` first. Missing or incompatible databases
+fail with an actionable diagnostic; upgrade storage with
+`migrate_transaction_database` or through the owning application version before
+inspecting it.
 
 ```bash
 rpacore transaction list
@@ -711,8 +714,8 @@ transaction databases are the same file). Its shape is checked against
 `tests/fixtures/record-contracts/cli-transaction-purge-v4.json`.
 
 The SQLite transaction schema is 12 and export is format v3; query/cursor-v1 is
-unchanged. A database still at schema 10 must be migrated by a write-capable
-call before read-only inspection works; see
+unchanged. A database still at schema 10 (or any older schema) is upgraded with
+`migrate_transaction_database` before read-only inspection works; see
 [Migrations](durability.md#migrations).
 
 Continue using the same filters and the returned `next_cursor` while

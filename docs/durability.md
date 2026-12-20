@@ -931,10 +931,11 @@ load_transaction(transaction_id, db_path="rpacore.db")
 list_transactions(db_path="rpacore.db")
 ```
 
-With `readonly=True` these loads require an existing current-schema database
-and never write. The default creates or migrates storage like
-`readonly=False`, and warns with `FutureWarning` when it does; in 0.5 the
-default becomes `readonly=True`.
+With `readonly=True` (the default) these loads require an existing
+current-schema database and never write. A missing file raises
+`FileNotFoundError`, and an older schema or a WAL-mode file raises
+`RuntimeError` naming `migrate_transaction_database`. Pass `readonly=False` to
+create or migrate storage as earlier releases did.
 
 Each individual transaction load captures its header, steps, exceptions,
 history, metadata and artifacts in one SQLite read transaction after schema
@@ -1082,6 +1083,16 @@ transaction schema and never migrates.
 Transaction schema migrations are explicit and sequential. The current latest
 transaction schema is version 12.
 
+`migrate_transaction_database(db_path)` is the explicit upgrade path for
+transaction storage. Stop workers and back up the database first. It never
+creates a missing file, leaves a current rollback-journal database untouched,
+converts a WAL file to the rollback journal, and returns a
+`TransactionDatabaseMigration` reporting the version it found, the current
+version and whether it converted the journal. Read-only inspection
+(`load_transaction`, `list_transactions`, `iter_transactions`,
+`query_transactions` and the `rpacore transaction` commands) never migrates;
+without this call or another write-capable path it refuses an older schema.
+
 Version 1 stores:
 
 - transactions
@@ -1154,8 +1165,8 @@ Version 11 adds `exceptions.original_exception_class`
 (`TEXT NOT NULL DEFAULT '[]'`). The migration adds only those two columns;
 every pre-existing row keeps its values. A legacy exception row therefore
 loads with an empty class and no causes — the class was not recorded, and no
-class is invented for it. A v10 database is migrated to schema 11 by a
-write-capable call such as `query_transactions(db_path, readonly=False)` or
+class is invented for it. A v10 database is upgraded to the current schema by
+`migrate_transaction_database(db_path)` or another write-capable call such as
 `save_transaction` before read-only inspection works: read-only paths refuse
 an un-migrated v10 file without writing it. After migration, a schema version
 11 database cannot be opened by an older rpacore; there is no downgrade path,
@@ -1165,8 +1176,9 @@ Version 12 adds the durable transaction purge record `transaction_purges`
 (`sequence`, `started_at`, nullable `finished_at`, `finished_before`, `statuses`,
 `operator`, `reason` and JSON `deleted` counts) and an index on
 `exceptions.step_id`, so deleting a step does not scan every exception row. It
-creates only the new table and index; every existing row keeps its values. A v11
-database is migrated by a write-capable call before read-only inspection works,
+creates only the new table and index; every existing row keeps its values. Run
+`migrate_transaction_database(db_path)` (or a write-capable call such as
+`save_transaction`) on a v11 database before read-only inspection works,
 and after migration a schema version 12 database cannot be opened by an older
 rpacore; there is no downgrade path, so stop workers and back up before
 upgrading.

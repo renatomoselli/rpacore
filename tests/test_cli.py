@@ -1010,7 +1010,9 @@ class TestCliTransaction:
         assert "Unsupported transaction schema version 99" in result.stderr
         assert db_path.read_bytes() == before
 
-    def test_transaction_list_does_not_change_journal_mode(self, tmp_path: Path) -> None:
+    def test_transaction_list_refuses_wal_without_changing_journal_mode(
+        self, tmp_path: Path
+    ) -> None:
         db_path = tmp_path / "transactions.db"
         save_transaction(Transaction(reference="journal"), str(db_path))
         conn = sqlite3.connect(db_path)
@@ -1021,7 +1023,10 @@ class TestCliTransaction:
 
         result = run_cli("transaction", "list", "--db", str(db_path), cwd=tmp_path)
 
-        assert result.returncode == 0
+        assert result.returncode == 1
+        assert result.stdout == ""
+        assert "uses the WAL journal" in result.stderr
+        assert "migrate_transaction_database" in result.stderr
         conn = sqlite3.connect(db_path)
         try:
             assert conn.execute("PRAGMA journal_mode").fetchone()[0] == "wal"
@@ -1341,7 +1346,7 @@ class TestCliTransaction:
         assert result == 0
         assert captured.err == ""
         assert json.loads(captured.out)["transactions"] == []
-        assert calls == [{"cursor": None, "limit": 1_000, "statuses": None, "since": None, "until": None, "reference": None, "metadata_filter": None}]
+        assert calls == [{"cursor": None, "limit": 1_000, "statuses": None, "since": None, "until": None, "reference": None, "metadata_filter": None, "readonly": True}]
 
     def test_transaction_export_follows_query_page_cursors(
         self,
@@ -1387,8 +1392,8 @@ class TestCliTransaction:
             transaction["id"] for transaction in json.loads(captured.out)["transactions"]
         ] == [first.id, second.id]
         assert calls == [
-            {"cursor": None, "limit": 1_000, "statuses": None, "since": None, "until": None, "reference": None, "metadata_filter": None},
-            {"cursor": "next-page", "limit": 1_000, "statuses": None, "since": None, "until": None, "reference": None, "metadata_filter": None},
+            {"cursor": None, "limit": 1_000, "statuses": None, "since": None, "until": None, "reference": None, "metadata_filter": None, "readonly": True},
+            {"cursor": "next-page", "limit": 1_000, "statuses": None, "since": None, "until": None, "reference": None, "metadata_filter": None, "readonly": True},
         ]
 
     def test_transaction_export_does_not_block_concurrent_checkpoint(
