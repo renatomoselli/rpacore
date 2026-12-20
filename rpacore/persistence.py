@@ -14,9 +14,11 @@ from rpacore._json_state import validate_json_object
 from rpacore._sqlite import (
     configure_rollback_journal,
     connect_sqlite,
+    database_header_journal_mode,
     ensure_database_compatibility,
     ensure_supported_schema,
     require_current_schema,
+    validate_durable_sqlite_path,
 )
 from rpacore._transaction_read import (
     _read_transaction_rows,
@@ -69,6 +71,19 @@ class TransactionPage:
     format_version: int = _QUERY_PAGE_FORMAT_VERSION
 
 
+@dataclass(frozen=True)
+class TransactionDatabaseMigration:
+    """What one migrate_transaction_database call found and left."""
+
+    previous_version: int  # 0: created before schema versions were recorded
+    current_version: int
+    journal_converted: bool  # this call switched a WAL file to the rollback journal
+
+    @property
+    def migrated(self) -> bool:
+        return self.previous_version != self.current_version
+
+
 class TransactionFenceError(RuntimeError):
     """Raised when a queue checkpoint no longer owns its claim or revision."""
 
@@ -105,7 +120,7 @@ def _prepare_inspection_schema(
             label="transaction",
         )
         return
-    if _ensure_schema(conn) and readonly is None:
+    if _ensure_schema(conn) != _TRANSACTION_SCHEMA_VERSION and readonly is None:
         warnings.warn(
             f"{function} created or migrated the transaction database because "
             "readonly defaults to False. In rpacore 0.5 the default becomes "
@@ -479,6 +494,42 @@ def _prepare_transaction_database(db_path: str) -> None:
         )
         configure_rollback_journal(conn)
         _ensure_schema(conn)
+    finally:
+        conn.close()
+
+
+def migrate_transaction_database(db_path: str) -> TransactionDatabaseMigration:
+    """Upgrade transaction storage to the current schema and report what changed.
+
+    Never creates a database: a missing file raises ``FileNotFoundError``. A
+    file already at the current schema in rollback-journal mode is returned
+    unchanged before any journal pragma or write lock. A WAL file is converted
+    to the rollback journal, and an older schema is migrated in one transaction.
+    """
+    validate_durable_sqlite_path(db_path, field="transaction_db_path")
+    conn = connect_sqlite(db_path, field="transaction_db_path", create=False)
+    try:
+        journal = database_header_journal_mode(db_path, field="transaction_db_path")
+        ensure_database_compatibility(conn)
+        version = ensure_supported_schema(
+            conn,
+            component=_TRANSACTION_SCHEMA_COMPONENT,
+            supported_version=_TRANSACTION_SCHEMA_VERSION,
+            label="transaction",
+        )
+        if version == _TRANSACTION_SCHEMA_VERSION and journal != "wal":
+            return TransactionDatabaseMigration(
+                previous_version=version,
+                current_version=_TRANSACTION_SCHEMA_VERSION,
+                journal_converted=False,
+            )
+        configure_rollback_journal(conn)
+        previous = _ensure_schema(conn)
+        return TransactionDatabaseMigration(
+            previous_version=previous,
+            current_version=_TRANSACTION_SCHEMA_VERSION,
+            journal_converted=journal == "wal",
+        )
     finally:
         conn.close()
 

@@ -30,11 +30,13 @@ from rpacore.notify import EmailNotifier, NotificationPolicy, Notifier, WebhookN
 from rpacore.outcome import OutcomeCategory, RetryDisposition
 from rpacore.paths import atomic_output_path, resolve_config_path, resolve_config_paths
 from rpacore.persistence import (
+    TransactionDatabaseMigration,
     TransactionFenceError,
     TransactionPage,
     TransactionSummary,
     list_transactions,
     load_transaction,
+    migrate_transaction_database,
     query_transactions,
     save_transaction,
 )
@@ -122,6 +124,7 @@ __all__ = [
     "SystemException",
     "TRANSACTION_FORMAT_VERSION",
     "Transaction",
+    "TransactionDatabaseMigration",
     "TransactionFenceError",
     "TransactionPage",
     "TransactionReport",
@@ -142,6 +145,7 @@ __all__ = [
     "load_config",
     "load_project_manifest",
     "load_transaction",
+    "migrate_transaction_database",
     "optional_config",
     "purge_queue_items",
     "purge_transactions",

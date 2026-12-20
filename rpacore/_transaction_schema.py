@@ -448,32 +448,31 @@ def _migrate_transactions_to_v12(conn: sqlite3.Connection) -> None:
     _record_component_schema_version(conn, _TRANSACTION_SCHEMA_COMPONENT, 12)
 
 
-def _ensure_schema(conn: sqlite3.Connection) -> bool:
+def _ensure_schema(conn: sqlite3.Connection) -> int:
     """Confirm a current transaction schema, or migrate it in one write transaction.
 
     Callers invoke this outside a transaction, so a migration never joins one.
-    Returns True only when this call committed a migration.
+    Returns the version found: the current version when no migration was
+    needed, otherwise the version read under the write lock before the
+    migration steps ran (0 for a database with no version table).
     """
     # Read compatibility and version without a transaction first: a current
     # schema needs no write lock, mirroring queue ``_ensure_schema``. A behind
     # schema is re-read under ``BEGIN IMMEDIATE`` below, because a concurrent
     # preparation may have migrated it in between.
     ensure_database_compatibility(conn)
-    if (
-        ensure_supported_schema(
-            conn,
-            component=_TRANSACTION_SCHEMA_COMPONENT,
-            supported_version=_TRANSACTION_SCHEMA_VERSION,
-            label="transaction",
-        )
-        == _TRANSACTION_SCHEMA_VERSION
-    ):
-        return False
+    found_version = ensure_supported_schema(
+        conn,
+        component=_TRANSACTION_SCHEMA_COMPONENT,
+        supported_version=_TRANSACTION_SCHEMA_VERSION,
+        label="transaction",
+    )
+    if found_version == _TRANSACTION_SCHEMA_VERSION:
+        return found_version
     # sqlite3's connection context manager does not begin a transaction for
     # DDL. Start one explicitly so a failed migration cannot leave its columns
     # or indexes ahead of the component schema marker.
     conn.execute("BEGIN IMMEDIATE")
-    migrated = False
     try:
         ensure_database_compatibility(conn)
         ensure_supported_schema(
@@ -483,11 +482,11 @@ def _ensure_schema(conn: sqlite3.Connection) -> bool:
             label="transaction",
         )
         ensure_schema_version_table(conn)
-        current_version = _component_schema_version(conn, _TRANSACTION_SCHEMA_COMPONENT)
+        previous_version = _component_schema_version(conn, _TRANSACTION_SCHEMA_COMPONENT)
+        current_version = previous_version
         # Pre-version-table private-development databases (version 0 with a
         # transactions table) are migrated by the v1 migration, which adds
         # missing columns without rewriting existing execution truth.
-        migrated = current_version < _TRANSACTION_SCHEMA_VERSION
         if current_version < 1:
             _migrate_transactions_to_v1(conn)
             current_version = 1
@@ -534,7 +533,7 @@ def _ensure_schema(conn: sqlite3.Connection) -> bool:
         raise
     else:
         conn.commit()
-    return migrated
+    return previous_version
 
 
 def _is_aware_timestamp(value: datetime) -> bool:

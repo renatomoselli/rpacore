@@ -38,12 +38,12 @@ _FROZEN_PUBLIC_EXPORTS = (
     "QueueProvider", "QueueRunSummary", "QueueStats", "QueueStatus", "QueueWorkerStopReason",
     "QueueWorkerSummary", "ReportRecord",
     "RetryDisposition", "RunSummaryFailure", "RunSummaryReport", "SqliteQueue", "Status", "Step", "StepReport",
-    "SystemException", "TRANSACTION_FORMAT_VERSION", "Transaction", "TransactionFenceError",
+    "SystemException", "TRANSACTION_FORMAT_VERSION", "Transaction", "TransactionDatabaseMigration", "TransactionFenceError",
     "TransactionPage", "TransactionReport", "TransactionSummary", "WebhookNotifier",
     "atomic_output_path", "bind_log_context", "build_credential_provider", "build_notifiers",
     "configure_logger", "dispatch", "execute_transaction", "find_project_manifest",
     "generate_report", "get_logger", "get_queue_item", "list_transactions", "load_config",
-    "load_project_manifest", "load_transaction", "optional_config", "purge_queue_items", "purge_transactions", "query_queue_attempts",
+    "load_project_manifest", "load_transaction", "migrate_transaction_database", "optional_config", "purge_queue_items", "purge_transactions", "query_queue_attempts",
     "query_queue_items", "query_queue_poison_events", "query_queue_stats", "query_transactions",
     "render_html", "render_json", "render_text", "require_config", "require_section",
     "resolve_config_path", "resolve_config_paths", "resolve_project_entrypoint",
@@ -154,7 +154,10 @@ from rpacore import (
     Status,
     SystemException,
     Transaction,
+    TransactionDatabaseMigration,
     generate_report,
+    load_transaction,
+    migrate_transaction_database,
     purge_queue_items,
     purge_transactions,
     query_queue_stats,
@@ -330,6 +333,45 @@ save_transaction(Transaction(id="query-smoke", reference="query-smoke"), "query-
 query_page = query_transactions("query-smoke.db")
 assert [summary.id for summary in query_page.transactions] == ["query-smoke"]
 assert query_page.format_version == 1
+
+typo_path = Path("typo.db")
+try:
+    load_transaction("nope", str(typo_path))
+except FileNotFoundError:
+    pass
+else:
+    raise SystemExit("default load created a missing transaction database")
+if list(Path(".").glob("typo.db*")):
+    raise SystemExit(f"default load left files behind: {list(Path('.').glob('typo.db*'))}")
+print("Installed read-only transaction inspection passed")
+
+upgrade_path = Path("upgrade-smoke.db")
+upgrade_transaction = Transaction(
+    reference="upgrade-smoke", definition_identity="installed-wheel-upgrade/v1"
+)
+save_transaction(upgrade_transaction, str(upgrade_path))
+upgrade_connection = sqlite3.connect(upgrade_path)
+try:
+    upgrade_connection.execute("DROP TABLE transaction_purges")
+    upgrade_connection.execute("DROP INDEX idx_exceptions_step_id")
+    upgrade_connection.execute(
+        "UPDATE rpacore_schema_versions SET version = 11 WHERE component = 'transactions'"
+    )
+    upgrade_connection.commit()
+finally:
+    upgrade_connection.close()
+try:
+    load_transaction(upgrade_transaction.id, str(upgrade_path))
+except RuntimeError as exc:
+    assert "migrate_transaction_database" in str(exc), exc
+else:
+    raise SystemExit("default load migrated an older transaction database")
+migration = migrate_transaction_database(str(upgrade_path))
+assert isinstance(migration, TransactionDatabaseMigration), migration
+assert (migration.previous_version, migration.current_version) == (11, 12), migration
+assert migration.migrated and not migration.journal_converted, migration
+assert load_transaction(upgrade_transaction.id, str(upgrade_path)).id == upgrade_transaction.id
+print("Installed explicit transaction migration passed")
 log_stream = io.StringIO()
 log = configure_logger(fmt="json", stream=log_stream)
 with bind_log_context(transaction_id="installed-wheel-log"):

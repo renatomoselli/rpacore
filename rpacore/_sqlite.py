@@ -34,15 +34,22 @@ def connect_sqlite(
     *,
     field: str,
     readonly: bool = False,
+    create: bool = True,
 ) -> sqlite3.Connection:
-    """Open a validated SQLite file with common connection-local safety settings."""
+    """Open a validated SQLite file with common connection-local safety settings.
+
+    ``create=False`` opens an existing file read-write (``mode=rw``) so a path
+    that disappears after the existence check raises instead of creating a file.
+    ``readonly=True`` never creates and ignores ``create``.
+    """
     validated = validate_durable_sqlite_path(db_path, field=field)
-    if readonly:
+    if readonly or not create:
         resolved = Path(validated).resolve()
         if not resolved.is_file():
             raise FileNotFoundError(f"SQLite database not found: {resolved}")
+        mode = "ro" if readonly else "rw"
         connection = sqlite3.connect(
-            f"{resolved.as_uri()}?mode=ro",
+            f"{resolved.as_uri()}?mode={mode}",
             uri=True,
             timeout=1,
         )
