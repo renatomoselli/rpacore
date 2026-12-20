@@ -385,7 +385,11 @@ def test_wal_conversion_and_active_checkpoint_rejection(tmp_path, wal_target):
             claim_token=claim.claim_token, expected_revision=1,
         )
     assert transaction_path.read_bytes() == before
-    assert load_transaction(transaction.id, str(transaction_path), readonly=True).state == {"original": True}
+    with closing(sqlite3.connect(transaction_path)) as connection:
+        stored = connection.execute(
+            "SELECT state FROM transactions WHERE id = ?", (transaction.id,)
+        ).fetchone()[0]
+    assert json.loads(stored) == {"original": True}
 
 
 _SNAPSHOT_WRITER = """

@@ -5,6 +5,7 @@ import inspect
 import logging
 import sqlite3
 import time
+from datetime import datetime, timezone
 from pathlib import Path
 
 import pytest
@@ -20,6 +21,8 @@ from rpacore import (
     list_transactions,
     load_transaction,
     migrate_transaction_database,
+    purge_transactions,
+    query_queue_items,
     query_transactions,
     save_transaction,
 )
@@ -661,6 +664,129 @@ def test_rdo_10_non_bool_readonly_refused_before_io(reader, value, tmp_path) -> 
     assert repr(value) in str(excinfo.value)
     assert not path.exists()
     assert list(tmp_path.iterdir()) == []
+
+
+@pytest.mark.parametrize("reader", ["load-default", "load-readonly", "list", "iter", "query"],
+    ids=["RDO-06-load-default", "RDO-06-load-readonly", "RDO-06-list", "RDO-06-iter", "RDO-06-query"],
+)
+def test_rdo_06_wal_refused_before_open(reader, tmp_path) -> None:
+    path = tmp_path / "transactions.db"
+    transaction = Transaction(reference="wal", definition_identity="tests.readonly/v1")
+    save_transaction(transaction, str(path))
+    switch_to_wal(path)
+    assert not Path(f"{path}-wal").exists()
+    before = snapshot(path)
+
+    with pytest.raises(RuntimeError) as excinfo:
+        if reader == "load-default":
+            load_transaction(transaction.id, str(path))
+        elif reader == "load-readonly":
+            load_transaction(transaction.id, str(path), readonly=True)
+        elif reader == "list":
+            list_transactions(str(path))
+        elif reader == "iter":
+            list(iter_transactions(str(path)))
+        else:
+            query_transactions(str(path))
+
+    assert type(excinfo.value) is RuntimeError
+    message = str(excinfo.value)
+    assert "uses the WAL journal" in message
+    assert "migrate_transaction_database" in message
+    assert snapshot(path) == before
+    assert not Path(f"{path}-wal").exists()
+    assert not Path(f"{path}-shm").exists()
+
+
+@pytest.mark.parametrize("component", ["queue", "purge"], ids=["RDO-06-queue", "RDO-06-purge"])
+def test_rdo_06_queue_and_purge_messages_unchanged(component, tmp_path) -> None:
+    if component == "queue":
+        path = tmp_path / "queue.db"
+        queue = SqliteQueue({"db_path": str(path)})
+        queue.add(QueueItem(reference="queued", payload={}))
+        switch_to_wal(path)
+        before = snapshot(path)
+        with pytest.raises(RuntimeError) as excinfo:
+            query_queue_items(str(path))
+        expected = (
+            f"Queue database uses the WAL journal, which read-only inspection "
+            f"does not open: {path}"
+        )
+    else:
+        path = tmp_path / "transactions.db"
+        save_transaction(
+            Transaction(reference="wal", definition_identity="tests.readonly/v1"),
+            str(path),
+        )
+        switch_to_wal(path)
+        before = snapshot(path)
+        with pytest.raises(RuntimeError) as excinfo:
+            purge_transactions(
+                str(path),
+                finished_before=datetime.now(timezone.utc),
+                queue_db_path=None,
+                dry_run=True,
+            )
+        expected = (
+            f"Transaction database uses the WAL journal, which a dry run "
+            f"does not open: {path}"
+        )
+
+    assert str(excinfo.value) == expected
+    assert snapshot(path) == before
+
+
+@pytest.mark.parametrize("reader", ["load", "list", "iter", "query"], ids=["RDO-07-load", "RDO-07-list", "RDO-07-iter", "RDO-07-query"])
+def test_rdo_07_not_sqlite_refused(reader, tmp_path) -> None:
+    path = tmp_path / "garbage.db"
+    path.write_bytes(b"x" * 4096)
+    before = path.read_bytes()
+
+    with pytest.raises(RuntimeError) as excinfo:
+        if reader == "load":
+            load_transaction("any", str(path))
+        elif reader == "list":
+            list_transactions(str(path))
+        elif reader == "iter":
+            list(iter_transactions(str(path)))
+        else:
+            query_transactions(str(path))
+
+    assert str(excinfo.value) == f"Transaction database is not an SQLite database: {path}"
+    assert path.read_bytes() == before
+    assert not Path(f"{path}-wal").exists()
+    assert not Path(f"{path}-shm").exists()
+
+
+def test_rdo_07_empty_file_refused(tmp_path) -> None:
+    path = tmp_path / "empty.db"
+    path.write_bytes(b"")
+
+    with pytest.raises(RuntimeError) as excinfo:
+        load_transaction("any", str(path))
+
+    assert str(excinfo.value) == f"Transaction database is not an SQLite database: {path}"
+    assert path.read_bytes() == b""
+
+
+def test_rdo_03_listing_probes_header_once(tmp_path, monkeypatch) -> None:
+    path = str(tmp_path / "transactions.db")
+    for index in range(3):
+        save_transaction(
+            Transaction(reference=f"t{index}", definition_identity="tests.readonly/v1"), path
+        )
+    calls = []
+    real_probe = persistence_module.require_rollback_journal_header
+
+    def counting_probe(*args, **kwargs):
+        calls.append(args)
+        return real_probe(*args, **kwargs)
+
+    monkeypatch.setattr(persistence_module, "require_rollback_journal_header", counting_probe)
+
+    assert len(list_transactions(path)) == 3
+    assert len(list(iter_transactions(path))) == 3
+    assert len(calls) == 2
 
 
 class _NoopStep(Step):

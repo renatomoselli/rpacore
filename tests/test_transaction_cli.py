@@ -5,7 +5,6 @@ import json
 import sqlite3
 from contextlib import closing
 from datetime import datetime, timezone
-from pathlib import Path
 
 import pytest
 
@@ -264,21 +263,35 @@ def test_selected_record_deleted_before_load_fails(tmp_path, capsys, monkeypatch
     invoke(capsys, db, "export", "--transaction-id", "selected", "--format", format, code=1)
 
 
-def test_wal_inspection_preserves_quiescent_database(tmp_path, capsys):
+@pytest.mark.parametrize(
+    ("command", "options"),
+    [
+        ("list", ("--json",)),
+        ("show", ("selected", "--json")),
+        ("export", ("--transaction-id", "selected", "--format", "json")),
+        ("export", ("--transaction-id", "selected", "--format", "ndjson")),
+    ],
+    ids=["RDO-06-cli-list", "RDO-06-cli-show", "RDO-06-cli-export", "RDO-06-cli-export-ndjson"],
+)
+def test_rdo_06_wal_refused_by_transaction_cli(
+    tmp_path, capsys, command, options
+):
     db = tmp_path / "wal.db"
     save_transaction(Transaction(id="selected", reference="wal"), str(db))
-    with sqlite3.connect(db) as conn:
-        assert conn.execute("PRAGMA journal_mode=WAL").fetchone()[0] == "wal"
-        conn.execute("CREATE TABLE sentinel (value INTEGER)")
-        conn.commit()
-        # Initialize the reader mark before the byte snapshot, as in existing WAL policy.
-        invoke(capsys, db, "list", "--json")
-        before = snapshot(db)
-        invoke(capsys, db, "list", "--json")
-        invoke(capsys, db, "show", "selected", "--json")
-        for format in ("json", "ndjson"):
-            invoke(capsys, db, "export", "--transaction-id", "selected", "--format", format)
-        assert snapshot(db) == before
+    connection = sqlite3.connect(db)
+    try:
+        assert connection.execute("PRAGMA journal_mode=WAL").fetchone()[0] == "wal"
+    finally:
+        connection.close()
+    before = snapshot(db)
+
+    stderr = invoke(capsys, db, command, *options, code=1)
+
+    assert "uses the WAL journal" in stderr
+    assert "migrate_transaction_database" in stderr
+    assert snapshot(db) == before
+    assert not (tmp_path / "wal.db-wal").exists()
+    assert not (tmp_path / "wal.db-shm").exists()
 
 
 @pytest.mark.parametrize("export_format", ["json", "ndjson"])

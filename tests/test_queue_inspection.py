@@ -298,6 +298,7 @@ def test_exclusive_lock_fails_without_mutation(queue_path):
 
 def test_permission_failure_is_propagated_and_connections_close(queue_path, monkeypatch):
     import rpacore._queue_read as reads
+    import rpacore._sqlite as sqlite_module
     original = reads.connect_sqlite
     connections = []
     def track(*args, **kwargs):
@@ -317,7 +318,7 @@ def test_permission_failure_is_propagated_and_connections_close(queue_path, monk
             conn.execute("SELECT 1")
     def denied(*args, **kwargs):
         raise PermissionError("private-file-marker")
-    monkeypatch.setattr(reads, "database_header_journal_mode", denied)
+    monkeypatch.setattr(sqlite_module, "database_header_journal_mode", denied)
     before = snapshot(queue_path)
     for read in READS:
         with pytest.raises(PermissionError):

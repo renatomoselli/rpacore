@@ -19,6 +19,7 @@ from rpacore._sqlite import (
     ensure_database_compatibility,
     ensure_supported_schema,
     require_current_schema,
+    require_rollback_journal_header,
     validate_durable_sqlite_path,
 )
 from rpacore._transaction_read import (
@@ -91,6 +92,9 @@ class TransactionFenceError(RuntimeError):
 
 
 _MIGRATE_REMEDY = "call migrate_transaction_database() to upgrade the database"
+_WAL_REMEDY = (
+    "call migrate_transaction_database() to convert the database to the rollback journal"
+)
 
 
 def _connect(db_path: str, *, readonly: bool = False) -> sqlite3.Connection:
@@ -137,6 +141,14 @@ def _open_for_inspection(
             raise
         return conn
     _require_existing_file(db_path)
+    if probe_header:
+        require_rollback_journal_header(
+            db_path,
+            field="transaction_db_path",
+            label="transaction",
+            reader="read-only inspection",
+            remedy=_WAL_REMEDY,
+        )
     conn = _connect(db_path, readonly=True)
     try:
         ensure_database_compatibility(conn)

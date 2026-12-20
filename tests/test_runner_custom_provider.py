@@ -592,9 +592,7 @@ def test_local_save_rejects_non_delete_journal_mode(tmp_path) -> None:
         expected_revision=0,
         initial=True,
     )
-    before = serialize_transaction(
-        load_transaction(transaction.id, str(db_path), readonly=True)
-    )
+    before = transaction_storage_snapshot(str(db_path), transaction.id)
     conn = sqlite3.connect(str(db_path))
     try:
         assert conn.execute("PRAGMA journal_mode=WAL").fetchone()[0].lower() == "wal"
@@ -610,9 +608,7 @@ def test_local_save_rejects_non_delete_journal_mode(tmp_path) -> None:
             expected_revision=1,
         )
 
-    after = serialize_transaction(
-        load_transaction(transaction.id, str(db_path), readonly=True)
-    )
+    after = transaction_storage_snapshot(str(db_path), transaction.id)
     assert after == before
 
 

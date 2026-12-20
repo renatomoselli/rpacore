@@ -237,3 +237,32 @@ def database_header_journal_mode(db_path: str, *, field: str) -> str:
     if header[:16] != b"SQLite format 3\x00":
         return "not_sqlite"
     return "wal" if header[18:20] == b"\x02\x02" else "delete"
+
+
+def require_rollback_journal_header(
+    db_path: str,
+    *,
+    field: str,
+    label: str,
+    reader: str,
+    remedy: str | None = None,
+) -> None:
+    """Refuse a non-SQLite or WAL file before SQLite opens it.
+
+    Reads only the 100-byte header, so no ``-wal`` or ``-shm`` sidecar is
+    created. ``reader`` names the operation that will not open the file and
+    ``remedy`` is appended as the caller's upgrade hint.
+    """
+    journal_mode = database_header_journal_mode(db_path, field=field)
+    if journal_mode == "not_sqlite":
+        raise RuntimeError(
+            f"{label.capitalize()} database is not an SQLite database: {db_path}"
+        )
+    if journal_mode == "wal":
+        message = (
+            f"{label.capitalize()} database uses the WAL journal, "
+            f"which {reader} does not open: {db_path}"
+        )
+        if remedy is not None:
+            message += f"; {remedy}"
+        raise RuntimeError(message)

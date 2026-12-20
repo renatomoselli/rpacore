@@ -29,9 +29,9 @@ from rpacore._queue_retry import (
 from rpacore._sqlite import (
     QUEUE_SCHEMA_VERSION,
     connect_sqlite,
-    database_header_journal_mode,
     ensure_database_compatibility,
     require_current_schema,
+    require_rollback_journal_header,
 )
 from rpacore._validation import type_error, value_error
 
@@ -162,17 +162,12 @@ def open_readonly_queue(db_path: str) -> sqlite3.Connection:
     fail here without creating, migrating, or repairing the database or its
     sidecars.
     """
-    header_journal_mode = database_header_journal_mode(
+    require_rollback_journal_header(
         db_path,
         field=QUEUE_DB_FIELD,
+        label="queue",
+        reader="read-only inspection",
     )
-    if header_journal_mode == "not_sqlite":
-        raise RuntimeError(f"Queue database is not an SQLite database: {db_path}")
-    if header_journal_mode == "wal":
-        raise RuntimeError(
-            f"Queue database uses the WAL journal, which read-only inspection "
-            f"does not open: {db_path}"
-        )
     connection = connect_sqlite(db_path, field=QUEUE_DB_FIELD, readonly=True)
     try:
         ensure_database_compatibility(connection)

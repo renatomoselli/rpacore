@@ -46,10 +46,10 @@ from rpacore._sqlite import (
     QUEUE_SCHEMA_VERSION,
     TRANSACTION_SCHEMA_VERSION,
     connect_sqlite,
-    database_header_journal_mode,
     ensure_database_compatibility,
     qualified_schema_version,
     require_delete_journal_mode,
+    require_rollback_journal_header,
 )
 from rpacore._validation import type_error, value_error
 from rpacore.queue import QueueStatus, _admin_reason, _prepare_queue_database
@@ -750,7 +750,12 @@ def _open_readonly_database(path: Path, component: str) -> sqlite3.Connection:
     refused without creating or touching its sidecars.
     """
     label, _ = _COMPONENT_VERSIONS[component]
-    _require_readable_header(path, label=label)
+    require_rollback_journal_header(
+        str(path),
+        field=f"{label}_db_path",
+        label=label,
+        reader="a dry run",
+    )
     conn = connect_sqlite(str(path), field=f"{label}_db_path", readonly=True)
     try:
         ensure_database_compatibility(conn)
@@ -766,24 +771,14 @@ def _attach_readonly(
 ) -> None:
     """Attach another database read-only after probing its header."""
     label, _ = _COMPONENT_VERSIONS[component]
-    _require_readable_header(path, label=label)
+    require_rollback_journal_header(
+        str(path),
+        field=f"{label}_db_path",
+        label=label,
+        reader="a dry run",
+    )
     conn.execute(f"ATTACH DATABASE ? AS {schema}", (f"{path.as_uri()}?mode=ro",))
     _require_current(conn, schema, component)
-
-
-def _require_readable_header(path: Path, *, label: str) -> None:
-    header_journal_mode = database_header_journal_mode(
-        str(path), field=f"{label}_db_path"
-    )
-    if header_journal_mode == "not_sqlite":
-        raise RuntimeError(
-            f"{label.capitalize()} database is not an SQLite database: {path}"
-        )
-    if header_journal_mode == "wal":
-        raise RuntimeError(
-            f"{label.capitalize()} database uses the WAL journal, which a dry run "
-            f"does not open: {path}"
-        )
 
 
 def _require_current(conn: sqlite3.Connection, schema: str, component: str) -> None:
