@@ -2,13 +2,15 @@
 
 from __future__ import annotations
 
+import os
 from collections import Counter
 from dataclasses import dataclass
 from difflib import get_close_matches
 from pathlib import Path
 
-from rpacore._config_env import StaticCredentials
-from rpacore._doctor_check import NOT_APPLICABLE, PASS, WARNING, DoctorCheck, input_failure
+from rpacore._config_env import PREFIX, StaticCredentials
+from rpacore._doctor_check import FAIL, NOT_APPLICABLE, PASS, WARNING, DoctorCheck, input_failure
+from rpacore._doctor_errors import input_error_details
 from rpacore._notify_transport import is_cleartext_remote_url
 from rpacore.config import _DEFAULTS, _load_config
 from rpacore.manifest import ProjectManifest
@@ -97,11 +99,29 @@ def _invalid_sections(source: dict[str, object]) -> list[str]:
     return invalid
 
 
+def _config_failure(exc: Exception) -> DoctorCheck:
+    """Report a refused override by cause and variable names; drop every value."""
+    variables = getattr(exc, "variables", None)
+    if variables:
+        cause = str(input_error_details(exc)["cause"])
+        names = list(variables)
+        return DoctorCheck(
+            "project.config",
+            FAIL,
+            f"Configuration environment override: {cause} ({', '.join(names)}); "
+            "check each variable's name and value",
+            {"cause": cause, "variables": names},
+        )
+    return input_failure("project.config", "Configuration file", exc)
+
+
 def discover_config(
     *,
     config_path: str | None,
     manifest: ProjectManifest | None,
 ) -> tuple[dict[str, object] | None, list[DoctorCheck]]:
+    environ = dict(os.environ)
+    has_overrides = any(name.upper().startswith(PREFIX) for name in environ)
     explicit = config_path is not None
     candidate: Path | None = None
     if config_path is not None:
@@ -115,35 +135,53 @@ def discover_config(
     except FileNotFoundError as exc:
         if explicit:
             return None, [input_failure("project.config", "Configuration file", exc)]
-        return None, [DoctorCheck("project.config", NOT_APPLICABLE, "No configuration file selected")]
+        if not has_overrides:
+            return None, [DoctorCheck("project.config", NOT_APPLICABLE, "No configuration file selected")]
+        try:
+            loaded = _load_config(candidate, environ=environ)
+        except Exception as exc:
+            return None, [_config_failure(exc)]
+        count = len(loaded.overrides)
+        return loaded.config, [DoctorCheck(
+            "project.config",
+            PASS,
+            f"No configuration file; {count} environment override(s) apply to the defaults",
+            {"overrides": list(loaded.overrides)},
+        )]
     except Exception as exc:
         return None, [input_failure("project.config", "Configuration file", exc)]
     try:
-        loaded = _load_config(candidate, require_file=True)
+        loaded = _load_config(candidate, require_file=True, environ=environ)
     except Exception as exc:
-        return None, [input_failure("project.config", "Configuration file", exc)]
-    config, source = loaded.config, loaded.source
+        return None, [_config_failure(exc)]
+    config, source, overrides = loaded.config, loaded.source, loaded.overrides
     queue = config.get("queue")
     if queue is not None and not isinstance(queue, dict):
         return None, [input_failure("project.config", "Configuration file", TypeError())]
     typos = _typo_advisories(source)
     advisories = [typo.to_dict() for typo in typos]
     explanations = [typo.explanation() for typo in typos]
-    if manifest is not None and "transaction_db_path" in source:
+    if manifest is not None and ("transaction_db_path" in source or "transaction_db_path" in overrides):
         if Path(str(config["transaction_db_path"])).resolve() != Path(manifest.transaction_db_path).resolve():
             advisories.append({"code": "transaction_path_mismatch"})
             explanations.append(
                 "Explicit config transaction path differs from the manifest; generated/CLI-managed projects use "
                 "manifest storage, while library applications choose their storage explicitly"
             )
-    for setting in _cleartext_advisories(source):
+    for setting in _cleartext_advisories(config):
         advisories.append({"code": "notification_cleartext_transport", "setting": setting})
         explanations.append(f"{setting} sends notification content without encryption")
-    for setting in _invalid_sections(source):
+    for setting in _invalid_sections(config):
         advisories.append({"code": "notification_section_invalid", "setting": setting})
         explanations.append(f"{setting} would be rejected when notifiers are built")
+    details: dict[str, object] = {}
+    if advisories:
+        details["advisories"] = advisories
+    if overrides:
+        details["overrides"] = list(overrides)
+    suffix = f"; {len(overrides)} environment override(s) apply" if overrides else ""
     if not advisories:
-        return config, [DoctorCheck("project.config", PASS, "Configuration file is valid")]
+        return config, [DoctorCheck("project.config", PASS, f"Configuration file is valid{suffix}", details)]
     return config, [DoctorCheck(
-        "project.config", WARNING, "; ".join(explanations), {"advisories": advisories},
+        "project.config", WARNING, "; ".join(explanations) + suffix, details,
     )]

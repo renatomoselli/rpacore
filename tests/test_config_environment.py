@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import inspect
+import json
 import math
 import socket
 import tomllib
@@ -21,10 +22,11 @@ from rpacore._config_env import (
     variable_name,
 )
 from rpacore._doctor_config import _CONTEXT_KEYS
+from rpacore.cli import main as cli_main
 from rpacore.config import _load_config, load_config
 from rpacore.credentials import EnvCredentialProvider
 from rpacore.notify import EmailNotifier, WebhookNotifier, build_notifiers
-from rpacore.queue import SqliteQueue
+from rpacore.queue import QueueItem, SqliteQueue
 
 MARKER = "secret-7f3a"
 INVALID_TOML = "this is not TOML [\n"
@@ -956,3 +958,312 @@ def test_env_16_consumers_use_overrides(tmp_path: Path, case: str) -> None:
         (notifier,) = build_notifiers(config, EnvCredentialProvider())
         assert isinstance(notifier, WebhookNotifier)
         assert notifier.url == "https://hooks-7f3a.example/x"
+
+
+# DOCTOR-01..06
+
+
+def _project(tmp_path: Path, config: str | None) -> Path:
+    """A generated project: manifest plus sibling config.toml (omitted when None)."""
+    project = tmp_path / "project"
+    project.mkdir()
+    (project / "rpacore.toml").write_text(
+        '[project]\nentrypoint = "main:main"\n\n[storage]\ntransaction_db_path = "manifest.db"\n',
+        encoding="utf-8",
+    )
+    (project / "main.py").write_text("def main():\n    return None\n", encoding="utf-8")
+    if config is not None:
+        (project / "config.toml").write_text(config, encoding="utf-8")
+    return project
+
+
+def _run_doctor(
+    capsys: pytest.CaptureFixture[str], *args: str
+) -> tuple[int, str, str]:
+    code = cli_main(["doctor", *args])
+    captured = capsys.readouterr()
+    return code, captured.out, captured.err
+
+
+def _config_check(output: str) -> dict[str, object]:
+    payload = json.loads(output)
+    checks = [check for check in payload["checks"] if check["id"] == "project.config"]
+    assert len(checks) == 1
+    return checks[0]
+
+
+def _set(monkeypatch: pytest.MonkeyPatch, environ: Mapping[str, str]) -> None:
+    for name, value in environ.items():
+        monkeypatch.setenv(name, value)
+
+
+@pytest.mark.parametrize("case", ["DOCTOR-01-pass", "DOCTOR-01-warning"])
+def test_doctor_01_overrides_listed_by_setting(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+    case: str,
+) -> None:
+    source = 'log_level = "INFO"\n'
+    if case == "DOCTOR-01-warning":
+        source += "max_retry = 3\n"
+    project = _project(tmp_path, source)
+    monkeypatch.chdir(project)
+    _set(monkeypatch, {"RPACORE__LOG_LEVEL": "DEBUG", "RPACORE__QUEUE__DB_PATH": "other.db"})
+
+    code, out, err = _run_doctor(capsys, "--json")
+
+    check = _config_check(out)
+    assert err == ""
+    assert code == 0
+    assert check["details"] == {
+        **({"advisories": [
+            {"code": "possible_framework_key_typo", "suggested_key": "max_retries", "count": 1}
+        ]} if case == "DOCTOR-01-warning" else {}),
+        "overrides": ["log_level", "queue.db_path"],
+    }
+    assert "2 environment override(s) apply" in str(check["summary"])
+    if case == "DOCTOR-01-pass":
+        assert check["status"] == "pass"
+    else:
+        assert check["status"] == "warning"
+        assert str(check["summary"]).startswith(
+            "Inspect 1 unrecognized key(s) near max_retries for a possible typo"
+        )
+
+
+_EMAIL_CONFIG = (
+    '[notification.email]\nhost = "smtp.example.com"\n'
+    'from_addr = "rpacore@example.com"\nto_addrs = "admin@example.com"\n'
+)
+
+
+@pytest.mark.parametrize(
+    ("environ", "formats", "marker"),
+    [
+        pytest.param(
+            {"RPACORE__NOTIFICATION__EMAIL__HOST": "smtp-json-7f3a.example"},
+            (("--json",),),
+            "7f3a",
+            id="DOCTOR-02-valid-json",
+        ),
+        pytest.param(
+            {"RPACORE__NOTIFICATION__EMAIL__HOST": "smtp-human-7f3a.example"},
+            ((),),
+            "7f3a",
+            id="DOCTOR-02-valid-human",
+        ),
+        pytest.param(
+            {"RPACORE__QUEUE__LEASE_TIMEOUT": "secret-7f3a"},
+            ((), ("--json",)),
+            "secret-7f3a",
+            id="DOCTOR-02-unparsable",
+        ),
+        pytest.param(
+            {"RPACORE__LOG_FORMAT": "secret-7f3a"},
+            ((), ("--json",)),
+            "secret-7f3a",
+            id="DOCTOR-02-invalid",
+        ),
+        pytest.param(
+            {"RPACORE__NOPE": "secret-7f3a"},
+            ((), ("--json",)),
+            "secret-7f3a",
+            id="DOCTOR-02-unknown",
+        ),
+    ],
+)
+def test_doctor_02_output_never_contains_values(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+    environ: Mapping[str, str],
+    formats: tuple[tuple[str, ...], ...],
+    marker: str,
+) -> None:
+    project = _project(tmp_path, _EMAIL_CONFIG)
+    monkeypatch.chdir(project)
+    _set(monkeypatch, environ)
+
+    for args in formats:
+        _, out, err = _run_doctor(capsys, *args)
+        assert marker not in out + err
+
+
+@pytest.mark.parametrize(
+    ("variable", "value"),
+    [
+        pytest.param("RPACORE__NOPE", "x", id="DOCTOR-03-unknown"),
+        pytest.param("RPACORE__QUEUE__LEASE_TIMEOUT", "x", id="DOCTOR-03-unparsable"),
+        pytest.param("RPACORE__LOG_FORMAT", "xml", id="DOCTOR-03-invalid"),
+    ],
+)
+def test_doctor_03_bad_override_fails_check(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+    variable: str,
+    value: str,
+) -> None:
+    project = _project(tmp_path, "")
+    monkeypatch.chdir(project)
+    monkeypatch.setenv(variable, value)
+
+    code, out, err = _run_doctor(capsys, "--json")
+
+    check = _config_check(out)
+    assert code == 1
+    assert err == ""
+    assert check["status"] == "fail"
+    assert check["details"] == {"cause": "invalid_value", "variables": [variable]}
+    assert variable in str(check["summary"])
+    assert "check each variable's name and value" in str(check["summary"])
+
+
+@pytest.mark.parametrize(
+    ("environ", "expected"),
+    [
+        pytest.param({"RPACORE__LOG_LEVEL": "DEBUG"}, "valid", id="DOCTOR-04-valid"),
+        pytest.param({"RPACORE__NOPE": "x"}, "invalid", id="DOCTOR-04-invalid"),
+        pytest.param({}, "none", id="DOCTOR-04-none"),
+    ],
+)
+def test_doctor_04_absent_config_with_overrides(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+    environ: Mapping[str, str],
+    expected: str,
+) -> None:
+    project = _project(tmp_path, None)
+    monkeypatch.chdir(project)
+    _set(monkeypatch, environ)
+
+    code, out, err = _run_doctor(capsys, "--json")
+
+    check = _config_check(out)
+    assert err == ""
+    if expected == "valid":
+        assert code == 0
+        assert check["status"] == "pass"
+        assert check["details"] == {"overrides": ["log_level"]}
+        assert check["summary"] == (
+            "No configuration file; 1 environment override(s) apply to the defaults"
+        )
+    elif expected == "invalid":
+        assert code == 1
+        assert check["status"] == "fail"
+        assert check["details"] == {"cause": "invalid_value", "variables": ["RPACORE__NOPE"]}
+    else:
+        assert code == 0
+        assert check == {
+            "id": "project.config",
+            "status": "not_applicable",
+            "summary": "No configuration file selected",
+            "details": {},
+        }
+
+
+@pytest.mark.parametrize(
+    "case",
+    ["DOCTOR-05-queue-path", "DOCTOR-05-cleartext", "DOCTOR-05-path-mismatch"],
+)
+def test_doctor_05_effective_config_drives_checks(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+    case: str,
+) -> None:
+    if case == "DOCTOR-05-queue-path":
+        project = _project(tmp_path, '[queue]\ndb_path = "missing.db"\n')
+        database = project / "current.db"
+        queue = SqliteQueue({"db_path": str(database)})
+        queue.add(QueueItem(reference="one", payload={}))
+        monkeypatch.setenv("RPACORE__QUEUE__DB_PATH", str(database))
+    elif case == "DOCTOR-05-cleartext":
+        project = _project(
+            tmp_path, '[notification.webhook]\nurl = "https://hooks.example.com/x"\n'
+        )
+        monkeypatch.setenv(
+            "RPACORE__NOTIFICATION__WEBHOOK__URL", "http://hooks.example.com/x"
+        )
+    else:
+        project = _project(tmp_path, "")
+        monkeypatch.setenv("RPACORE__TRANSACTION_DB_PATH", "elsewhere.db")
+    monkeypatch.chdir(project)
+
+    _, out, err = _run_doctor(capsys, "--json")
+
+    checks = {check["id"]: check for check in json.loads(out)["checks"]}
+    assert err == ""
+    if case == "DOCTOR-05-queue-path":
+        assert checks["queue.schema"]["status"] == "pass"
+        assert checks["queue.health"]["status"] == "pass"
+        assert checks["queue.health"]["details"]["pending_items"] == 1
+    elif case == "DOCTOR-05-cleartext":
+        assert checks["project.config"]["status"] == "warning"
+        assert {
+            "code": "notification_cleartext_transport",
+            "setting": "notification.webhook.url",
+        } in checks["project.config"]["details"]["advisories"]
+    else:
+        assert checks["project.config"]["status"] == "warning"
+        assert {"code": "transaction_path_mismatch"} in checks["project.config"]["details"][
+            "advisories"
+        ]
+
+
+def _all_keys(node: object) -> list[str]:
+    if isinstance(node, dict):
+        return [str(key) for key in node] + [
+            nested for value in node.values() for nested in _all_keys(value)
+        ]
+    if isinstance(node, list):
+        return [key for value in node for key in _all_keys(value)]
+    return []
+
+
+@pytest.mark.parametrize(
+    "case", ["DOCTOR-06-clean", "DOCTOR-06-typo", "DOCTOR-06-absent"]
+)
+def test_doctor_06_no_override_output_unchanged(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+    case: str,
+) -> None:
+    config = {
+        "DOCTOR-06-clean": "max_retries = 2\n",
+        "DOCTOR-06-typo": "max_retry = 2\n",
+        "DOCTOR-06-absent": None,
+    }[case]
+    project = _project(tmp_path, config)
+    monkeypatch.chdir(project)
+
+    code, out, err = _run_doctor(capsys, "--json")
+
+    payload = json.loads(out)
+    check = _config_check(out)
+    assert err == ""
+    assert code == 0
+    assert "overrides" not in _all_keys(payload)
+    assert "variables" not in _all_keys(payload)
+    if case == "DOCTOR-06-clean":
+        assert check == {
+            "id": "project.config",
+            "status": "pass",
+            "summary": "Configuration file is valid",
+            "details": {},
+        }
+    elif case == "DOCTOR-06-typo":
+        assert check["status"] == "warning"
+        assert check["details"] == {"advisories": [
+            {"code": "possible_framework_key_typo", "suggested_key": "max_retries", "count": 1}
+        ]}
+    else:
+        assert check == {
+            "id": "project.config",
+            "status": "not_applicable",
+            "summary": "No configuration file selected",
+            "details": {},
+        }
