@@ -5,6 +5,7 @@ from __future__ import annotations
 import sqlite3
 import stat
 from pathlib import Path
+from typing import Literal
 
 from rpacore._validation import type_error, value_error
 
@@ -38,6 +39,20 @@ def require_existing_sqlite_file(db_path: str, *, field: str) -> Path:
     return resolved
 
 
+def sqlite_file_uri(resolved: Path, *, mode: Literal["ro", "rw"]) -> str:
+    """Build the SQLite URI for a resolved database file.
+
+    SQLite accepts only an empty or ``localhost`` authority, so a URI with a
+    server part (a UNC path) moves it into the path as ``file:////server/...``.
+    Drive-letter and POSIX URIs already start with ``file:///`` and are kept
+    byte-identical.
+    """
+    uri = resolved.as_uri()
+    if not uri.startswith("file:///"):
+        uri = "file:////" + uri.removeprefix("file://")
+    return f"{uri}?mode={mode}"
+
+
 def connect_sqlite(
     db_path: str,
     *,
@@ -54,9 +69,8 @@ def connect_sqlite(
     validated = validate_durable_sqlite_path(db_path, field=field)
     if readonly or not create:
         resolved = require_existing_sqlite_file(validated, field=field)
-        mode = "ro" if readonly else "rw"
         connection = sqlite3.connect(
-            f"{resolved.as_uri()}?mode={mode}",
+            sqlite_file_uri(resolved, mode="ro" if readonly else "rw"),
             uri=True,
             timeout=1,
         )

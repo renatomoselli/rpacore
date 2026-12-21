@@ -50,6 +50,7 @@ from rpacore._sqlite import (
     qualified_schema_version,
     require_delete_journal_mode,
     require_rollback_journal_header,
+    sqlite_file_uri,
 )
 from rpacore._validation import type_error, value_error
 from rpacore.queue import QueueStatus, _admin_reason, _prepare_queue_database
@@ -777,7 +778,9 @@ def _attach_readonly(
         label=label,
         reader="a dry run",
     )
-    conn.execute(f"ATTACH DATABASE ? AS {schema}", (f"{path.as_uri()}?mode=ro",))
+    conn.execute(
+        f"ATTACH DATABASE ? AS {schema}", (sqlite_file_uri(path, mode="ro"),)
+    )
     _require_current(conn, schema, component)
 
 
