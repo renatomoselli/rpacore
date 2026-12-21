@@ -1,19 +1,24 @@
-"""Doctor advisory for network database paths (NET-01, NET-05, NET-06, NET-07)."""
+"""Doctor advisory for network database paths (NET-01, NET-05 to NET-11)."""
 
 from __future__ import annotations
 
 import json
+import os
 import sqlite3
+import subprocess
 import sys
 import tempfile
+import types
 from pathlib import Path
 
 import pytest
 
+import rpacore._storage_location as storage_location
 from rpacore import SqliteQueue, Transaction, save_transaction
 from rpacore._sqlite import QUEUE_SCHEMA_VERSION
 from rpacore._storage_location import is_network_path
 from rpacore.doctor import collect_doctor_result
+from tests.cli_helpers import run_cli
 
 
 _FIXTURE = Path(__file__).parent / "fixtures" / "record-contracts" / "doctor-v1.json"
@@ -454,3 +459,277 @@ def test_net_07_json_format_contract_with_injected_probe(
         network_probe=lambda path: False, **arguments
     )
     _assert_doctor_v1_payload(result, baseline, f"{component}.schema")
+
+
+# NET-08: the advisory never changes the exit code.
+
+
+@pytest.mark.parametrize(
+    "case,expected",
+    [
+        ("healthy", 0),
+        ("absent-discovered", 0),
+        ("missing-explicit", 1),
+        ("incompatible", 1),
+    ],
+    ids=[
+        "NET-08-healthy",
+        "NET-08-absent-discovered",
+        "NET-08-missing-explicit",
+        "NET-08-incompatible",
+    ],
+)
+def test_net_08_exit_code_is_unchanged_by_the_advisory(
+    tmp_path, monkeypatch, case: str, expected: int
+) -> None:
+    monkeypatch.chdir(tmp_path)
+    if case == "healthy":
+        arguments = {"queue_db_path": str(_queue_db(tmp_path / "queue.db"))}
+    elif case == "absent-discovered":
+        config = tmp_path / "config.toml"
+        config.write_text(
+            f"[queue]\ndb_path={json.dumps(str(tmp_path / 'absent.db'))}\n",
+            encoding="utf-8",
+        )
+        arguments = {"config_path": str(config)}
+    elif case == "missing-explicit":
+        arguments = {"transaction_db_path": str(tmp_path / "missing.db")}
+    else:
+        path = tmp_path / "incompatible.db"
+        with sqlite3.connect(path) as conn:
+            conn.execute("CREATE TABLE unrelated(value)")
+        arguments = {"queue_db_path": str(path)}
+
+    results = {
+        forced: collect_doctor_result(
+            network_probe=lambda candidate, forced=forced: forced, **arguments
+        )
+        for forced in (False, True)
+    }
+    assert results[False].exit_code == results[True].exit_code == expected
+    component = "transactions" if case == "missing-explicit" else "queue"
+    assert "advisories" not in _check(results[False], f"{component}.schema").details
+    schema = _check(results[True], f"{component}.schema")
+    assert _advisories(schema) == [_ADVISORY]
+    assert schema.status == ("fail" if expected else "warning")
+
+
+# NET-09: no path, server, share or drive reaches the output.
+
+_PRIVACY_MARKER = "net09-private-marker"
+
+
+@windows_only
+@needs_admin_share
+def test_net_09_real_share_output_hides_server_share_and_file(
+    tmp_path, monkeypatch
+) -> None:
+    monkeypatch.chdir(tmp_path)
+    directory = tmp_path / f"{_PRIVACY_MARKER}-directory"
+    directory.mkdir()
+    filename = f"{_PRIVACY_MARKER}-database.sqlite"
+    _queue_db(directory / filename)
+    address = _admin_share(directory / filename)
+    server, share = address[2:].split("\\")[:2]
+    markers = (directory.name, filename, server, share)
+
+    human = run_cli("doctor", "--queue-db", address, cwd=tmp_path)
+    machine = run_cli("doctor", "--queue-db", address, "--json", cwd=tmp_path)
+
+    assert human.returncode == machine.returncode == 0
+    assert human.stderr == machine.stderr == ""
+    for kind, output in (("human", human.stdout), ("json", machine.stdout)):
+        for marker in markers:
+            assert marker not in output, (kind, marker)
+    schema = next(
+        check for check in json.loads(machine.stdout)["checks"]
+        if check["id"] == "queue.schema"
+    )
+    assert schema["status"] == "warning"
+    assert schema["details"]["advisories"] == [_ADVISORY]
+    advisory_text = schema["summary"] + json.dumps(schema["details"])
+    for marker in markers:
+        assert marker not in advisory_text
+
+
+def test_net_09_injected_probe_hides_the_marker_path(tmp_path, monkeypatch) -> None:
+    monkeypatch.chdir(tmp_path)
+    directory = tmp_path / f"{_PRIVACY_MARKER}-injected-directory"
+    directory.mkdir()
+    path = _queue_db(directory / f"{_PRIVACY_MARKER}-injected.sqlite")
+
+    result = collect_doctor_result(
+        queue_db_path=str(path), network_probe=lambda candidate: True
+    )
+
+    schema = _check(result, "queue.schema")
+    assert _advisories(schema) == [_ADVISORY]
+    text = schema.summary + json.dumps(schema.details) + json.dumps(result.to_dict())
+    for marker in (str(path), Path(path).drive, directory.name, path.name):
+        assert marker not in text
+
+
+# NET-10: a local database gives the same checks from the real probe as from a silent one.
+
+
+def _mapped_drives() -> set[str]:
+    """Drive letters, as ``X:``, that the subst command already maps."""
+    listed = subprocess.run(["subst"], capture_output=True, text=True, check=False)
+    return {
+        line.split("=>", 1)[0].strip().upper()
+        for line in listed.stdout.splitlines()
+        if "=>" in line
+    }
+
+
+def _free_drive() -> str | None:
+    mapped = _mapped_drives()
+    for letter in "ZYXWVUTSRQPONMLKJIHG":
+        drive = f"{letter}:"
+        if drive not in mapped and not Path(f"{drive}\\").exists():
+            return drive
+    return None
+
+
+def _map_drive(drive: str, folder: str) -> bool:
+    """Map a drive letter to a folder; True when the mapping was created."""
+    created = subprocess.run(
+        ["subst", drive, folder], capture_output=True, text=True, check=False
+    )
+    return created.returncode == 0
+
+
+def _unmap_drive(drive: str) -> None:
+    subprocess.run(
+        ["subst", drive, "/D"], capture_output=True, text=True, check=False
+    )
+
+
+def _subst_available() -> bool:
+    """Whether a free drive letter can be subst-mapped to a local folder."""
+    if sys.platform != "win32":
+        return False
+    drive = None
+    folder = None
+    mapped = False
+    try:
+        drive = _free_drive()
+        if drive is None:
+            return False
+        folder = tempfile.mkdtemp()
+        mapped = _map_drive(drive, folder)
+        return mapped
+    except Exception:
+        return False
+    finally:
+        if mapped:
+            assert drive is not None and folder is not None
+            _unmap_drive(drive)
+            os.rmdir(folder)
+
+
+needs_subst = pytest.mark.skipif(
+    not _subst_available(),
+    reason="no free drive letter can be subst-mapped to a local folder",
+)
+
+
+@pytest.mark.parametrize(
+    "case",
+    [
+        pytest.param("direct", id="NET-10-direct"),
+        pytest.param("subst", marks=needs_subst, id="NET-10-subst"),
+    ],
+)
+def test_net_10_real_probe_matches_a_silent_probe_on_local_storage(
+    tmp_path, monkeypatch, case: str
+) -> None:
+    monkeypatch.chdir(tmp_path)
+    folder = tmp_path / "project"
+    folder.mkdir()
+    queue_path = _queue_db(folder / "queue.db")
+    transaction_path = _transaction_db(folder / "transactions.db")
+    names = {"queue_db_path": queue_path.name, "transaction_db_path": transaction_path.name}
+
+    if case == "subst":
+        drive = _free_drive()
+        assert drive is not None
+        assert _map_drive(drive, str(folder))
+        try:
+            arguments = {key: f"{drive}\\{name}" for key, name in names.items()}
+            real = collect_doctor_result(**arguments)
+            silent = collect_doctor_result(
+                network_probe=lambda path: False, **arguments
+            )
+        finally:
+            _unmap_drive(drive)
+    else:
+        arguments = {key: str(folder / name) for key, name in names.items()}
+        probed: list[str] = []
+
+        def spy(path: str) -> bool:
+            probed.append(path)
+            return is_network_path(path)
+
+        real = collect_doctor_result(network_probe=spy, **arguments)
+        silent = collect_doctor_result(network_probe=lambda path: False, **arguments)
+        assert len(probed) == len(names) == 2
+        assert set(probed) == set(arguments.values())
+
+    assert real.checks == silent.checks
+
+
+# NET-11: an undetermined location keeps today's result.
+
+
+@pytest.mark.parametrize(
+    "case",
+    ["raising-probe", "blank", "memory", "unlisted-platform"],
+    ids=[
+        "NET-11-raising-probe",
+        "NET-11-blank-path",
+        "NET-11-memory-path",
+        "NET-11-unlisted-platform",
+    ],
+)
+def test_net_11_undetermined_location_matches_a_silent_probe(
+    tmp_path, monkeypatch, case: str
+) -> None:
+    monkeypatch.chdir(tmp_path)
+    calls: list[str] = []
+
+    def recording(path: str) -> bool:
+        calls.append(path)
+        return False
+
+    def raising(path: str) -> bool:
+        calls.append(path)
+        raise OSError("network facts are unavailable")
+
+    if case == "blank":
+        arguments = {"queue_db_path": ""}
+        probe = recording
+    elif case == "memory":
+        arguments = {"queue_db_path": ":memory:"}
+        probe = recording
+    else:
+        arguments = {"queue_db_path": str(_queue_db(tmp_path / "queue.db"))}
+        probe = raising if case == "raising-probe" else is_network_path
+    if case == "unlisted-platform":
+        monkeypatch.setattr(
+            storage_location, "sys", types.SimpleNamespace(platform="darwin")
+        )
+        # The platform branch is taken even for text that is UNC on Windows.
+        assert is_network_path(r"\\server\share\queue.db") is False
+
+    expected = collect_doctor_result(
+        network_probe=lambda candidate: False, **arguments
+    )
+    result = collect_doctor_result(network_probe=probe, **arguments)
+
+    assert result.checks == expected.checks
+    assert all("advisories" not in check.details for check in result.checks)
+    if case == "raising-probe":
+        assert calls == [arguments["queue_db_path"]]
+    elif case in ("blank", "memory"):
+        assert calls == []
