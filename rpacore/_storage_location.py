@@ -7,6 +7,23 @@ import os
 import sys
 from collections.abc import Callable
 
+from rpacore._validation import value_error
+
+
+_NETWORK_FILESYSTEM_TYPES = frozenset(
+    {
+        "nfs",
+        "nfs4",
+        "cifs",
+        "smb3",
+        "afs",
+        "ceph",
+        "lustre",
+        "fuse.sshfs",
+        "fuse.glusterfs",
+    }
+)
+
 
 def is_network_path(db_path: str) -> bool:
     """Return whether a database path is on network storage.
@@ -18,7 +35,59 @@ def is_network_path(db_path: str) -> bool:
         return windows_network_path(
             db_path, drive_type=_windows_drive_type, resolve=os.path.realpath
         )
+    if sys.platform == "linux":
+        return linux_network_device(_device_number(db_path), _read_mountinfo())
     return False
+
+
+def linux_network_device(device: str, mountinfo: str) -> bool:
+    """Return whether a Linux device belongs to a network filesystem mount.
+
+    ``device`` is ``"major:minor"`` as ``/proc/self/mountinfo`` writes it. A
+    line whose type follows the `` - `` separator is the only one that counts;
+    a line without the separator is ignored.
+    """
+    for line in mountinfo.splitlines():
+        before, separator, after = line.partition(" - ")
+        if not separator:
+            continue
+        fields = before.split()
+        filesystem = after.split()
+        if (
+            len(fields) >= 3
+            and fields[2] == device
+            and filesystem
+            and filesystem[0] in _NETWORK_FILESYSTEM_TYPES
+        ):
+            return True
+    return False
+
+
+def _device_number(path: str) -> str:
+    """Return the ``major:minor`` device of a path's nearest existing entry."""
+    if not path.strip():
+        raise value_error("db_path", "non-empty SQLite file path", path)
+    if path.strip() == ":memory:":
+        raise value_error("db_path", "SQLite file path (not :memory:)", path)
+    if sys.platform == "linux":
+        candidate = os.path.abspath(path)
+        while True:
+            try:
+                stat = os.stat(candidate)
+            except FileNotFoundError:
+                parent = os.path.dirname(candidate)
+                if parent == candidate:
+                    raise
+                candidate = parent
+                continue
+            return f"{os.major(stat.st_dev)}:{os.minor(stat.st_dev)}"
+    raise OSError("device numbers are only available on Linux")
+
+
+def _read_mountinfo() -> str:
+    """Return the current process's mount table."""
+    with open("/proc/self/mountinfo", encoding="utf-8") as mountinfo:
+        return mountinfo.read()
 
 
 def windows_network_path(

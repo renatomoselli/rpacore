@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import json
 import os
+import posixpath
 import sqlite3
 import subprocess
 import sys
@@ -17,7 +18,11 @@ import pytest
 import rpacore._storage_location as storage_location
 from rpacore import SqliteQueue, Transaction, save_transaction
 from rpacore._sqlite import QUEUE_SCHEMA_VERSION
-from rpacore._storage_location import is_network_path, windows_network_path
+from rpacore._storage_location import (
+    is_network_path,
+    linux_network_device,
+    windows_network_path,
+)
 from rpacore.doctor import collect_doctor_result
 from tests.cli_helpers import run_cli
 
@@ -45,6 +50,23 @@ def _share_readable() -> bool:
 
 windows_only = pytest.mark.skipif(
     sys.platform != "win32", reason="needs Windows UNC paths"
+)
+linux_only = pytest.mark.skipif(
+    sys.platform != "linux", reason="needs Linux mount information"
+)
+
+
+def _temp_dir_is_network() -> bool:
+    if sys.platform != "linux":
+        return False
+    try:
+        return is_network_path(tempfile.gettempdir())
+    except (OSError, ValueError):
+        return False
+
+
+needs_local_temp = pytest.mark.skipif(
+    _temp_dir_is_network(), reason="the temporary directory is on network storage"
 )
 needs_admin_share = pytest.mark.skipif(
     not _share_readable(),
@@ -1004,6 +1026,242 @@ def test_net_02_probe_resolves_with_realpath(monkeypatch) -> None:
 
     assert is_network_path(r"C:\work\queue.db") is False
     assert resolved == [r"C:\work\queue.db"]
+
+
+# NET-04: on Linux, the device of the database or nearest parent names the mount.
+
+_NETWORK_FILESYSTEMS = [
+    "nfs",
+    "nfs4",
+    "cifs",
+    "smb3",
+    "afs",
+    "ceph",
+    "lustre",
+    "fuse.sshfs",
+    "fuse.glusterfs",
+]
+
+
+@pytest.mark.parametrize(
+    "filesystem,expected",
+    [(filesystem, True) for filesystem in _NETWORK_FILESYSTEMS]
+    + [("ext4", False), ("9p", False)],
+    ids=[f"NET-04-type-{filesystem}" for filesystem in _NETWORK_FILESYSTEMS]
+    + ["NET-04-local-ext4", "NET-04-local-9p"],
+)
+def test_net_04_filesystem_types(filesystem: str, expected: bool) -> None:
+    mountinfo = f"36 35 8:1 / /mnt rw,noatime - {filesystem} /dev/root rw\n"
+    assert linux_network_device("8:1", mountinfo) is expected
+
+
+@pytest.mark.parametrize(
+    "device,expected",
+    [("0:70", True), ("0:69", False)],
+    ids=["NET-04-optional-fields-network", "NET-04-optional-fields-local"],
+)
+def test_net_04_optional_fields_before_separator(device: str, expected: bool) -> None:
+    mountinfo = (
+        "123 45 0:69 / /mnt/host rw,relatime shared:105 master:2 "
+        "propagated_from:104 unbindable - 9p drvfs rw\n"
+        "124 45 0:70 / /data rw,relatime shared:106 - nfs4 server:/export rw\n"
+    )
+    assert linux_network_device(device, mountinfo) is expected
+
+
+@pytest.mark.parametrize(
+    "mountinfo",
+    [
+        "36 35 8:1 / /mnt rw,noatime nfs /dev/root rw\n",
+        "36 35 8:1 / /mnt rw,noatime - \n",
+    ],
+    ids=["NET-04-malformed-no-separator", "NET-04-malformed-no-type"],
+)
+def test_net_04_malformed_line_is_ignored(mountinfo: str) -> None:
+    assert linux_network_device("8:1", mountinfo) is False
+
+
+@pytest.mark.parametrize(
+    "device,expected",
+    [("8:2", False), ("8:1", True)],
+    ids=["NET-04-no-matching-device", "NET-04-matching-device"],
+)
+def test_net_04_device_must_match(device: str, expected: bool) -> None:
+    mountinfo = "36 35 8:1 / /mnt rw,noatime - nfs /dev/root rw\n"
+    assert linux_network_device(device, mountinfo) is expected
+
+
+_NFS_MOUNTINFO = "40 35 8:3 / / rw,noatime - nfs server:/export rw\n"
+
+
+def _inject_linux_facts(
+    monkeypatch,
+    *,
+    stat: Callable[[str], object],
+    abspath: Callable[[str], str],
+    mountinfo: str = _NFS_MOUNTINFO,
+) -> None:
+    monkeypatch.setattr(
+        storage_location, "sys", types.SimpleNamespace(platform="linux")
+    )
+    monkeypatch.setattr(
+        storage_location,
+        "os",
+        types.SimpleNamespace(
+            stat=stat,
+            major=lambda device: device // 1000,
+            minor=lambda device: device % 1000,
+            path=types.SimpleNamespace(dirname=posixpath.dirname, abspath=abspath),
+        ),
+    )
+    monkeypatch.setattr(storage_location, "_read_mountinfo", lambda: mountinfo)
+
+
+def test_net_04_absent_database_stats_the_nearest_existing_parent(
+    tmp_path, monkeypatch
+) -> None:
+    directory = tmp_path / "project"
+    directory.mkdir()
+    absent = (directory / "queue.db").as_posix()
+    statted: list[str] = []
+
+    def stat(path: str) -> object:
+        statted.append(path)
+        if path == absent:
+            raise FileNotFoundError(path)
+        return types.SimpleNamespace(st_dev=8003)
+
+    _inject_linux_facts(monkeypatch, stat=stat, abspath=lambda path: path)
+
+    assert is_network_path(absent) is True
+    assert statted == [absent, directory.as_posix()]
+
+
+def test_net_04_relative_database_stats_the_working_directory(monkeypatch) -> None:
+    statted: list[str] = []
+
+    def stat(path: str) -> object:
+        statted.append(path)
+        if path == "/network/queue.db":
+            raise FileNotFoundError(path)
+        return types.SimpleNamespace(st_dev=8003)
+
+    def abspath(path: str) -> str:
+        return path if path.startswith("/") else posixpath.join("/network", path)
+
+    _inject_linux_facts(monkeypatch, stat=stat, abspath=abspath)
+
+    assert is_network_path("queue.db") is True
+    assert statted == ["/network/queue.db", "/network"]
+
+
+def test_net_04_existing_database_stats_only_its_path(monkeypatch) -> None:
+    statted: list[str] = []
+
+    def stat(path: str) -> object:
+        statted.append(path)
+        return types.SimpleNamespace(st_dev=8003)
+
+    _inject_linux_facts(monkeypatch, stat=stat, abspath=lambda path: path)
+
+    assert is_network_path("/data/queue.db") is True
+    assert statted == ["/data/queue.db"]
+
+
+def test_net_04_unreadable_mountinfo_propagates(monkeypatch) -> None:
+    _inject_linux_facts(
+        monkeypatch,
+        stat=lambda path: types.SimpleNamespace(st_dev=8003),
+        abspath=lambda path: path,
+    )
+
+    def unreadable() -> str:
+        raise OSError("mountinfo is unreadable")
+
+    monkeypatch.setattr(storage_location, "_read_mountinfo", unreadable)
+
+    with pytest.raises(OSError, match="mountinfo is unreadable"):
+        is_network_path("/data/queue.db")
+
+
+def test_net_04_unlisted_device_is_silent_like_a_silent_probe(
+    tmp_path, monkeypatch
+) -> None:
+    monkeypatch.chdir(tmp_path)
+    path = _queue_db(tmp_path / "queue.db")
+    _inject_linux_facts(
+        monkeypatch,
+        stat=lambda candidate: types.SimpleNamespace(st_dev=8003),
+        abspath=lambda candidate: candidate,
+        mountinfo="36 35 8:1 / / rw,noatime - ext4 /dev/root rw\n",
+    )
+
+    assert is_network_path(str(path)) is False
+    real = collect_doctor_result(queue_db_path=str(path))
+    silent = collect_doctor_result(
+        queue_db_path=str(path), network_probe=lambda candidate: False
+    )
+    assert real.checks == silent.checks
+
+
+def test_net_04_parent_walk_to_the_root_propagates(monkeypatch) -> None:
+    def stat(path: str) -> object:
+        raise FileNotFoundError(path)
+
+    _inject_linux_facts(monkeypatch, stat=stat, abspath=lambda path: path)
+
+    with pytest.raises(FileNotFoundError):
+        is_network_path("/missing/queue.db")
+
+
+def test_net_04_several_missing_levels_are_statted_in_order(
+    tmp_path, monkeypatch
+) -> None:
+    directory = tmp_path / "project"
+    directory.mkdir()
+    absent = (directory / "missing" / "deeper" / "queue.db").as_posix()
+    statted: list[str] = []
+
+    def stat(path: str) -> object:
+        statted.append(path)
+        if path != directory.as_posix():
+            raise FileNotFoundError(path)
+        return types.SimpleNamespace(st_dev=8003)
+
+    _inject_linux_facts(monkeypatch, stat=stat, abspath=lambda path: path)
+
+    assert is_network_path(absent) is True
+    assert statted == [
+        absent,
+        (directory / "missing" / "deeper").as_posix(),
+        (directory / "missing").as_posix(),
+        directory.as_posix(),
+    ]
+
+
+@pytest.mark.parametrize(
+    "mountinfo",
+    [" - nfs /dev/root rw\n", "8:1 / rw - nfs /dev/root rw\n"],
+    ids=["NET-04-short-line-no-fields", "NET-04-short-line-two-fields"],
+)
+def test_net_04_line_without_enough_fields_is_ignored(mountinfo: str) -> None:
+    assert linux_network_device("8:1", mountinfo) is False
+
+
+@pytest.mark.parametrize(
+    "path",
+    ["", "   ", ":memory:"],
+    ids=["NET-04-blank-rejected", "NET-04-spaces-rejected", "NET-04-memory-rejected"],
+)
+def test_net_04_transient_paths_are_rejected_before_stat(path: str) -> None:
+    with pytest.raises(ValueError):
+        storage_location._device_number(path)
+
+
+@linux_only
+@needs_local_temp
+def test_net_04_real_probe_is_silent_for_tmp_path(tmp_path) -> None:
+    assert is_network_path(str(tmp_path / "queue.db")) is False
 
 
 # C1: an opt-in real mapped drive, with no requirement ID in its name.
