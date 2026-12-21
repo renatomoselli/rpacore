@@ -7,7 +7,7 @@ import os
 import sys
 from collections.abc import Callable
 
-from rpacore._validation import value_error
+from rpacore._sqlite import validate_durable_sqlite_path
 
 
 _NETWORK_FILESYSTEM_TYPES = frozenset(
@@ -29,8 +29,10 @@ def is_network_path(db_path: str) -> bool:
     """Return whether a database path is on network storage.
 
     Lets ``OSError`` and ``ValueError`` propagate: the caller owns the policy
-    for a location it cannot determine.
+    for a location it cannot determine. Transient SQLite paths are rejected
+    before any platform lookup.
     """
+    validate_durable_sqlite_path(db_path, field="db_path")
     if sys.platform == "win32":
         return windows_network_path(
             db_path, drive_type=_windows_drive_type, resolve=os.path.realpath
@@ -65,10 +67,6 @@ def linux_network_device(device: str, mountinfo: str) -> bool:
 
 def _device_number(path: str) -> str:
     """Return the ``major:minor`` device of a path's nearest existing entry."""
-    if not path.strip():
-        raise value_error("db_path", "non-empty SQLite file path", path)
-    if path.strip() == ":memory:":
-        raise value_error("db_path", "SQLite file path (not :memory:)", path)
     if sys.platform == "linux":
         candidate = os.path.abspath(path)
         while True:

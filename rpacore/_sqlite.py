@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import sqlite3
 import stat
-from pathlib import Path
+from pathlib import Path, PurePath
 from typing import Literal
 
 from rpacore._validation import type_error, value_error
@@ -39,7 +39,7 @@ def require_existing_sqlite_file(db_path: str, *, field: str) -> Path:
     return resolved
 
 
-def sqlite_file_uri(resolved: Path, *, mode: Literal["ro", "rw"]) -> str:
+def sqlite_file_uri(resolved: PurePath, *, mode: Literal["ro", "rw"]) -> str:
     """Build the SQLite URI for a resolved database file.
 
     SQLite accepts only an empty or ``localhost`` authority, so a URI with a

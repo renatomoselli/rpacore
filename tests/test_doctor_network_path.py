@@ -1,4 +1,4 @@
-"""Doctor advisory for network database paths (NET-01, NET-05 to NET-11)."""
+"""Doctor advisory for network database paths (NET-01 to NET-12)."""
 
 from __future__ import annotations
 
@@ -25,6 +25,13 @@ from rpacore._storage_location import (
 )
 from rpacore.doctor import collect_doctor_result
 from tests.cli_helpers import run_cli
+from tests.network_helpers import (
+    _admin_share,
+    _unc_forms,
+    linux_only,
+    needs_admin_share,
+    windows_only,
+)
 
 
 _FIXTURE = Path(__file__).parent / "fixtures" / "record-contracts" / "doctor-v1.json"
@@ -32,27 +39,6 @@ _ADVISORY = {"code": "network_database_path"}
 _SUFFIX = (
     "; {label} database is on a network path, which is unsupported: "
     "move it to a local disk of the machine that runs the project"
-)
-
-
-def _share_readable() -> bool:
-    """Whether the local administrative share of the temp drive can be read."""
-    if sys.platform != "win32":
-        return False
-    drive = Path(tempfile.gettempdir()).drive
-    if not drive:
-        return False
-    try:
-        return Path(f"\\\\localhost\\{drive[0]}$").is_dir()
-    except OSError:
-        return False
-
-
-windows_only = pytest.mark.skipif(
-    sys.platform != "win32", reason="needs Windows UNC paths"
-)
-linux_only = pytest.mark.skipif(
-    sys.platform != "linux", reason="needs Linux mount information"
 )
 
 
@@ -68,27 +54,6 @@ def _temp_dir_is_network() -> bool:
 needs_local_temp = pytest.mark.skipif(
     _temp_dir_is_network(), reason="the temporary directory is on network storage"
 )
-needs_admin_share = pytest.mark.skipif(
-    not _share_readable(),
-    reason="the local administrative share \\\\localhost\\<drive>$ is not readable",
-)
-
-
-def _admin_share(path: Path) -> str:
-    """Address one file through the local administrative share of its drive."""
-    drive = path.drive
-    relative = path.relative_to(f"{drive}\\")
-    return f"\\\\localhost\\{drive[0]}$\\{relative}"
-
-
-def _unc_forms(path: Path) -> dict[str, str]:
-    share = _admin_share(path)
-    return {
-        "share": share,
-        "forward-slash": share.replace("\\", "/"),
-        "extended-unc": "\\\\?\\UNC\\" + share[2:],
-        "device-unc": "\\\\.\\UNC\\" + share[2:],
-    }
 
 
 def _queue_db(path: Path) -> Path:
@@ -684,8 +649,10 @@ def _subst_available() -> bool:
         return False
     finally:
         if mapped:
-            assert drive is not None and folder is not None
+            assert drive is not None
             _unmap_drive(drive)
+        # Keep the folder only while a mapping we made is still active.
+        if folder is not None and (not mapped or drive not in _mapped_drives()):
             os.rmdir(folder)
 
 
@@ -1253,9 +1220,15 @@ def test_net_04_line_without_enough_fields_is_ignored(mountinfo: str) -> None:
     ["", "   ", ":memory:"],
     ids=["NET-04-blank-rejected", "NET-04-spaces-rejected", "NET-04-memory-rejected"],
 )
-def test_net_04_transient_paths_are_rejected_before_stat(path: str) -> None:
+def test_net_04_transient_paths_are_rejected_before_stat(
+    path: str, monkeypatch
+) -> None:
+    def fail(candidate: str) -> str:
+        pytest.fail("a transient path must be rejected before the device lookup")
+
+    monkeypatch.setattr(storage_location, "_device_number", fail)
     with pytest.raises(ValueError):
-        storage_location._device_number(path)
+        is_network_path(path)
 
 
 @linux_only

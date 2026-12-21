@@ -3,8 +3,6 @@
 from __future__ import annotations
 
 import sqlite3
-import sys
-import tempfile
 from datetime import datetime, timedelta, timezone
 from pathlib import Path, PureWindowsPath
 from urllib.parse import unquote, urlsplit
@@ -22,44 +20,17 @@ from rpacore import (
 from rpacore._sqlite import connect_sqlite, sqlite_file_uri
 from rpacore.doctor import collect_doctor_result
 from rpacore.persistence import query_transactions
+from tests.network_helpers import (
+    _admin_share,
+    _extended_unc,
+    needs_admin_share,
+    windows_only,
+)
 from tests.test_purge_queue import _bind_item, _finished_item, _queue
 from tests.test_purge_transactions import _seed, _transaction_db
 
 NOW = datetime(2026, 12, 19, 12, tzinfo=timezone.utc)
 CUTOFF = NOW - timedelta(days=30)
-
-
-def _share_readable() -> bool:
-    """Whether the local administrative share of the temp drive can be read."""
-    if sys.platform != "win32":
-        return False
-    drive = Path(tempfile.gettempdir()).drive
-    if not drive:
-        return False
-    try:
-        return Path(f"\\\\localhost\\{drive[0]}$").is_dir()
-    except OSError:
-        return False
-
-
-windows_only = pytest.mark.skipif(
-    sys.platform != "win32", reason="needs Windows UNC paths"
-)
-needs_admin_share = pytest.mark.skipif(
-    not _share_readable(),
-    reason="the local administrative share \\\\localhost\\<drive>$ is not readable",
-)
-
-
-def _admin_share(path: Path) -> str:
-    """Address one file through the local administrative share of its drive."""
-    drive = path.drive
-    relative = path.relative_to(f"{drive}\\")
-    return f"\\\\localhost\\{drive[0]}$\\{relative}"
-
-
-def _extended_unc(path: Path) -> str:
-    return "\\\\?\\UNC\\" + _admin_share(path)[2:]
 
 
 def _extended_drive(path: Path) -> str:
