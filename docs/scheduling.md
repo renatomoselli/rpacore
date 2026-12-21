@@ -315,8 +315,10 @@ the file. Each copy of `run-worker.cmd` needs its own `WORKER_ID`, because it
 names the log file and the worker identifier recorded on every claim.
 
 `rpacore-worker.xml` runs the wrapper at logon and repeats every five minutes
-with no end. `IgnoreNew` keeps one worker per task: a repetition while the
-worker runs starts nothing.
+with no end. Replace `DOMAIN\user` in its logon trigger with your account: a
+trigger scoped to one user registers without elevation, while an unscoped one is
+treated as "any user" and refused. `IgnoreNew` keeps one worker per task: a
+repetition while the worker runs starts nothing.
 
 <!-- recipe: rpacore-worker.xml -->
 
@@ -331,6 +333,7 @@ worker runs starts nothing.
         <Interval>PT5M</Interval>
       </Repetition>
       <Enabled>true</Enabled>
+      <UserId>DOMAIN\user</UserId>
     </LogonTrigger>
   </Triggers>
   <Principals>
@@ -490,7 +493,8 @@ task as the XML:
    [Choose how the task logs on](#choose-how-the-task-logs-on), and leave "Run
    with highest privileges" cleared.
 2. **Triggers → New**: "Daily" at 06:00 for the scheduled run. The worker uses
-   "At log on" with "Repeat task every" 5 minutes for an indefinite duration.
+   "At log on" with "Specific user" set to your account, and "Repeat task every"
+   5 minutes for an indefinite duration.
 3. **Actions → New**: "Start a program"; Program/script `cmd.exe`; Add
    arguments `/c call "C:\Robots\invoices\run-scheduled.cmd"`; Start in
    `C:\Robots\invoices`.

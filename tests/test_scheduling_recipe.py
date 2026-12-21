@@ -216,6 +216,7 @@ def test_wrk_05_worker_task_xml(case: str) -> None:
         assert trigger is not None
         assert trigger.findtext("t:Repetition/t:Interval", namespaces=TASK_NS) == "PT5M"
         assert trigger.find("t:Repetition/t:Duration", TASK_NS) is None
+        assert trigger.findtext("t:UserId", namespaces=TASK_NS) == r"DOMAIN\user"
         children = [child.tag.rsplit("}", 1)[-1] for child in trigger]
         assert children.index("Repetition") < children.index("Enabled")
     elif case == "single-instance":
@@ -477,7 +478,8 @@ def test_win_09_logon_modes(phrase: str) -> None:
         'clear "Start the task only if the computer is on AC power"',
         'and "Stop if the computer switches to battery power"',
         '"Daily" at 06:00',
-        '"At log on" with "Repeat task every"',
+        '"At log on" with "Specific user"',
+        '"Repeat task every"',
         "choose the logon option from [Choose how the task logs on](#choose-how-the-task-logs-on)",
         "Stop the task if it runs longer than",
         "Run task as soon as possible after a scheduled start is missed",
@@ -495,6 +497,7 @@ def test_win_09_logon_modes(phrase: str) -> None:
         "WIN-08-battery-power",
         "WIN-08-daily-trigger",
         "WIN-08-worker-trigger",
+        "WIN-08-repeat",
         "WIN-08-logon-option",
         "WIN-08-time-limit",
         "WIN-08-start-when-available",
