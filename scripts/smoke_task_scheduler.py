@@ -42,7 +42,14 @@ from scripts.scheduling_recipe import extract_recipe, materialize
 PAGE = REPO_ROOT / "docs" / "scheduling.md"
 PROJECT_SUBDIR = Path("\u03a9 smoke") / "invoices"  # Omega: outside cp1252
 POLL_SECONDS = 0.5
+# A chosen margin, not a measured bound: the worker wrapper logs "starting
+# worker" within about a second (its PowerShell date call included), so a
+# second instance would show well inside it.
+SECOND_RUN_GRACE_SECONDS = 5.0
 RUNNING = 0x41301
+# HRESULT_FROM_WIN32(ERROR_REQUEST_REFUSED): IgnoreNew refused a start while an
+# instance ran. It replaces the last result, so it says nothing about the state.
+REFUSED = 0x800710E0
 NOT_RUN = 0x41303
 ENDED = 0x41306
 SCHEDULED = "scheduled"
@@ -118,17 +125,28 @@ class TaskScheduler:
     def end(self, name: str) -> None:
         self._run("schtasks", "/End", "/TN", self._task_path(name))
 
-    def last_result(self, name: str) -> int:
-        task = self._task_path(name)
+    def _powershell_task(self, name: str, cmdlet: str, expression: str) -> str:
+        """Run ``cmdlet`` on the task as ``$task`` and return ``expression``."""
+        self._task_path(name)
         script = (
-            f"$info = Get-ScheduledTaskInfo -TaskPath '{_powershell_quote(self.folder)}' "
-            f"-TaskName '{_powershell_quote(task[len(self.folder):])}'; "
-            "[uint32]$info.LastTaskResult"
+            f"$task = {cmdlet} -TaskPath '{_powershell_quote(self.folder)}' "
+            f"-TaskName '{_powershell_quote(name)}'; {expression}"
         )
         completed = self._run(
             "powershell", "-NoProfile", "-NonInteractive", "-Command", script
         )
-        return int(completed.stdout.strip())
+        return completed.stdout.strip()
+
+    def last_result(self, name: str) -> int:
+        """The Last Run Result, numeric so the Windows language does not matter."""
+        return int(
+            self._powershell_task(name, "Get-ScheduledTaskInfo", "[uint32]$task.LastTaskResult")
+        )
+
+    def is_running(self, name: str) -> bool:
+        """The task's state; the Last Run Result cannot tell (see ``REFUSED``)."""
+        state = self._powershell_task(name, "Get-ScheduledTask", "$task.State.ToString()")
+        return state == "Running"
 
     def delete(self, name: str) -> None:
         self._run("schtasks", "/Delete", "/TN", self._task_path(name), "/F")
@@ -231,6 +249,11 @@ def _queue_statuses(python_exe: Path, queue_db: Path) -> dict[str, str]:
     return {str(record["id"]): str(record["status"]) for record in records}
 
 
+def _current_logon_user() -> str:
+    """The account the logged-on worker task's logon trigger names."""
+    return f"{os.environ['USERDOMAIN']}\\{os.environ['USERNAME']}"
+
+
 def _rpacore_version() -> str:
     try:
         return metadata.version("rpacore")
@@ -300,6 +323,7 @@ def run_smoke(
     *,
     rpacore_exe: Path,
     python_exe: Path,
+    logon_user: str,
     timeout: float,
 ) -> SmokeResult:
     """Run the recipe's Windows tasks through ``scheduler``; always clean up."""
@@ -326,19 +350,12 @@ def run_smoke(
             project_dir=project,
             rpacore_exe=rpacore_exe,
             python_exe=python_exe,
+            logon_user=logon_user,
         )
 
         scheduler.create(SCHEDULED, project / "rpacore-scheduled.xml")
         created.append(SCHEDULED)
-        worker_xml = project / "rpacore-worker.xml"
-        worker_text = worker_xml.read_text(encoding="utf-16")
-        if r"DOMAIN\user" not in worker_text:
-            raise SmokeError(f"worker task XML has no DOMAIN\\user placeholder: {worker_xml}")
-        worker_text = worker_text.replace(
-            r"DOMAIN\user", f"{os.environ['USERDOMAIN']}\\{os.environ['USERNAME']}"
-        )
-        worker_xml.write_text(worker_text, encoding="utf-16")
-        scheduler.create(WORKER, worker_xml)
+        scheduler.create(WORKER, project / "rpacore-worker.xml")
         created.append(WORKER)
 
         scheduler.run(SCHEDULED)
@@ -397,9 +414,15 @@ def run_smoke(
         except SmokeError:
             # IgnoreNew may refuse the second run, which is the point.
             pass
-        time.sleep(1.0)
+        time.sleep(SECOND_RUN_GRACE_SECONDS)
         starts_after = _read_logs(project, "worker-*.log").count("starting worker")
         _check(result.checks, "second-run-starts-no-worker", starts_before, starts_after)
+        _check(
+            result.checks,
+            "second-run-worker-still-running",
+            True,
+            scheduler.is_running(WORKER),
+        )
 
         (project / "worker.stop").write_text("", encoding="utf-8")
         stopped = _wait_for(
@@ -428,7 +451,7 @@ def run_smoke(
                 result.cleanup_errors.append(f"remove worker.stop: {type(exc).__name__}: {exc}")
         for name in created:
             try:
-                if scheduler.last_result(name) == RUNNING:
+                if scheduler.is_running(name):
                     scheduler.end(name)
                     result.cleanup.append(f"end {name}")
             except Exception as exc:  # cleanup never masks the report
@@ -506,6 +529,7 @@ def main(argv: list[str] | None = None) -> int:
         scheduler,
         rpacore_exe=rpacore_exe,
         python_exe=Path(sys.executable),
+        logon_user=_current_logon_user(),
         timeout=args.timeout,
     )
     if result.passed:

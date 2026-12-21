@@ -236,17 +236,17 @@ def main(argv: list[str] | None = None) -> int:
         level="DEBUG" if log_level == "NOTSET" else log_level,
         fmt=str(config["log_format"]),
     )
-    if STOP_FILE.exists():
-        log.warning("stop file present, not starting: %s", STOP_FILE)
-        return EXIT_STOPPED
-
-    (PROJECT_DIR / "out").mkdir(exist_ok=True)
     stop = threading.Event()
     for name in ("SIGINT", "SIGTERM", "SIGBREAK"):
         number = getattr(signal, name, None)
         if number is not None:
             signal.signal(number, lambda signum, frame: stop.set())
+    if STOP_FILE.exists():
+        log.warning("stop file present, not starting: %s", STOP_FILE)
+        return EXIT_STOPPED
+
     threading.Thread(target=_watch_stop_file, args=(stop, log), daemon=True).start()
+    (PROJECT_DIR / "out").mkdir(exist_ok=True)
 
     manifest = load_project_manifest(PROJECT_DIR)
     credentials = build_credential_provider(str(config["credential_provider"]))
@@ -284,7 +284,8 @@ if __name__ == "__main__":
 Copy `run-worker.cmd` next to `worker.py`. It starts `worker.py` with the
 project's virtual environment from its own directory, passes `--worker-id` from
 `WORKER_ID`, appends both streams to `logs\worker-<WORKER_ID>-YYYY-MM-DD.log`,
-and exits with the worker's exit code.
+and exits with the worker's exit code. Like `run-scheduled.cmd`, it exits `10`
+without starting the worker when `rpacore.toml` is not beside it.
 
 <!-- recipe: run-worker.cmd -->
 
@@ -301,6 +302,7 @@ rem Non-secret configuration overrides, for example:
 rem set "RPACORE__LOG_FORMAT=json"
 set "PYTHONIOENCODING=utf-8"
 set "PYTHONUNBUFFERED=1"
+if not exist "%PROJECT%\rpacore.toml" exit /b 10
 cd /d "%PROJECT%"
 if not exist logs mkdir logs
 for /f %%d in ('powershell -NoProfile -Command "Get-Date -Format yyyy-MM-dd"') do set "TODAY=%%d"
@@ -310,9 +312,12 @@ echo [%TODAY%] starting worker %WORKER_ID% >> "%LOG%"
 exit /b %ERRORLEVEL%
 ```
 
-`WORKER_ID` defaults to `%COMPUTERNAME%-worker`; set it in the environment or in
-the file. Each copy of `run-worker.cmd` needs its own `WORKER_ID`, because it
-names the log file and the worker identifier recorded on every claim.
+`WORKER_ID` defaults to `%COMPUTERNAME%-worker`. Each copy of `run-worker.cmd`
+needs its own `WORKER_ID`, because it names the log file and the worker
+identifier recorded on every claim: set it in each copy, with a
+`set "WORKER_ID=..."` line above the `if not defined WORKER_ID` line. A
+`WORKER_ID` set in the user's or the machine's environment applies to every
+copy.
 
 `rpacore-worker.xml` runs the wrapper at logon and repeats every five minutes
 with no end. Replace `DOMAIN\user` in its logon trigger with your account: a
@@ -470,7 +475,13 @@ schtasks /Run /TN "\rpacore\invoices\scheduled"
 
 `LastTaskResult` is a number, so it reads the same on every Windows language;
 the command above prints it in hexadecimal, matching this table and the Task
-Scheduler GUI:
+Scheduler GUI. It is the result of the last start, not the task's state: to see
+whether the task is running now, read its state, which prints `Running` or
+`Ready`:
+
+```powershell
+(Get-ScheduledTask -TaskPath "\rpacore\invoices\" -TaskName worker).State
+```
 
 | Last Run Result | Meaning |
 | --- | --- |
@@ -483,6 +494,7 @@ Scheduler GUI:
 | `0x41301` | The task is still running. |
 | `0x41303` | The task has not run yet. |
 | `0x41306` | The task ended by the operator, or reached its time limit. |
+| `0x800710E0` | A start was refused because the task was already running (`IgnoreNew`), for example a second `schtasks /Run`; the running instance carries on. |
 
 ### Create the task in the GUI
 
@@ -495,15 +507,17 @@ task as the XML:
 2. **Triggers → New**: "Daily" at 06:00 for the scheduled run. The worker uses
    "At log on" with "Specific user" set to your account, and "Repeat task every"
    5 minutes for an indefinite duration.
-3. **Actions → New**: "Start a program"; Program/script `cmd.exe`; Add
-   arguments `/c call "C:\Robots\invoices\run-scheduled.cmd"`; Start in
-   `C:\Robots\invoices`.
+3. **Actions → New**: "Start a program"; Program/script `cmd.exe`; Start in
+   `C:\Robots\invoices`; Add arguments:
+   - scheduled run: `/c call "C:\Robots\invoices\run-scheduled.cmd"`
+   - worker: `/c call "C:\Robots\invoices\run-worker.cmd"`
 4. **Conditions**: clear "Start the task only if the computer is on AC power"
    and "Stop if the computer switches to battery power".
 5. **Settings**: check "Run task as soon as possible after a scheduled
    start is missed"; check "Stop the task if it runs longer than" and give it 2
-   hours; set "If the task is already running, then the following rule
-   applies" to "Do not start a new instance".
+   hours for the scheduled run or 1 day for the worker; set "If the task is
+   already running, then the following rule applies" to "Do not start a new
+   instance".
 6. Click OK.
 
 Right-clicking the task and choosing **Export** writes the same XML as

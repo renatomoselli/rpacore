@@ -5,6 +5,7 @@ from __future__ import annotations
 import json
 import os
 import sys
+import threading
 import tomllib
 from collections.abc import Callable, Iterator
 from pathlib import Path
@@ -12,10 +13,12 @@ from typing import cast
 
 import pytest
 
+import scripts.smoke_task_scheduler as smoke
 from scripts.smoke_task_scheduler import (
     ENDED,
     NOT_RUN,
     PROJECT_SUBDIR,
+    REFUSED,
     RUNNING,
     SmokeResult,
     TaskScheduler,
@@ -96,6 +99,10 @@ class FakeScheduler:
         self._guard(name)
         return self.tasks.get(name, NOT_RUN)
 
+    def is_running(self, name: str) -> bool:
+        self._guard(name)
+        return self.tasks.get(name) == RUNNING
+
     def delete(self, name: str) -> None:
         self._record("delete", name)
         self.tasks.pop(name, None)
@@ -123,14 +130,124 @@ def _write_receipt(work_dir: Path) -> Callable[[str], None]:
     return on_run
 
 
-def _run(work_dir: Path, scheduler: FakeScheduler, *, timeout: float = 1.0):
+def _run(work_dir: Path, scheduler: FakeScheduler, *, timeout: float = 1.0) -> SmokeResult:
     return run_smoke(
         work_dir,
         cast(TaskScheduler, scheduler),
         rpacore_exe=Path(sys.executable),
         python_exe=Path(sys.executable),
+        logon_user="SMOKE\\tester",
         timeout=timeout,
     )
+
+
+class _ScriptedScheduler(FakeScheduler):
+    """Behaves like Task Scheduler running the recipe's tasks, every check passing.
+
+    The scheduled task logs a receipt and ends 0, then 1 (broken config). The
+    worker task logs one "starting worker" line per instance, completes every
+    queued item, refuses a run while it runs (IgnoreNew: the last result reads
+    REFUSED and the worker keeps running), and, like worker.py, stops with 0
+    once worker.stop appears.
+    """
+
+    def __init__(self, work_dir: Path) -> None:
+        super().__init__(results={"scheduled": [0, 1]}, on_run=_write_receipt(work_dir))
+        self.project = _project(work_dir)
+        self.stopped = threading.Event()
+        self.worker_running = False
+        self._lock = threading.Lock()
+        self._worker = threading.Thread(target=self._watch_stop_file, daemon=True)
+        self._worker.start()
+
+    def _log(self, line: str) -> None:
+        logs = self.project / "logs"
+        logs.mkdir(parents=True, exist_ok=True)
+        with (logs / "worker-test.log").open("a", encoding="utf-8") as handle:
+            handle.write(line + "\n")
+
+    def run(self, name: str) -> None:
+        if name != "worker":
+            super().run(name)
+            return
+        self._record("run", name)
+        with self._lock:
+            if self.worker_running:
+                self.tasks[name] = REFUSED
+                return
+            self.worker_running = True
+            self.tasks[name] = RUNNING
+            self._log("starting worker test")
+        queue_db = self.project / "queue.db"
+        for item_id in _ORIGINAL_QUEUE_STATUSES(Path(sys.executable), queue_db):
+            out = self.project / "out"
+            out.mkdir(exist_ok=True)
+            (out / f"{item_id}.txt").write_text("done", encoding="utf-8")
+
+    def _watch_stop_file(self) -> None:
+        while not self.stopped.wait(0.01):
+            with self._lock:
+                if self.worker_running and (self.project / "worker.stop").exists():
+                    self._log("worker stopped: stop_event")
+                    self.worker_running = False
+                    self.tasks["worker"] = 0
+
+    def is_running(self, name: str) -> bool:
+        if name == "worker":
+            return self.worker_running
+        return super().is_running(name)
+
+    def end(self, name: str) -> None:
+        super().end(name)
+        if name == "worker":
+            self.worker_running = False
+
+
+_ORIGINAL_QUEUE_STATUSES = smoke._queue_statuses
+
+
+@pytest.mark.parametrize("case", [pytest.param("all-pass", id="SMK-01-fake-success-path")])
+def test_smk_01_every_check_passes_with_a_working_scheduler(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, case: str
+) -> None:
+    work_dir = tmp_path / "work"
+    monkeypatch.setattr(smoke, "POLL_SECONDS", 0.01)
+    monkeypatch.setattr(smoke, "SECOND_RUN_GRACE_SECONDS", 0.2)
+    # The scripted worker writes the outputs; it does not run the queue.
+    monkeypatch.setattr(
+        smoke,
+        "_queue_statuses",
+        lambda python_exe, queue_db: {
+            item_id: "successful" for item_id in _ORIGINAL_QUEUE_STATUSES(python_exe, queue_db)
+        },
+    )
+    scheduler = _ScriptedScheduler(work_dir)
+    try:
+        result = _run(work_dir, scheduler, timeout=5.0)
+    finally:
+        scheduler.stopped.set()
+
+    assert result.error is None, result.error
+    assert result.cleanup_errors == []
+    assert result.passed is True
+    assert [check.name for check in result.checks] == [
+        "scheduled-run-exit",
+        "scheduled-run-receipt",
+        "broken-config-exit",
+        "worker-started",
+        "queued-items-complete",
+        "second-run-starts-no-worker",
+        "second-run-worker-still-running",
+        "worker-stop-logged",
+        "worker-stop-exit",
+        "worker-restarted",
+        "ended-task-result",
+    ]
+    assert scheduler.tasks == {}
+    assert scheduler.folder_created is False
+    assert not (_project(work_dir) / "worker.stop").exists()
+    evidence = json.loads((work_dir / "smoke-evidence.json").read_text(encoding="utf-8"))
+    assert evidence["passed"] is True
 
 
 @pytest.mark.parametrize("case", [pytest.param("failed-check", id="SMK-02-failed-check")])
@@ -281,6 +398,7 @@ def test_smk_05_only_its_own_folder(tmp_path: Path, case: str) -> None:
         pytest.param("run", id="SMK-05-refuses-run"),
         pytest.param("end", id="SMK-05-refuses-end"),
         pytest.param("last_result", id="SMK-05-refuses-last-result"),
+        pytest.param("is_running", id="SMK-05-refuses-is-running"),
         pytest.param("delete", id="SMK-05-refuses-delete"),
     ],
 )

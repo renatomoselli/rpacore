@@ -34,6 +34,8 @@ POSIX_FLOCK = pytest.mark.skipif(
     os.name == "nt" or shutil.which("flock") is None,
     reason="needs a POSIX shell with flock",
 )
+
+
 @pytest.fixture(autouse=True)
 def scheduling_workspace(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Iterator[None]:
     """TST-01: every test runs in its own directory and leaves no root database."""
@@ -79,10 +81,10 @@ def _init_project(parent: Path) -> Path:
 
 
 def _run_wrapper(
-    project: Path, *, cwd: Path | None = None
+    project: Path, *, cwd: Path | None = None, wrapper: str = "run-scheduled.cmd"
 ) -> subprocess.CompletedProcess[str]:
     return subprocess.run(
-        ["cmd", "/c", str(project / "run-scheduled.cmd")],
+        ["cmd", "/c", str(project / wrapper)],
         cwd=cwd or project,
         env=env_with_repo_root(),
         capture_output=True,
@@ -259,12 +261,11 @@ def test_wrk_08_headless_worker_task_xml(case: str) -> None:
     if case == "matches-logged-on-task":
         logged = ET.fromstring(recipe["rpacore-worker.xml"])
         headless = ET.fromstring(recipe["rpacore-worker-headless.xml"])
-        assert ET.tostring(logged.find("t:Settings", TASK_NS)) == ET.tostring(
-            headless.find("t:Settings", TASK_NS)
-        )
-        assert ET.tostring(logged.find("t:Actions", TASK_NS)) == ET.tostring(
-            headless.find("t:Actions", TASK_NS)
-        )
+        for element in ("t:Settings", "t:Actions"):
+            logged_element = logged.find(element, TASK_NS)
+            headless_element = headless.find(element, TASK_NS)
+            assert logged_element is not None and headless_element is not None
+            assert ET.tostring(logged_element) == ET.tostring(headless_element)
         assert logged.findtext("t:Principals/t:Principal/t:LogonType", namespaces=TASK_NS) == "InteractiveToken"
         return
 
@@ -403,6 +404,7 @@ def test_win_07_section_uses_no_rp_flag(case: str) -> None:
         ("0x41301", "still running"),
         ("0x41303", "not run yet"),
         ("0x41306", "operator"),
+        ("0x800710E0", "already running"),
     ],
     ids=[
         "WIN-10-0x0",
@@ -414,6 +416,7 @@ def test_win_07_section_uses_no_rp_flag(case: str) -> None:
         "WIN-10-0x41301",
         "WIN-10-0x41303",
         "WIN-10-0x41306",
+        "WIN-10-0x800710E0",
     ],
 )
 def test_win_10_last_run_result_table(value: str, meaning: str) -> None:
@@ -826,8 +829,12 @@ def test_win_05_wrapper_with_non_cp1252_project_path(tmp_path: Path, case: str) 
 
 
 @WINDOWS_ONLY
-@pytest.mark.parametrize("case", ["no-manifest"], ids=["WIN-12-no-manifest"])
-def test_win_12_wrapper_without_manifest(tmp_path: Path, case: str) -> None:
+@pytest.mark.parametrize(
+    "wrapper",
+    ["run-scheduled.cmd", "run-worker.cmd"],
+    ids=["WIN-12-no-manifest", "WIN-12-worker-no-manifest"],
+)
+def test_win_12_wrapper_without_manifest(tmp_path: Path, wrapper: str) -> None:
     lonely = tmp_path / "lonely"
     materialize(
         extract_recipe(_page_text()),
@@ -836,10 +843,11 @@ def test_win_12_wrapper_without_manifest(tmp_path: Path, case: str) -> None:
         python_exe=Path(sys.executable),
     )
 
-    result = _run_wrapper(lonely)
+    result = _run_wrapper(lonely, wrapper=wrapper)
 
     assert result.returncode == 10
     assert not (lonely / "rpacore.db").exists()
+    assert not (lonely / "queue.db").exists()
     assert not (lonely / "logs").exists()
 
 
@@ -980,6 +988,39 @@ def test_materialize_refuses_non_ascii_python(tmp_path: Path) -> None:
         )
 
 
+@pytest.mark.parametrize("user", [None, "CORP\\robot&ops"], ids=["placeholder-kept", "user-set"])
+def test_materialize_sets_the_worker_logon_user(tmp_path: Path, user: str | None) -> None:
+    written = materialize(
+        extract_recipe(_page_text()),
+        project_dir=tmp_path / "project",
+        rpacore_exe=tmp_path / "rpacore.exe",
+        python_exe=tmp_path / "python.exe",
+        logon_user=user,
+    )
+
+    trigger_user = ET.parse(written["rpacore-worker.xml"]).findtext(
+        "t:Triggers/t:LogonTrigger/t:UserId", namespaces=TASK_NS
+    )
+
+    assert trigger_user == (user or r"DOMAIN\user")
+
+
+def test_materialize_refuses_missing_logon_user_placeholder(tmp_path: Path) -> None:
+    recipe = extract_recipe(_page_text())
+    recipe["rpacore-worker.xml"] = recipe["rpacore-worker.xml"].replace(
+        r"<UserId>DOMAIN\user</UserId>", ""
+    )
+
+    with pytest.raises(ValueError, match="does not contain"):
+        materialize(
+            recipe,
+            project_dir=tmp_path,
+            rpacore_exe=tmp_path / "rpacore.exe",
+            python_exe=tmp_path / "python.exe",
+            logon_user="CORP\\robot",
+        )
+
+
 @pytest.mark.parametrize("name", ["run-scheduled.cmd", "run-worker.cmd"])
 def test_materialize_refuses_missing_substitution(tmp_path: Path, name: str) -> None:
     recipe = extract_recipe(_page_text())
@@ -1085,9 +1126,15 @@ def test_lnx_01_flock_runs_one_copy(tmp_path: Path, case: str) -> None:
         first.wait(timeout=30)
 
 
+class _UnitParser(configparser.ConfigParser):
+    """A systemd unit parser: directive names keep their case."""
+
+    def optionxform(self, optionstr: str) -> str:
+        return optionstr
+
+
 def _unit(name: str) -> configparser.ConfigParser:
-    parser = configparser.ConfigParser(interpolation=None)
-    parser.optionxform = str
+    parser = _UnitParser(interpolation=None)
     parser.read_string(extract_recipe(_page_text())[name])
     return parser
 
