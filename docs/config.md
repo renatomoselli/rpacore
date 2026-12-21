@@ -189,7 +189,8 @@ budget persist the next eligible UTC instant; past the budget,
 returns the failed item to pending immediately. Changing the constructor
 settings does not alter existing
 `available_at` values. A drain-once runner returns when no work is currently eligible; arrange
-a later invocation through your external scheduler or supervisor. It does not
+a later invocation through your
+[external scheduler or supervisor](scheduling.md). It does not
 wait for delayed pending items. Queue-backed examples and applications that
 previously drained all retries in one invocation must adopt later invocations or
 explicitly select zero delay; their files are not changed automatically.

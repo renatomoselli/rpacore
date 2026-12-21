@@ -131,6 +131,11 @@ All notable user-facing changes are recorded here.
   `SqliteQueue.add_many`, `SqliteQueue.add_many_once`, `QueueStats` and
   `query_queue_stats`. No schema change and no examples-repository update is
   required.
+- Added the [Running on a Schedule](docs/scheduling.md) guide and the
+  `scripts/smoke_task_scheduler.py` smoke script: tested Windows Task Scheduler
+  and Linux cron/systemd recipes for a scheduled run and a long-running queue
+  worker, with a smoke that registers the Windows tasks for real. No runtime
+  behaviour or schema changed, and no examples-repository update is needed.
 
 ### Changed
 

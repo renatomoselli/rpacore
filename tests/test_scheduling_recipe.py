@@ -626,6 +626,109 @@ def test_doc_07_environment(phrase: str) -> None:
     assert phrase in _normalized_section("## What every scheduler must provide")
 
 
+DOC_PATHS = {
+    "readme": REPO_ROOT / "docs" / "README.md",
+    "cli": REPO_ROOT / "docs" / "cli.md",
+    "config": REPO_ROOT / "docs" / "config.md",
+    "changelog": REPO_ROOT / "CHANGELOG.md",
+}
+SCHEDULING_LINK = re.compile(r"\[[^\]]+\]\(scheduling\.md\)")
+
+
+def _doc_text(name: str) -> str:
+    return DOC_PATHS[name].read_text(encoding="utf-8")
+
+
+def _unreleased_text() -> str:
+    return _doc_text("changelog").split("## Unreleased", 1)[1].split("\n## ", 1)[0]
+
+
+def _unreleased_added_entries() -> list[str]:
+    text = _unreleased_text()
+    added = text.split("### Added", 1)[1].split("\n### ", 1)[0]
+    entries: list[str] = []
+    for line in added.splitlines():
+        if line.startswith("- "):
+            entries.append(line[2:])
+        elif entries and line.startswith("  "):
+            entries[-1] += " " + line.strip()
+    return entries
+
+
+@pytest.mark.parametrize(
+    "case",
+    ["cli-run-section", "cli-scheduler-sentence", "config-scheduler-sentence"],
+    ids=[
+        "DOC-02-cli-run-section",
+        "DOC-02-cli-scheduler-sentence",
+        "DOC-02-config-scheduler-sentence",
+    ],
+)
+def test_doc_02_reference_links(case: str) -> None:
+    if case == "cli-run-section":
+        assert SCHEDULING_LINK.search(_section(_doc_text("cli"), "## `rpacore run`"))
+        return
+    name, pattern = (
+        ("cli", r"through your \[scheduler or supervisor\]\(scheduling\.md\)")
+        if case == "cli-scheduler-sentence"
+        else ("config", r"through your \[external scheduler or supervisor\]\(scheduling\.md\)")
+    )
+    assert re.search(pattern, " ".join(_doc_text(name).split()))
+
+
+@pytest.mark.parametrize(
+    "case",
+    ["page", "readme", "cli", "config", "changelog", "page-orchestrator", "page-managed-service"],
+    ids=[
+        "DOC-04-no-coordinator-page",
+        "DOC-04-no-coordinator-readme",
+        "DOC-04-no-coordinator-cli",
+        "DOC-04-no-coordinator-config",
+        "DOC-04-no-coordinator-changelog",
+        "DOC-04-page-no-orchestrator",
+        "DOC-04-page-no-managed-service",
+    ],
+)
+def test_doc_04_no_coordinator(case: str) -> None:
+    if case == "page-orchestrator":
+        assert "orchestrat" not in _page_text().lower()
+    elif case == "page-managed-service":
+        assert re.search(r"managed[\s-]+(cloud\s+)?service", _page_text().lower()) is None
+    elif case == "changelog":
+        assert "coordinator" not in _unreleased_text().lower()
+    else:
+        text = _page_text() if case == "page" else _doc_text(case)
+        assert "coordinator" not in text.lower()
+
+
+@pytest.mark.parametrize(
+    "case",
+    ["names-guide", "one-added-entry", "no-runtime-or-schema-change", "no-examples-update"],
+    ids=[
+        "DOC-05-names-guide",
+        "DOC-05-one-added-entry",
+        "DOC-05-no-runtime-or-schema-change",
+        "DOC-05-no-examples-update",
+    ],
+)
+def test_doc_05_changelog_entry(case: str) -> None:
+    entries = [
+        " ".join(entry.split())
+        for entry in _unreleased_added_entries()
+        if "scheduling" in entry.lower() and "smoke_task_scheduler.py" in entry
+    ]
+    assert len(entries) == 1, entries
+    entry = entries[0].lower()
+    if case == "names-guide":
+        assert "running on a schedule" in entry
+    elif case == "one-added-entry":
+        assert len([e for e in _unreleased_added_entries() if "scheduling" in e.lower()]) == 1
+    elif case == "no-runtime-or-schema-change":
+        assert "no runtime behaviour or schema changed" in entry
+    else:
+        assert "no examples-repository update is needed" in entry
+
+
 @pytest.mark.parametrize(
     "case,expected",
     [

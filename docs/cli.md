@@ -99,7 +99,8 @@ temporarily prioritizes the manifest's project directory and replaces a cached
 entrypoint package only when it belongs to another project. The resolver never
 purges modules outside the entrypoint's top-level package, although ordinary
 Python imports may cache external dependencies. The process working directory
-is unchanged.
+is unchanged. To run it unattended on a timer or keep a worker alive, see
+[Running on a Schedule](scheduling.md).
 
 For generated entrypoints, see the
 [generated-run output contract](#rpacore-init-project_name) for stdout receipts,
@@ -587,7 +588,8 @@ outstanding (`Priority:`/`Deadline:` lines in `queue show`; `priority=`/
 line, `(none)` for an item that has not finished. A pending item can be delayed: it is
 still listed and does not become claimed merely because inspection observes it.
 A drain-once worker may have returned normally while delayed work remains;
-invoke it again at or after this instant through your scheduler or supervisor.
+invoke it again at or after this instant through your
+[scheduler or supervisor](scheduling.md).
 
 ## Transaction Commands
 
