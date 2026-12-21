@@ -22,6 +22,7 @@ from scripts.smoke_task_scheduler import (
     main,
     run_smoke,
 )
+from tests.cli_helpers import env_with_repo_root
 
 REPO_ROOT = Path(__file__).resolve().parents[1]
 
@@ -29,11 +30,7 @@ REPO_ROOT = Path(__file__).resolve().parents[1]
 @pytest.fixture(autouse=True)
 def _rpacore_importable(monkeypatch: pytest.MonkeyPatch) -> None:
     """The smoke's child CLI processes import rpacore from the checkout."""
-    existing = os.environ.get("PYTHONPATH")
-    monkeypatch.setenv(
-        "PYTHONPATH",
-        str(REPO_ROOT) if not existing else str(REPO_ROOT) + os.pathsep + existing,
-    )
+    monkeypatch.setenv("PYTHONPATH", env_with_repo_root()["PYTHONPATH"])
 
 
 @pytest.fixture(autouse=True)

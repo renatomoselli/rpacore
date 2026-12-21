@@ -499,7 +499,7 @@ def main(argv: list[str] | None = None) -> int:
     work_dir.mkdir(parents=True, exist_ok=True)
 
     scripts = Path(sysconfig.get_path("scripts") or "")
-    rpacore_exe = scripts / ("rpacore.exe" if os.name == "nt" else "rpacore")
+    rpacore_exe = scripts / "rpacore.exe"
     scheduler = TaskScheduler(f"\\rpacore-smoke-{secrets.token_hex(4)}\\")
     result = run_smoke(
         work_dir,

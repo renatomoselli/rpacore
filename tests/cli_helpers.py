@@ -11,14 +11,17 @@ from pathlib import Path
 REPO_ROOT = Path(__file__).resolve().parents[1]
 
 
-def run_cli(*args: str, cwd: Path) -> subprocess.CompletedProcess[str]:
+def env_with_repo_root() -> dict[str, str]:
     env = os.environ.copy()
-    existing_python_path = env.get("PYTHONPATH")
+    existing = env.get("PYTHONPATH")
     env["PYTHONPATH"] = (
-        str(REPO_ROOT)
-        if existing_python_path is None
-        else str(REPO_ROOT) + os.pathsep + existing_python_path
+        str(REPO_ROOT) if existing is None else str(REPO_ROOT) + os.pathsep + existing
     )
+    return env
+
+
+def run_cli(*args: str, cwd: Path) -> subprocess.CompletedProcess[str]:
+    env = env_with_repo_root()
     return subprocess.run(
         [sys.executable, "-m", "rpacore.cli", *args],
         cwd=cwd,

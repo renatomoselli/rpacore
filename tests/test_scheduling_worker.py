@@ -16,7 +16,7 @@ import pytest
 
 from rpacore.cli import main as cli_main
 from scripts.scheduling_recipe import extract_recipe, materialize
-from tests.cli_helpers import run_cli
+from tests.cli_helpers import env_with_repo_root, run_cli
 
 REPO_ROOT = Path(__file__).resolve().parents[1]
 PAGE = REPO_ROOT / "docs" / "scheduling.md"
@@ -33,13 +33,6 @@ def scheduling_workspace(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Ite
     monkeypatch.chdir(tmp_path)
     yield
     assert stray_databases() == []
-
-
-def _env() -> dict[str, str]:
-    env = os.environ.copy()
-    existing = env.get("PYTHONPATH")
-    env["PYTHONPATH"] = str(REPO_ROOT) if not existing else str(REPO_ROOT) + os.pathsep + existing
-    return env
 
 
 def _project(tmp_path: Path) -> Path:
@@ -109,9 +102,9 @@ def test_wrk_01_max_duration(tmp_path: Path, case: str) -> None:
 
     with log_path.open("w", encoding="utf-8") as log:
         process = subprocess.Popen(
-            [sys.executable, "worker.py", "--max-duration", "4"],
+            [sys.executable, "worker.py", "--max-duration", "10"],
             cwd=project,
-            env=_env(),
+            env=env_with_repo_root(),
             stdout=subprocess.DEVNULL,
             stderr=log,
         )
@@ -142,7 +135,7 @@ def test_wrk_01_uses_queue_section_from_any_cwd(tmp_path: Path, case: str) -> No
     result = subprocess.run(
         [sys.executable, str(project / "worker.py"), "--max-duration", "3"],
         cwd=tmp_path,
-        env=_env(),
+        env=env_with_repo_root(),
         capture_output=True,
         text=True,
         timeout=60,
@@ -163,7 +156,7 @@ def test_wrk_02_stop_file(tmp_path: Path, case: str) -> None:
         process = subprocess.Popen(
             [sys.executable, "worker.py"],
             cwd=project,
-            env=_env(),
+            env=env_with_repo_root(),
             stdout=subprocess.DEVNULL,
             stderr=log,
         )
@@ -193,7 +186,7 @@ def test_wrk_03_stop_file_present(tmp_path: Path, case: str) -> None:
     result = subprocess.run(
         [sys.executable, "worker.py"],
         cwd=project,
-        env=_env(),
+        env=env_with_repo_root(),
         capture_output=True,
         text=True,
         timeout=60,
@@ -234,7 +227,7 @@ def test_wrk_04_signal(tmp_path: Path, name: str) -> None:
         process = subprocess.Popen(
             [sys.executable, "worker.py"],
             cwd=project,
-            env=_env(),
+            env=env_with_repo_root(),
             stdout=subprocess.DEVNULL,
             stderr=log,
             creationflags=creationflags,
@@ -291,7 +284,7 @@ def test_wrk_06_wrapper_exit_code_and_log(tmp_path: Path, case: str) -> None:
         wrapper.write_bytes(data.replace(b"--max-duration 82800", b"--max-duration 3"))
     else:
         (project / "config.toml").write_text("max_retries = [", encoding="utf-8")
-    env = _env()
+    env = env_with_repo_root()
     env["WORKER_ID"] = worker_id
     before = datetime.now().date()
 

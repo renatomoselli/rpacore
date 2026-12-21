@@ -24,6 +24,7 @@ from scripts.scheduling_recipe import (
     extract_recipe,
     materialize,
 )
+from tests.cli_helpers import env_with_repo_root
 
 REPO_ROOT = Path(__file__).resolve().parents[1]
 PAGE = REPO_ROOT / "docs" / "scheduling.md"
@@ -33,8 +34,6 @@ POSIX_FLOCK = pytest.mark.skipif(
     os.name == "nt" or shutil.which("flock") is None,
     reason="needs a POSIX shell with flock",
 )
-
-
 @pytest.fixture(autouse=True)
 def scheduling_workspace(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Iterator[None]:
     """TST-01: every test runs in its own directory and leaves no root database."""
@@ -64,13 +63,6 @@ def _normalized_section(heading: str) -> str:
     return " ".join(_section(_page_text(), heading).split())
 
 
-def _cli_env() -> dict[str, str]:
-    env = os.environ.copy()
-    existing = env.get("PYTHONPATH")
-    env["PYTHONPATH"] = str(REPO_ROOT) if not existing else str(REPO_ROOT) + os.pathsep + existing
-    return env
-
-
 def _write_rpacore_shim(directory: Path) -> Path:
     """Stand in for the installed ``rpacore.exe`` the wrapper would call."""
     shim = directory / "rpacore.cmd"
@@ -92,7 +84,7 @@ def _run_wrapper(
     return subprocess.run(
         ["cmd", "/c", str(project / "run-scheduled.cmd")],
         cwd=cwd or project,
-        env=_cli_env(),
+        env=env_with_repo_root(),
         capture_output=True,
         text=True,
         check=False,
