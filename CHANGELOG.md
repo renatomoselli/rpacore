@@ -136,6 +136,13 @@ All notable user-facing changes are recorded here.
   and Linux cron/systemd recipes for a scheduled run and a long-running queue
   worker, with a smoke that registers the Windows tasks for real. No runtime
   behaviour or schema changed, and no examples-repository update is needed.
+- `rpacore doctor` warns, without changing the exit code, when a selected queue
+  or transaction database is on a network location: a Windows UNC path or
+  mapped/remote drive, or a listed network filesystem on Linux. The schema check
+  carries `{"code": "network_database_path"}` in `details.advisories`, turns
+  `pass` or `not_applicable` into `warning`, keeps `fail` as `fail`, and never
+  shows the path, server, share or drive letter. No examples-repository update
+  is required.
 
 ### Changed
 
@@ -209,6 +216,15 @@ All notable user-facing changes are recorded here.
   `examples/json_event_log_processor/tests/unit/test_main_helpers.py` lists a
   database that was never created and expects an empty result, which now
   raises `FileNotFoundError`.
+
+### Fixed
+
+- Read-only and existing-file opens now work on UNC paths and mapped drives:
+  the SQLite URI no longer puts the server name in the authority, so
+  `rpacore doctor`, `rpacore transaction list`, queue inspection and purge dry
+  runs read a database there. `rpacore doctor` no longer fails a healthy
+  database on such a path; it reports the network advisory instead. The
+  location stays unsupported. No examples-repository update is required.
 
 ## v0.4.1 - 2026-12-12
 

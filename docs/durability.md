@@ -19,7 +19,8 @@ of the one machine that runs every process opening them, not on a network share
 or in a cloud-synced folder. SMB/CIFS shares, NFS mounts, UNC paths such as
 `\\server\share`, and mapped network drives are unsupported locations for
 either database. Several worker processes on the same machine may share both
-local database files.
+local database files. `rpacore doctor` warns when a selected database is on a
+network location; see the [CLI reference](cli.md#rpacore-doctor).
 
 A database on a network share can appear to work for a long time, but that does
 not make it supported:

@@ -181,6 +181,20 @@ contain scalar `pending_items`, `in_progress_items`, `successful_items`,
 database at all: it reports a journal warning and marks deeper checks
 `not_applicable` to preserve WAL sidecars. A WAL database is not structurally checked.
 
+The `transactions.schema` or `queue.schema` check can also carry an advisory
+`{"code": "network_database_path"}` in `details.advisories` when its selected
+database is on network storage. Doctor recognises a Windows UNC path and a
+mapped or remote drive, and on Linux a mount of type `nfs`, `nfs4`, `cifs`,
+`smb3`, `afs`, `ceph`, `lustre`, `fuse.sshfs` or `fuse.glusterfs`. macOS and
+other platforms expose no standard-library filesystem type, so doctor is silent
+there. The advisory turns a `pass` or `not_applicable` schema status into
+`warning` and leaves a `fail` as `fail`, still carrying the advisory; the check's
+other details, including `version` and `reason`, are kept. An absent discovered
+database on a network path is therefore `warning` with
+`reason="missing_discovered_database"` kept. The advisory never changes the exit
+code and never shows the path, server, share or drive letter. No warning is not
+proof that a database is on a local disk.
+
 A valid `project.config` can report `warning` with optional
 `details.advisories`. A typo entry has exactly
 `code="possible_framework_key_typo"`, a known dotted `suggested_key`, and

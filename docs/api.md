@@ -469,11 +469,13 @@ conditional fields retain their documented conditions; they do not create a
 general extension point.
 
 Doctor format v1 check details include the optional `reason`, `cause`,
-`location` and config `advisories` diagnostics documented in the
+`location` and `advisories` diagnostics documented in the
 [CLI reference](cli.md#rpacore-doctor). These documented additions preserve the
 envelope, check IDs and status vocabulary. Config advisories contain fixed
 codes, known suggested setting names, notification setting names and counts;
-they contain no config values or unknown application key names.
+the schema check's `network_database_path` advisory is its code alone. No
+advisory contains a config value, an unknown application key name or a database
+path.
 
 Query cursors are opaque. Pass a cursor only back to the matching
 `query_transactions()` call; the framework accepts its supported cursor version
