@@ -4,7 +4,8 @@ from __future__ import annotations
 
 import platform
 import sqlite3
-from dataclasses import dataclass
+from collections.abc import Callable
+from dataclasses import dataclass, replace
 from datetime import datetime, timezone
 
 from rpacore import __version__
@@ -19,13 +20,20 @@ from rpacore._sqlite import (
     database_header_journal_mode,
     ensure_database_compatibility,
     require_current_schema,
+    validate_durable_sqlite_path,
 )
+from rpacore._storage_location import is_network_path
 from rpacore._schema_structure import SchemaComponent, missing_schema_objects
 from rpacore.manifest import ProjectManifest, find_project_manifest, load_project_manifest
 
 
 DOCTOR_FORMAT_VERSION = 1
 _MISSING_SCHEMA_OBJECTS = "missing_schema_objects"
+_NETWORK_DATABASE_PATH = "network_database_path"
+_NETWORK_DATABASE_SUFFIX = (
+    "database is on a network path, which is unsupported: "
+    "move it to a local disk of the machine that runs the project"
+)
 
 
 @dataclass(frozen=True)
@@ -51,6 +59,7 @@ def collect_doctor_result(
     transaction_db_path: str | None = None,
     queue_db_path: str | None = None,
     config_path: str | None = None,
+    network_probe: Callable[[str], bool] = is_network_path,
 ) -> DoctorResult:
     """Collect deterministic read-only diagnostics without importing project code."""
     checks = [
@@ -82,12 +91,18 @@ def collect_doctor_result(
         else None if manifest is None else manifest.transaction_db_path
     )
     checks.extend(
-        _database_checks(
+        _with_location_advisory(
+            _database_checks(
+                component="transactions",
+                label="Transaction",
+                db_path=selected_transaction_path,
+                supported_version=TRANSACTION_SCHEMA_VERSION,
+                explicit=transaction_db_path is not None,
+            ),
             component="transactions",
             label="Transaction",
             db_path=selected_transaction_path,
-            supported_version=TRANSACTION_SCHEMA_VERSION,
-            explicit=transaction_db_path is not None,
+            network_probe=network_probe,
         )
     )
 
@@ -98,12 +113,18 @@ def collect_doctor_result(
             candidate = queue.get("db_path")
             if isinstance(candidate, str):
                 selected_queue_path = candidate
-    queue_checks = _database_checks(
+    queue_checks = _with_location_advisory(
+        _database_checks(
+            component="queue",
+            label="Queue",
+            db_path=selected_queue_path,
+            supported_version=QUEUE_SCHEMA_VERSION,
+            explicit=queue_db_path is not None,
+        ),
         component="queue",
         label="Queue",
         db_path=selected_queue_path,
-        supported_version=QUEUE_SCHEMA_VERSION,
-        explicit=queue_db_path is not None,
+        network_probe=network_probe,
     )
     checks.extend(queue_checks)
     queue_schema = next(check for check in queue_checks if check.id == "queue.schema")
@@ -117,6 +138,41 @@ def collect_doctor_result(
     else:
         checks.append(_queue_health_check(selected_queue_path))
     return DoctorResult(tuple(checks))
+
+
+def _with_location_advisory(
+    checks: list[DoctorCheck],
+    *,
+    component: SchemaComponent,
+    label: str,
+    db_path: str | None,
+    network_probe: Callable[[str], bool],
+) -> list[DoctorCheck]:
+    """Add the network-location advisory to a database's schema check, best effort."""
+    if db_path is None:
+        return checks
+    try:
+        validated = validate_durable_sqlite_path(db_path, field=f"doctor.{component}_db_path")
+        if not network_probe(validated):
+            return checks
+    except Exception:
+        # Undetermined location: no advisory, and the checks are unchanged (N4).
+        return checks
+    schema_id = f"{component}.schema"
+    schema = next(check for check in checks if check.id == schema_id)
+    details = dict(schema.details)
+    existing = details.get("advisories")
+    advisories = list(existing) if isinstance(existing, list) else []
+    advisories.append({"code": _NETWORK_DATABASE_PATH})
+    details["advisories"] = advisories
+    replacement = replace(
+        schema,
+        # A failure is never softened; the advisory only explains it (NET-06).
+        status=schema.status if schema.status == FAIL else WARNING,
+        summary=f"{schema.summary}; {label} {_NETWORK_DATABASE_SUFFIX}",
+        details=details,
+    )
+    return [replacement if check.id == schema_id else check for check in checks]
 
 
 def _discover_manifest() -> tuple[ProjectManifest | None, list[DoctorCheck]]:
