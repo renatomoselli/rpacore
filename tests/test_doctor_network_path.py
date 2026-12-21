@@ -9,6 +9,7 @@ import subprocess
 import sys
 import tempfile
 import types
+from collections.abc import Callable
 from pathlib import Path
 
 import pytest
@@ -16,7 +17,7 @@ import pytest
 import rpacore._storage_location as storage_location
 from rpacore import SqliteQueue, Transaction, save_transaction
 from rpacore._sqlite import QUEUE_SCHEMA_VERSION
-from rpacore._storage_location import is_network_path
+from rpacore._storage_location import is_network_path, windows_network_path
 from rpacore.doctor import collect_doctor_result
 from tests.cli_helpers import run_cli
 
@@ -112,7 +113,6 @@ def _assert_advisory(baseline, result, check_id: str, label: str) -> None:
         (r"\\.\UNC\server\share\queue.db", True),
         (r"\\?\C:\work\queue.db", False),
         (r"C:\work\queue.db", False),
-        ("queue.db", False),
     ],
     ids=[
         "NET-01-unc-backslash",
@@ -122,12 +122,27 @@ def _assert_advisory(baseline, result, check_id: str, label: str) -> None:
         "NET-01-unc-device",
         "NET-01-extended-drive-is-local",
         "NET-01-drive-is-local",
-        "NET-01-relative-is-local",
     ],
 )
 @windows_only
 def test_net_01_unc_text_rule(address: str, expected: bool) -> None:
     assert is_network_path(address) is expected
+
+
+def test_net_01_relative_path_is_not_unc_by_text() -> None:
+    assert storage_location._unc_by_text("queue.db") is False
+    resolved: list[str] = []
+
+    def resolve(path: str) -> str:
+        resolved.append(path)
+        return r"C:\work\queue.db"
+
+    assert (
+        windows_network_path("queue.db", drive_type=lambda root: 3, resolve=resolve)
+        is False
+    )
+    # A UNC answer from the text rule would have returned before resolving.
+    assert resolved == ["queue.db"]
 
 
 @windows_only
@@ -582,11 +597,35 @@ def _mapped_drives() -> set[str]:
     }
 
 
+def _net_use_drives() -> set[str]:
+    """Drive letters, as ``X:``, that the net use command already claims."""
+    listed = subprocess.run(
+        ["net", "use"], capture_output=True, text=True, check=False
+    )
+    return {
+        token.upper()
+        for line in listed.stdout.splitlines()
+        for token in line.split()
+        if len(token) == 2 and token[0].isalpha() and token[1] == ":"
+    }
+
+
+_DRIVE_NO_ROOT_DIR = 1
+
+
 def _free_drive() -> str | None:
     mapped = _mapped_drives()
+    if sys.platform == "win32":
+        mapped |= _net_use_drives()
     for letter in "ZYXWVUTSRQPONMLKJIHG":
         drive = f"{letter}:"
-        if drive not in mapped and not Path(f"{drive}\\").exists():
+        if drive in mapped:
+            continue
+        if sys.platform == "win32" and (
+            storage_location._windows_drive_type(drive + "\\") != _DRIVE_NO_ROOT_DIR
+        ):
+            continue
+        if not Path(f"{drive}\\").exists():
             return drive
     return None
 
@@ -733,3 +772,298 @@ def test_net_11_undetermined_location_matches_a_silent_probe(
         assert calls == [arguments["queue_db_path"]]
     elif case in ("blank", "memory"):
         assert calls == []
+
+
+# NET-02: a drive whose type is 4 is a network path, with or without the file.
+
+
+def _constant_drive_type(value: int) -> Callable[[str], int]:
+    def drive_type(root: str) -> int:
+        return value
+
+    return drive_type
+
+
+@windows_only
+@pytest.mark.parametrize(
+    "exists",
+    [
+        pytest.param(True, id="NET-02-remote-drive-existing"),
+        pytest.param(False, id="NET-02-remote-drive-absent"),
+    ],
+)
+def test_net_02_remote_drive_carries_the_advisory(
+    tmp_path, monkeypatch, exists: bool
+) -> None:
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.setattr(
+        storage_location, "_windows_drive_type", _constant_drive_type(4)
+    )
+    path = tmp_path / "queue.db"
+    if exists:
+        _queue_db(path)
+
+    result = collect_doctor_result(queue_db_path=str(path))
+
+    schema = _check(result, "queue.schema")
+    assert _advisories(schema) == [_ADVISORY]
+    assert schema.status == ("warning" if exists else "fail")
+
+
+@windows_only
+def test_net_02_local_drive_has_no_advisory(tmp_path, monkeypatch) -> None:
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.setattr(
+        storage_location, "_windows_drive_type", _constant_drive_type(3)
+    )
+    path = _queue_db(tmp_path / "queue.db")
+
+    result = collect_doctor_result(queue_db_path=str(path))
+
+    assert "advisories" not in _check(result, "queue.schema").details
+
+
+def test_net_02_remote_drive_is_not_resolved() -> None:
+    def fail(path: str) -> str:
+        pytest.fail("a remote drive must answer before realpath runs")
+
+    assert (
+        windows_network_path(
+            r"Q:\queue.db", drive_type=_constant_drive_type(4), resolve=fail
+        )
+        is True
+    )
+
+
+# NET-03: a path that is not network by itself but resolves to one.
+
+
+@pytest.mark.parametrize(
+    "given,resolved,drive_types",
+    [
+        (r"C:\link\queue.db", r"\\server\share\queue.db", {"C:\\": 3}),
+        (r"R:\queue.db", r"\\server\share\queue.db", {"R:\\": 3}),
+        ("queue.db", r"\\server\share\queue.db", {}),
+        (r"C:\link\queue.db", r"Q:\queue.db", {"C:\\": 3, "Q:\\": 4}),
+    ],
+    ids=[
+        "NET-03-link",
+        "NET-03-subst-over-unc",
+        "NET-03-relative-in-network-dir",
+        "NET-03-resolved-mapped-drive",
+    ],
+)
+def test_net_03_resolved_path_is_judged(
+    given: str, resolved: str, drive_types: dict[str, int]
+) -> None:
+    assert (
+        windows_network_path(
+            given,
+            drive_type=lambda root: drive_types.get(root, 3),
+            resolve=lambda path: resolved,
+        )
+        is True
+    )
+
+
+def test_net_03_resolved_unc_skips_the_resolved_drive_type() -> None:
+    resolved: list[str] = []
+
+    def resolve(path: str) -> str:
+        resolved.append(path)
+        return r"\\server\share\queue.db"
+
+    def drive_type(root: str) -> int:
+        if root != "C:\\":
+            pytest.fail("a resolved UNC path must be recognised by text first")
+        return 3
+
+    assert (
+        windows_network_path(
+            r"C:\work\queue.db", drive_type=drive_type, resolve=resolve
+        )
+        is True
+    )
+    assert resolved == [r"C:\work\queue.db"]
+
+
+def test_net_03_raising_resolver_propagates() -> None:
+    def resolve(path: str) -> str:
+        raise OSError("cannot resolve")
+
+    with pytest.raises(OSError, match="cannot resolve"):
+        windows_network_path(
+            r"C:\work\queue.db",
+            drive_type=_constant_drive_type(3),
+            resolve=resolve,
+        )
+
+
+@windows_only
+@needs_admin_share
+@needs_subst
+def test_net_03_real_subst_over_unc_carries_the_advisory(
+    tmp_path, monkeypatch
+) -> None:
+    monkeypatch.chdir(tmp_path)
+    folder = tmp_path / "subst-target"
+    folder.mkdir()
+    _queue_db(folder / "queue.db")
+    drive = _free_drive()
+    assert drive is not None
+    assert _map_drive(drive, _admin_share(folder))
+    try:
+        result = collect_doctor_result(queue_db_path=f"{drive}\\queue.db")
+
+        schema = _check(result, "queue.schema")
+        assert schema.status == "warning"
+        assert _advisories(schema) == [_ADVISORY]
+
+        # A subst drive over a UNC target reports type 4, so the real probe
+        # above can answer before resolving. With the same real mapping and a
+        # local drive type, only realpath can recognise the network target:
+        # an abspath resolver would leave it local.
+        monkeypatch.setattr(
+            storage_location, "_windows_drive_type", _constant_drive_type(3)
+        )
+        resolved = _check(
+            collect_doctor_result(queue_db_path=f"{drive}\\queue.db"), "queue.schema"
+        )
+        assert _advisories(resolved) == [_ADVISORY]
+    finally:
+        _unmap_drive(drive)
+
+
+# NET-12: UNC text alone answers, before any drive type or resolution.
+
+
+@pytest.mark.parametrize(
+    "address",
+    [
+        r"\\server\share\queue.db",
+        "//server/share/queue.db",
+        r"\\?\UNC\server\share\queue.db",
+        r"\\.\UNC\server\share\queue.db",
+    ],
+    ids=[
+        "NET-12-share",
+        "NET-12-forward-slash",
+        "NET-12-extended-unc",
+        "NET-12-device-unc",
+    ],
+)
+def test_net_12_unc_text_is_recognised_without_other_facts(address: str) -> None:
+    def fail(*args: object) -> object:
+        pytest.fail("UNC text must be recognised without asking the drive or resolving")
+
+    assert windows_network_path(address, drive_type=fail, resolve=fail) is True
+
+
+def _temp_drive_is_fixed() -> bool:
+    if sys.platform != "win32":
+        return False
+    drive = Path(tempfile.gettempdir()).drive
+    if not drive:
+        return False
+    return storage_location._windows_drive_type(drive + "\\") == 3
+
+
+needs_fixed_test_drive = pytest.mark.skipif(
+    not _temp_drive_is_fixed(),
+    reason="the temporary directory's drive is not a fixed local drive",
+)
+
+
+@windows_only
+@needs_fixed_test_drive
+def test_net_02_real_drive_type_on_the_test_drive(tmp_path) -> None:
+    drive = Path(tmp_path).drive
+    assert drive
+    assert storage_location._windows_drive_type(drive + "\\") == 3
+    assert is_network_path(str(tmp_path / "queue.db")) is False
+
+
+def test_net_02_probe_resolves_with_realpath(monkeypatch) -> None:
+    resolved: list[str] = []
+
+    def realpath(path: str) -> str:
+        resolved.append(path)
+        return r"C:\local\queue.db"
+
+    monkeypatch.setattr(
+        storage_location, "sys", types.SimpleNamespace(platform="win32")
+    )
+    monkeypatch.setattr(
+        storage_location,
+        "os",
+        types.SimpleNamespace(path=types.SimpleNamespace(realpath=realpath)),
+    )
+    monkeypatch.setattr(
+        storage_location, "_windows_drive_type", _constant_drive_type(3)
+    )
+
+    assert is_network_path(r"C:\work\queue.db") is False
+    assert resolved == [r"C:\work\queue.db"]
+
+
+# C1: an opt-in real mapped drive, with no requirement ID in its name.
+
+_mapped_drive_requested = os.environ.get("RPACORE_TEST_MAPPED_DRIVE") == "1"
+mapped_drive_opt_in = pytest.mark.skipif(
+    not _mapped_drive_requested,
+    reason="set RPACORE_TEST_MAPPED_DRIVE=1 to map a drive letter",
+)
+
+
+def _map_network_drive(drive: str, share: str) -> bool:
+    mapped = subprocess.run(
+        ["net", "use", drive, share, "/persistent:no"],
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    return mapped.returncode == 0
+
+
+def _unmap_network_drive(drive: str) -> None:
+    subprocess.run(
+        ["net", "use", drive, "/delete", "/yes"],
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+
+
+@mapped_drive_opt_in
+def test_real_mapped_drive_warns_exits_zero_and_hides_the_letter(
+    tmp_path, monkeypatch
+) -> None:
+    if sys.platform != "win32":
+        pytest.fail("mapping a drive needs Windows")
+    monkeypatch.chdir(tmp_path)
+    local_drive = Path(tmp_path).drive
+    assert local_drive
+    share = f"\\\\localhost\\{local_drive[0]}$"
+    drive = _free_drive()
+    if drive is None:
+        pytest.fail("no free drive letter to map")
+    if not _map_network_drive(drive, share):
+        pytest.fail(f"could not map {drive} to the local administrative share")
+    try:
+        relative = tmp_path.relative_to(f"{local_drive}\\")
+        _queue_db(tmp_path / "queue.db")
+        address = f"{drive}\\{relative}\\queue.db"
+
+        result = collect_doctor_result(queue_db_path=address)
+
+        schema = _check(result, "queue.schema")
+        assert schema.status == "warning"
+        assert _advisories(schema) == [_ADVISORY]
+        assert result.exit_code == 0
+        human = run_cli("doctor", "--queue-db", address, cwd=tmp_path)
+        machine = run_cli("doctor", "--queue-db", address, "--json", cwd=tmp_path)
+        assert human.returncode == machine.returncode == 0
+        for output in (human.stdout, machine.stdout):
+            assert drive not in output
+    finally:
+        _unmap_network_drive(drive)
