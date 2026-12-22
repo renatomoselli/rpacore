@@ -13,6 +13,7 @@ from rpacore._kernel import _TransitionEmitter
 from rpacore.context import ProcessContext
 from rpacore.exceptions import (
     BusinessException,
+    ConfigurationError,
     ExecutionValidationError,
     SystemException,
     _record_exception_classes,
@@ -144,14 +145,14 @@ class Engine:
         self._checkpoint(transaction, checkpoint)
 
         try:
-            self._execute_pass(
+            config_failed = self._execute_pass(
                 ctx,
                 blocked=initial_blocked,
                 checkpoint=checkpoint,
                 transitions=transitions,
             )
 
-            while transaction.retry_count < self.max_retries:
+            while not config_failed and transaction.retry_count < self.max_retries:
                 retryable = self._retryable_failed_steps(transaction)
                 if not retryable:
                     break
@@ -161,7 +162,7 @@ class Engine:
                 transaction.retry_count += 1
                 transitions.append(transaction, HistoryEvent.RETRY_SCHEDULED)
                 # Block only business-failed steps; PENDING steps that never ran should also execute.
-                self._execute_pass(
+                config_failed = self._execute_pass(
                     ctx,
                     blocked=self._business_failed_step_ids(transaction),
                     checkpoint=checkpoint,
@@ -193,7 +194,10 @@ class Engine:
             transaction.status = Status.FAILED
             terminal_exception = self._terminal_cause(transaction)
             # A missing cause and a dual-category exception both stay system failures.
-            if terminal_exception is None or isinstance(terminal_exception, SystemException):
+            if isinstance(terminal_exception, ConfigurationError):
+                transaction.outcome_category = OutcomeCategory.VALIDATION_FAILED
+                transaction.retry_disposition = RetryDisposition.NOT_REQUESTED
+            elif terminal_exception is None or isinstance(terminal_exception, SystemException):
                 transaction.outcome_category = OutcomeCategory.SYSTEM_FAILED
                 transaction.retry_disposition = RetryDisposition.RETRY_EXHAUSTED
             else:
@@ -234,10 +238,15 @@ class Engine:
         time.sleep(delay)
 
     def _retryable_failed_steps(self, transaction: Transaction) -> list[Step]:
-        """Return failed steps eligible for retry (last exception is SystemException)."""
+        """Return failed steps eligible for retry.
+
+        The last exception must be a SystemException and not a ConfigurationError.
+        """
         return [
             s for s in transaction.failed_steps()
-            if s.exceptions and isinstance(s.exceptions[-1], SystemException)
+            if s.exceptions
+            and isinstance(s.exceptions[-1], SystemException)
+            and not isinstance(s.exceptions[-1], ConfigurationError)
         ]
 
     def _business_failed_step_ids(self, transaction: Transaction) -> set[int]:
@@ -267,8 +276,8 @@ class Engine:
         blocked: set[int] | None,
         checkpoint: Callable[[Transaction], None] | None,
         transitions: _TransitionEmitter,
-    ) -> None:
-        """Run one execution pass.
+    ) -> bool:
+        """Run one execution pass; return True when a ConfigurationError stopped it.
 
         blocked: set of id(step) to skip. Use None to run all non-complete steps.
         Business-failed steps are passed as blocked on retry passes so they are
@@ -318,7 +327,7 @@ class Engine:
                     self._register_screenshot_artifact(ctx, step, exc.screenshot_path)
                 self._log_step_failed(transaction, step, exc, level="error")
                 self._checkpoint(transaction, checkpoint)
-                break
+                return isinstance(exc, ConfigurationError)
             except MemoryError:
                 step.status = Status.FAILED
                 transitions.append(
@@ -362,6 +371,7 @@ class Engine:
                     )
                 self._log_step_completed(transaction, step)
                 self._checkpoint(transaction, checkpoint)
+        return False
 
     def _terminal_cause(
         self,

@@ -79,6 +79,14 @@ class SystemException(Exception):
         return True
 
 
+class ConfigurationError(SystemException):
+    """Missing or invalid configuration.
+
+    A technical failure that the Engine does not retry: the same configuration
+    would fail the same way.
+    """
+
+
 _CAUSE_CHAIN_LIMIT = 16
 _UNKNOWN_NAME = "<unknown>"
 

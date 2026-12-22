@@ -2,12 +2,13 @@
 
 from __future__ import annotations
 
+from collections.abc import Callable
 from dataclasses import dataclass, field
 from typing import TypeVar, overload
 
 from rpacore.config_validation import ExpectedType, require_config as validate_required
 from rpacore.credentials import CredentialProvider, EnvCredentialProvider
-from rpacore.exceptions import SystemException
+from rpacore.exceptions import BusinessException, ConfigurationError, SystemException
 from rpacore.transaction import Artifact, Transaction
 
 
@@ -86,7 +87,7 @@ class ProcessContext:
             key,
             expected_type,
             source="state",
-            action=action,
+            fail=lambda message: SystemException(message, action=action),
         )
 
     @overload
@@ -126,7 +127,7 @@ class ProcessContext:
             key,
             expected_type,
             source="state",
-            action=action,
+            fail=lambda message: SystemException(message, action=action),
         )
 
     @overload
@@ -161,7 +162,9 @@ class ProcessContext:
             key,
             expected_type,
             source="config",
-            action=action,
+            fail=lambda message: ConfigurationError(
+                message, action=action, code="rpacore.validation.config"
+            ),
         )
 
     @staticmethod
@@ -171,23 +174,17 @@ class ProcessContext:
         expected_type: ExpectedType | None,
         *,
         source: str,
-        action: str,
+        fail: Callable[[str], BusinessException | SystemException],
     ) -> object:
         if key not in values:
-            raise SystemException(
-                f"Missing required {source} key: {key}",
-                action=action,
-            )
-        if expected_type is None:
-            return values[key]
+            raise fail(f"Missing required {source} key: {key}")
         try:
+            if expected_type is None:
+                return values[key]
             if isinstance(expected_type, tuple):
                 return validate_required(values, key, expected_type)
             return validate_required(values, key, expected_type)
         except KeyError as exc:
-            raise SystemException(
-                f"Missing required {source} key: {key}",
-                action=action,
-            ) from exc
+            raise fail(f"Missing required {source} key: {key}") from exc
         except (TypeError, ValueError) as exc:
-            raise SystemException(str(exc), action=action) from exc
+            raise fail(str(exc)) from exc

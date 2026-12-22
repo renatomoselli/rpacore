@@ -117,6 +117,7 @@ versions they do not support.
 | --- | --- | --- |
 | `BusinessException` | Expected business-rule failure. | Terminal for that step unless user data or code changes. Downstream steps continue unless `halts_remaining_steps=True`. |
 | `SystemException` | Technical failure such as file, network, or service errors. | Retryable by `Engine(max_retries=...)`. |
+| `ConfigurationError` | Missing or mistyped configuration, raised by `ProcessContext.require_config`. A `SystemException` subclass. | Not retryable; the same configuration would fail again. Records `validation_failed` / `not_requested` with code `rpacore.validation.config`. |
 | `ExecutionValidationError` | Invalid transaction wiring or invalid durable state. | Not retryable; fix code or persisted state. |
 | `DefinitionIdentityError` | Missing, invalid, changed, unidentified, or incompatible automation definition identity. | Not retryable with the current definition; supply the exact compatible identity or start a new transaction. |
 | `TransactionFenceError` | A durable queue checkpoint has a stale claim token or transaction revision. | Not retryable by that worker; stop and reacquire the queue item. |

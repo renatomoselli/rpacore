@@ -151,6 +151,7 @@ class TestPackageVersion:
             "ArtifactReport",
             "BusinessException",
             "ConfigField",
+            "ConfigurationError",
             "CredentialNotFoundError",
             "CredentialProvider",
             "DefinitionIdentityError",

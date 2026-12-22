@@ -27,7 +27,7 @@ from rpacore._validation import (
 
 _FROZEN_PUBLIC_EXPORTS = (
     "Artifact", "ArtifactReport", "BusinessException", "ConfigField",
-    "CredentialNotFoundError", "CredentialProvider", "DefinitionIdentityError",
+    "ConfigurationError", "CredentialNotFoundError", "CredentialProvider", "DefinitionIdentityError",
     "EmailNotifier", "Engine",
     "EnvCredentialProvider", "ExecutionTransition", "ExecutionValidationError",
     "HistoryEntry", "HistoryEvent",
