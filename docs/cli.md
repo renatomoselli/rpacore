@@ -185,15 +185,17 @@ The `transactions.schema` or `queue.schema` check can also carry an advisory
 `{"code": "network_database_path"}` in `details.advisories` when its selected
 database is on network storage. Doctor recognises a Windows UNC path and a
 mapped or remote drive, and on Linux a mount of type `nfs`, `nfs4`, `cifs`,
-`smb3`, `afs`, `ceph`, `lustre`, `fuse.sshfs` or `fuse.glusterfs`. macOS and
-other platforms expose no standard-library filesystem type, so doctor is silent
-there. The advisory turns a `pass` or `not_applicable` schema status into
-`warning` and leaves a `fail` as `fail`, still carrying the advisory; the check's
-other details, including `version` and `reason`, are kept. An absent discovered
-database on a network path is therefore `warning` with
-`reason="missing_discovered_database"` kept. The advisory never changes the exit
-code and never shows the path, server, share or drive letter. No warning is not
-proof that a database is on a local disk.
+`smb3`, `afs`, `ceph`, `lustre`, `fuse.sshfs` or `fuse.glusterfs`, also when a
+link leads there. macOS and other platforms expose no standard-library
+filesystem type, so doctor is silent there. No warning is not proof that a
+database is on a local disk.
+
+The network advisory turns a `pass` or `not_applicable` schema status into
+`warning` and leaves a `fail` as `fail`. The check's other details, including
+`version` and `reason`, are kept, so an absent discovered database on a network
+path is `warning` with `reason="missing_discovered_database"`. The advisory
+never changes the exit code and never shows the path, server, share or drive
+letter.
 
 A valid `project.config` can report `warning` with optional
 `details.advisories`. A typo entry has exactly

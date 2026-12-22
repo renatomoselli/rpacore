@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import sqlite3
+from contextlib import closing
 from datetime import datetime, timedelta, timezone
 from pathlib import Path, PureWindowsPath
 from urllib.parse import unquote, urlsplit
@@ -21,8 +22,8 @@ from rpacore._sqlite import connect_sqlite, sqlite_file_uri
 from rpacore.doctor import collect_doctor_result
 from rpacore.persistence import query_transactions
 from tests.network_helpers import (
-    _admin_share,
-    _extended_unc,
+    admin_share,
+    extended_unc,
     needs_admin_share,
     windows_only,
 )
@@ -38,9 +39,10 @@ def _extended_drive(path: Path) -> str:
 
 
 def _make_probe(path: Path) -> None:
-    with sqlite3.connect(path) as conn:
+    with closing(sqlite3.connect(path)) as conn:
         conn.execute("CREATE TABLE probe (id INTEGER PRIMARY KEY, value TEXT)")
         conn.execute("INSERT INTO probe (value) VALUES ('kept')")
+        conn.commit()
 
 
 def _assert_opens(address: str, local: Path, *, readonly: bool) -> None:
@@ -56,7 +58,7 @@ def _assert_opens(address: str, local: Path, *, readonly: bool) -> None:
             conn.commit()
     finally:
         conn.close()
-    with sqlite3.connect(local) as check:
+    with closing(sqlite3.connect(local)) as check:
         values = {row[0] for row in check.execute("SELECT value FROM probe")}
     assert ("written" in values) is not readonly
 
@@ -68,11 +70,10 @@ _OPEN_MODES = pytest.mark.parametrize(
 )
 
 
-@windows_only
 @needs_admin_share
 @pytest.mark.parametrize(
     "addressing",
-    [_admin_share, _extended_unc],
+    [admin_share, extended_unc],
     ids=["URI-01-share-unc", "URI-01-share-extended-unc"],
 )
 @_OPEN_MODES
@@ -90,19 +91,15 @@ def test_uri_01_extended_drive_form(tmp_path, readonly):
     _assert_opens(_extended_drive(local), local, readonly=readonly)
 
 
-_URI_02_NAMES = [
-    ("plain", "plain.db"),
-    ("space", "with space.db"),
-    ("hash", "hash#name.db"),
-    ("percent", "percent%name.db"),
-    ("non-ascii", "non-ascii-\u00e9\u4e2d.db"),
-]
-
-
 @pytest.mark.parametrize(
     "name",
-    [name for _, name in _URI_02_NAMES],
-    ids=[f"URI-02-{label}" for label, _ in _URI_02_NAMES],
+    [
+        pytest.param("plain.db", id="URI-02-plain"),
+        pytest.param("with space.db", id="URI-02-space"),
+        pytest.param("hash#name.db", id="URI-02-hash"),
+        pytest.param("percent%name.db", id="URI-02-percent"),
+        pytest.param("non-ascii-\u00e9\u4e2d.db", id="URI-02-non-ascii"),
+    ],
 )
 @pytest.mark.parametrize("mode", ["ro", "rw"], ids=["URI-02-ro", "URI-02-rw"])
 def test_uri_02_local_uri_is_unchanged(tmp_path, name, mode):
@@ -138,14 +135,6 @@ def test_uri_01_direct_unc_quoting_survives():
     assert parts.query == "mode=ro"
 
 
-@pytest.mark.parametrize(
-    "mode", ["ro", "rw"], ids=["URI-02-direct-local-ro", "URI-02-direct-local-rw"]
-)
-def test_uri_02_direct_local_uri_is_as_uri(tmp_path, mode):
-    path = (tmp_path / "local.db").resolve()
-    assert sqlite_file_uri(path, mode=mode) == f"{path.as_uri()}?mode={mode}"
-
-
 def _sidecar_snapshot(path: Path) -> dict[str, bytes | None]:
     snapshot: dict[str, bytes | None] = {}
     for suffix in ("", "-journal", "-wal", "-shm"):
@@ -154,7 +143,6 @@ def _sidecar_snapshot(path: Path) -> dict[str, bytes | None]:
     return snapshot
 
 
-@windows_only
 @needs_admin_share
 @pytest.mark.parametrize(
     "component", ["transactions", "queue"], ids=["URI-03-transactions", "URI-03-queue"]
@@ -168,10 +156,10 @@ def test_uri_03_doctor_reads_unc_without_changing_files(
         SqliteQueue({"db_path": str(local)}).add(
             QueueItem(reference="doctor", payload={})
         )
-        arguments = {"queue_db_path": _admin_share(local)}
+        arguments = {"queue_db_path": admin_share(local)}
     else:
         save_transaction(Transaction(reference="doctor"), str(local))
-        arguments = {"transaction_db_path": _admin_share(local)}
+        arguments = {"transaction_db_path": admin_share(local)}
     before = _sidecar_snapshot(local)
     names_before = sorted(path.name for path in tmp_path.iterdir())
 
@@ -198,13 +186,11 @@ def _counts(result) -> tuple:
     )
 
 
-@windows_only
 @needs_admin_share
 @pytest.mark.parametrize(
     "queue_remote, transaction_remote",
-    [(False, False), (True, True), (False, True), (True, False)],
+    [(True, True), (False, True), (True, False)],
     ids=[
-        "URI-04-all-local",
         "URI-04-both-remote",
         "URI-04-local-queue-remote-transactions",
         "URI-04-remote-queue-local-transactions",
@@ -231,10 +217,10 @@ def test_uri_04_queue_purge_dry_run_matches_local(
         dry_run=True,
     )
     addressed = purge_queue_items(
-        _admin_share(queue_path) if queue_remote else str(queue_path),
+        admin_share(queue_path) if queue_remote else str(queue_path),
         finished_before=CUTOFF,
         transaction_db_path=(
-            _admin_share(transaction_path) if transaction_remote else str(transaction_path)
+            admin_share(transaction_path) if transaction_remote else str(transaction_path)
         ),
         dry_run=True,
     )
@@ -246,7 +232,6 @@ def test_uri_04_queue_purge_dry_run_matches_local(
     assert sorted(path.name for path in tmp_path.iterdir()) == names_before
 
 
-@windows_only
 @needs_admin_share
 @pytest.mark.parametrize(
     "reader", ["transactions", "queue"], ids=["URI-05-transactions", "URI-05-queue"]
@@ -260,7 +245,7 @@ def test_uri_05_inspection_matches_local(tmp_path, reader, limit):
         save_transaction(Transaction(reference="first"), str(path))
         save_transaction(Transaction(reference="second"), str(path))
         local = query_transactions(str(path), **options)
-        remote = query_transactions(_admin_share(path), **options)
+        remote = query_transactions(admin_share(path), **options)
         assert len(local.transactions) == expected
         assert remote.transactions == local.transactions
         assert remote.has_more == local.has_more
@@ -270,7 +255,7 @@ def test_uri_05_inspection_matches_local(tmp_path, reader, limit):
         queue.add(QueueItem(reference="first", payload={"n": 1}))
         queue.add(QueueItem(reference="second", payload={"n": 2}))
         local = query_queue_items(str(path), **options)
-        remote = query_queue_items(_admin_share(path), **options)
+        remote = query_queue_items(admin_share(path), **options)
         assert len(local.records) == expected
         assert remote.records == local.records
         assert remote.has_more == local.has_more

@@ -99,7 +99,6 @@ def collect_doctor_result(
                 supported_version=TRANSACTION_SCHEMA_VERSION,
                 explicit=transaction_db_path is not None,
             ),
-            component="transactions",
             label="Transaction",
             db_path=selected_transaction_path,
             network_probe=network_probe,
@@ -121,7 +120,6 @@ def collect_doctor_result(
             supported_version=QUEUE_SCHEMA_VERSION,
             explicit=queue_db_path is not None,
         ),
-        component="queue",
         label="Queue",
         db_path=selected_queue_path,
         network_probe=network_probe,
@@ -143,7 +141,6 @@ def collect_doctor_result(
 def _with_location_advisory(
     checks: list[DoctorCheck],
     *,
-    component: SchemaComponent,
     label: str,
     db_path: str | None,
     network_probe: Callable[[str], bool],
@@ -152,27 +149,23 @@ def _with_location_advisory(
     if db_path is None:
         return checks
     try:
-        validated = validate_durable_sqlite_path(db_path, field=f"doctor.{component}_db_path")
-        if not network_probe(validated):
-            return checks
+        on_network = network_probe(
+            validate_durable_sqlite_path(db_path, field="db_path")
+        )
     except Exception:
-        # Undetermined location: no advisory, and the checks are unchanged (N4).
+        # A location that cannot be determined must never fail doctor.
         return checks
-    schema_id = f"{component}.schema"
-    schema = next(check for check in checks if check.id == schema_id)
-    details = dict(schema.details)
-    existing = details.get("advisories")
-    advisories = list(existing) if isinstance(existing, list) else []
-    advisories.append({"code": _NETWORK_DATABASE_PATH})
-    details["advisories"] = advisories
-    replacement = replace(
+    if not on_network:
+        return checks
+    schema, *other_checks = checks
+    advised = replace(
         schema,
-        # A failure is never softened; the advisory only explains it (NET-06).
-        status=schema.status if schema.status == FAIL else WARNING,
+        # The advisory explains a failure; it never softens one.
+        status=FAIL if schema.status == FAIL else WARNING,
         summary=f"{schema.summary}; {label} {_NETWORK_DATABASE_SUFFIX}",
-        details=details,
+        details={**schema.details, "advisories": [{"code": _NETWORK_DATABASE_PATH}]},
     )
-    return [replacement if check.id == schema_id else check for check in checks]
+    return [advised, *other_checks]
 
 
 def _discover_manifest() -> tuple[ProjectManifest | None, list[DoctorCheck]]:

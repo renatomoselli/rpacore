@@ -1,4 +1,8 @@
-"""Best-effort storage location facts for the doctor advisory."""
+"""Best-effort storage location facts for the doctor advisory.
+
+The platform functions gather facts; ``windows_network_path`` and
+``linux_network_device`` are the rules, and take those facts as arguments.
+"""
 
 from __future__ import annotations
 
@@ -7,9 +11,11 @@ import os
 import sys
 from collections.abc import Callable
 
-from rpacore._sqlite import validate_durable_sqlite_path
 
+_DRIVE_REMOTE = 4  # GetDriveTypeW
 
+# Types that always mean network storage. Host-shared folders such as ``9p``
+# often expose a disk of the same computer, so they are left out.
 _NETWORK_FILESYSTEM_TYPES = frozenset(
     {
         "nfs",
@@ -28,64 +34,20 @@ _NETWORK_FILESYSTEM_TYPES = frozenset(
 def is_network_path(db_path: str) -> bool:
     """Return whether a database path is on network storage.
 
-    Lets ``OSError`` and ``ValueError`` propagate: the caller owns the policy
-    for a location it cannot determine. Transient SQLite paths are rejected
-    before any platform lookup.
+    ``False`` also covers a platform without a rule. ``OSError`` and
+    ``ValueError`` propagate: the caller owns the policy for a location that
+    cannot be determined.
     """
-    validate_durable_sqlite_path(db_path, field="db_path")
     if sys.platform == "win32":
         return windows_network_path(
             db_path, drive_type=_windows_drive_type, resolve=os.path.realpath
         )
     if sys.platform == "linux":
-        return linux_network_device(_device_number(db_path), _read_mountinfo())
+        device = _nearest_existing_device(db_path)
+        return linux_network_device(
+            f"{os.major(device)}:{os.minor(device)}", _read_mountinfo()
+        )
     return False
-
-
-def linux_network_device(device: str, mountinfo: str) -> bool:
-    """Return whether a Linux device belongs to a network filesystem mount.
-
-    ``device`` is ``"major:minor"`` as ``/proc/self/mountinfo`` writes it. A
-    line whose type follows the `` - `` separator is the only one that counts;
-    a line without the separator is ignored.
-    """
-    for line in mountinfo.splitlines():
-        before, separator, after = line.partition(" - ")
-        if not separator:
-            continue
-        fields = before.split()
-        filesystem = after.split()
-        if (
-            len(fields) >= 3
-            and fields[2] == device
-            and filesystem
-            and filesystem[0] in _NETWORK_FILESYSTEM_TYPES
-        ):
-            return True
-    return False
-
-
-def _device_number(path: str) -> str:
-    """Return the ``major:minor`` device of a path's nearest existing entry."""
-    if sys.platform == "linux":
-        candidate = os.path.abspath(path)
-        while True:
-            try:
-                stat = os.stat(candidate)
-            except FileNotFoundError:
-                parent = os.path.dirname(candidate)
-                if parent == candidate:
-                    raise
-                candidate = parent
-                continue
-            return f"{os.major(stat.st_dev)}:{os.minor(stat.st_dev)}"
-    raise OSError("device numbers are only available on Linux")
-
-
-def _read_mountinfo() -> str:
-    """Return the current process's mount table."""
-    with open("/proc/self/mountinfo", encoding="utf-8") as mountinfo:
-        return mountinfo.read()
 
 
 def windows_network_path(
@@ -96,37 +58,79 @@ def windows_network_path(
 ) -> bool:
     """Return whether a Windows path is on network storage.
 
-    The given path is judged first, by text and then by drive type, so an
-    unreachable share is never resolved (NET-12). Only then is it resolved and
-    judged again, which catches links, ``subst`` drives and relative paths.
+    The given path is judged before it is resolved, because resolving a path
+    on an unreachable server waits for the network. Judging the resolved path
+    then catches links, ``subst`` drives and relative paths.
     """
-    if _unc_by_text(path) or _remote_drive(path, drive_type):
+    return _names_network_storage(path, drive_type) or _names_network_storage(
+        resolve(path), drive_type
+    )
+
+
+def _names_network_storage(path: str, drive_type: Callable[[str], int]) -> bool:
+    """Judge a Windows path as written: UNC by its text, or a remote drive."""
+    if _is_unc(path):
         return True
-    resolved = resolve(path)
-    return _unc_by_text(resolved) or _remote_drive(resolved, drive_type)
-
-
-def _remote_drive(path: str, drive_type: Callable[[str], int]) -> bool:
-    """Return whether the drive holding a path is a remote drive."""
     drive, _ = ntpath.splitdrive(path)
-    return bool(drive) and drive_type(drive + "\\") == 4
+    return bool(drive) and drive_type(drive + "\\") == _DRIVE_REMOTE
+
+
+def _is_unc(path: str) -> bool:
+    """Return whether a Windows path is UNC from its text alone."""
+    normalized = path.replace("/", "\\")
+    if normalized.startswith(("\\\\?\\", "\\\\.\\")):
+        return normalized[4:].lower().startswith("unc\\")
+    return normalized.startswith("\\\\")
 
 
 def _windows_drive_type(root: str) -> int:
     """Return the ``GetDriveTypeW`` type of a drive root such as ``C:\\``."""
+    if sys.platform != "win32":  # pragma: no cover - narrows the type check
+        raise OSError("drive types are only available on Windows")
     import ctypes
 
-    if sys.platform != "win32":  # pragma: no cover - only called on Windows
-        raise OSError("drive types are only available on Windows")
     get_drive_type = ctypes.windll.kernel32.GetDriveTypeW
     get_drive_type.argtypes = [ctypes.c_wchar_p]
     get_drive_type.restype = ctypes.c_uint
     return get_drive_type(root)
 
 
-def _unc_by_text(path: str) -> bool:
-    """Return whether a Windows path is UNC from its text alone."""
-    normalized = path.replace("/", "\\")
-    if normalized.startswith(("\\\\?\\", "\\\\.\\")):
-        return normalized[4:].lower().startswith("unc\\")
-    return normalized.startswith("\\\\")
+def linux_network_device(device: str, mountinfo: str) -> bool:
+    """Return whether a Linux device belongs to a network filesystem mount.
+
+    ``device`` is ``"major:minor"``, the third field of a
+    ``/proc/self/mountinfo`` line. The filesystem type is the first field after
+    the `` - `` separator; a line without either field is ignored.
+    """
+    for line in mountinfo.splitlines():
+        mount, _, filesystem = line.partition(" - ")
+        if (
+            mount.split()[2:3] == [device]
+            and filesystem.partition(" ")[0] in _NETWORK_FILESYSTEM_TYPES
+        ):
+            return True
+    return False
+
+
+def _nearest_existing_device(path: str) -> int:
+    """Return the device of a path, or of its nearest existing parent.
+
+    The path is resolved first, so an absent database behind a link is judged
+    where SQLite would create it and not where the link is.
+    """
+    candidate = os.path.realpath(path)
+    while True:
+        try:
+            return os.stat(candidate).st_dev
+        except FileNotFoundError:
+            parent = os.path.dirname(candidate)
+            if parent == candidate:
+                raise
+            candidate = parent
+
+
+def _read_mountinfo() -> str:
+    """Return the current process's mount table."""
+    # A mount point can hold any bytes; only the ASCII fields are compared.
+    with open("/proc/self/mountinfo", encoding="utf-8", errors="replace") as mounts:
+        return mounts.read()
