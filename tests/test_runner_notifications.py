@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 from collections.abc import Callable
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
 import pytest
@@ -29,6 +30,7 @@ from tests.fake_remote_queue import FakeRemoteQueue
 
 _IDENTITY = "tests.runner-notifications/v1"
 _CREDS = EnvCredentialProvider()
+_T0 = datetime(2026, 7, 27, tzinfo=timezone.utc)
 
 
 def _requirement(identifier: str):
@@ -111,8 +113,10 @@ def _build(step_factory: Callable[[], Step]):
     )
 
 
-def _item(reference: str) -> QueueItem:
-    return QueueItem(id=reference, reference=reference, payload={})
+def _item(reference: str, *, created_at: datetime = _T0) -> QueueItem:
+    return QueueItem(
+        id=reference, reference=reference, payload={}, created_at=created_at
+    )
 
 
 class _TransitionQueue(SqliteQueue):
@@ -162,8 +166,9 @@ def _sqlite_queue(
         },
         events,
     )
-    for reference in references:
-        queue.add(_item(reference))
+    # Equal creation times would be claimed by id, not in the order given.
+    for index, reference in enumerate(references):
+        queue.add(_item(reference, created_at=_T0 + timedelta(seconds=index)))
     return queue
 
 
