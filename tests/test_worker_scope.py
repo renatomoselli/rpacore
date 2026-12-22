@@ -20,6 +20,12 @@ from rpacore import (
 from rpacore.context import ProcessContext
 from rpacore.queue import QueueItem, QueueStatus, SqliteQueue
 from rpacore.step import Step
+from tests.cleanup_helpers import (
+    TEXT_ERROR_TYPES,
+    NotFatalText,
+    UnreadableCleanup,
+    cleanup_notes,
+)
 from tests.fake_remote_queue import FakeRemoteQueue, NoProbeQueue
 from tests.sink_helpers import assert_no_sink_wrapper
 from tests.worker_helpers import (
@@ -822,6 +828,111 @@ def test_WRK_32_fatal_signal_in_step_exits_scope_once_and_propagates(_wrk_id, tm
     assert len(finishes) == 1
     stored = queue.get_item(item.id)
     assert stored is not None and stored.status is QueueStatus.IN_PROGRESS
+
+
+@pytest.mark.parametrize(
+    ("signal_type", "text_error_type"),
+    [
+        pytest.param(
+            signal_type,
+            t,
+            id=f"FSIG-06-run_queue_worker-{signal_type.__name__}-{t.__name__}",
+        )
+        for signal_type in (KeyboardInterrupt, SystemExit)
+        for t in TEXT_ERROR_TYPES
+    ],
+)
+def test_unreadable_cleanup_text_keeps_fatal_signal(
+    signal_type, text_error_type, tmp_path
+) -> None:
+    queue = sqlite_queue(tmp_path)
+    queue.add(QueueItem(reference="fatal", payload={}, created_at=T0))
+    signal = signal_type("fatal")
+    cleanup = UnreadableCleanup(text_error_type("text error"))
+
+    class FatalStep(Step):
+        def execute(self, ctx: ProcessContext) -> None:
+            raise signal
+
+    with pytest.raises(signal_type) as excinfo:
+        run_worker(
+            queue,
+            one_step(FatalStep),
+            resource_scope_factory=lambda: _ReraisingScope(cleanup),
+            release_scope_after_idle=None,
+            poll_interval=0.05,
+        )
+
+    assert excinfo.value is signal
+    notes = cleanup_notes(signal)
+    assert len(notes) == 1
+    assert notes[0] == (
+        "resource_scope cleanup also raised "
+        "UnreadableCleanup: <exception str() failed>"
+    )
+
+
+@pytest.mark.parametrize(
+    "text_error_type",
+    [
+        pytest.param(t, id=f"FSIG-11-run_queue_worker-{t.__name__}")
+        for t in (MemoryError, KeyboardInterrupt, SystemExit)
+    ],
+)
+def test_fatal_text_error_outranks_sink_exception(text_error_type, tmp_path) -> None:
+    queue = sqlite_queue(tmp_path)
+    queue.add(QueueItem(reference="sink", payload={}, created_at=T0))
+    sink_error = ValueError("sink boom")
+    text_error = text_error_type("text error")
+
+    def sink(fact) -> None:
+        raise sink_error
+
+    with pytest.raises(text_error_type) as excinfo:
+        run_worker(
+            queue,
+            resource_scope_factory=lambda: _ReraisingScope(
+                UnreadableCleanup(text_error)
+            ),
+            transition_sink=sink,
+        )
+
+    assert excinfo.value is text_error
+
+
+@pytest.mark.parametrize(
+    "text_error_type",
+    [
+        pytest.param(t, id=f"FSIG-12-run_queue_worker-{t.__name__}")
+        for t in (RuntimeError, NotFatalText)
+    ],
+)
+def test_unreadable_non_fatal_text_keeps_sink_exception(
+    text_error_type, tmp_path
+) -> None:
+    queue = sqlite_queue(tmp_path)
+    queue.add(QueueItem(reference="sink", payload={}, created_at=T0))
+    sink_error = ValueError("sink boom")
+
+    def sink(fact) -> None:
+        raise sink_error
+
+    with pytest.raises(ValueError) as excinfo:
+        run_worker(
+            queue,
+            resource_scope_factory=lambda: _ReraisingScope(
+                UnreadableCleanup(text_error_type("text error"))
+            ),
+            transition_sink=sink,
+        )
+
+    assert excinfo.value is sink_error
+    notes = cleanup_notes(sink_error)
+    assert len(notes) == 1
+    assert notes[0] == (
+        "resource_scope cleanup also raised "
+        "UnreadableCleanup: <exception str() failed>"
+    )
 
 
 @pytest.mark.parametrize("_wrk_id", [0], ids=["WRK-23"])

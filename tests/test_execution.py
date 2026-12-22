@@ -28,6 +28,7 @@ from rpacore import (
 )
 from rpacore._kernel import _TransitionSinkError
 from rpacore.queue import QueueItem
+from tests.cleanup_helpers import TEXT_ERROR_TYPES, UnreadableCleanup, cleanup_notes
 from tests.sink_helpers import OldSignatureEngine
 from tests.sink_helpers import assert_no_sink_wrapper as _assert_no_sink_wrapper
 from tests.worker_helpers import (
@@ -634,6 +635,40 @@ class TestExecuteTransactionFatalSignals:
         assert len(notes) == 1
         assert type(cleanup).__name__ in notes[0]
         assert str(cleanup) in notes[0]
+
+    @pytest.mark.parametrize(
+        ("signal_type", "text_error_type"),
+        [
+            pytest.param(
+                signal_type,
+                text_error_type,
+                id=(
+                    "FSIG-06-execute_transaction-"
+                    f"{signal_type.__name__}-{text_error_type.__name__}"
+                ),
+            )
+            for signal_type in (MemoryError, KeyboardInterrupt, SystemExit)
+            for text_error_type in TEXT_ERROR_TYPES
+        ],
+    )
+    def test_unreadable_cleanup_text_keeps_fatal_signal(
+        self, signal_type: type[BaseException], text_error_type: type[BaseException]
+    ) -> None:
+        signal = signal_type("fatal")
+        scope = _RecordingScope(
+            cleanup=UnreadableCleanup(text_error_type("text error"))
+        )
+
+        with pytest.raises(signal_type) as excinfo:
+            _run_raising(signal, "step", scope)
+
+        raised = excinfo.value
+        assert raised is signal
+        notes = cleanup_notes(raised)
+        assert notes == [
+            "resource_scope cleanup also raised "
+            "UnreadableCleanup: <exception str() failed>"
+        ]
 
     @pytest.mark.parametrize(
         "signal_type",

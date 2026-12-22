@@ -15,7 +15,11 @@ from dataclasses import dataclass, field
 from enum import StrEnum
 from typing import Callable
 
-from rpacore._cleanup import _FATAL_SIGNALS, _add_cleanup_failure_note
+from rpacore._cleanup import (
+    _FATAL_SIGNALS,
+    _add_cleanup_failure_note,
+    _fatal_outranks,
+)
 from rpacore._clock import _Clock, _SYSTEM_CLOCK, _is_aware_datetime
 from rpacore._kernel import _TransitionSinkError
 from rpacore._run_notifications import _RunNotifications
@@ -469,9 +473,7 @@ class _ScopeHolder:
         except BaseException as cleanup_error:
             if cleanup_error is error:
                 return
-            if isinstance(cleanup_error, _FATAL_SIGNALS) and not isinstance(
-                error, _FATAL_SIGNALS
-            ):
+            if _fatal_outranks(cleanup_error, error):
                 raise cleanup_error from error
             _add_cleanup_failure_note(error, "resource_scope", cleanup_error)
         else:

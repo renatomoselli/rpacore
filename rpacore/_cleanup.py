@@ -19,15 +19,32 @@ _FATAL_SIGNALS: tuple[type[BaseException], ...] = (
 )
 
 
+def _fatal_outranks(candidate: BaseException, active: BaseException) -> bool:
+    """Whether a fatal ``candidate`` should replace ``active``."""
+    return isinstance(candidate, _FATAL_SIGNALS) and not isinstance(
+        active, _FATAL_SIGNALS
+    )
+
+
 def _add_cleanup_failure_note(
     active_error: BaseException,
     cleanup_name: str,
     cleanup_error: BaseException,
 ) -> None:
-    """Record a secondary cleanup failure without replacing an active fatal signal."""
+    """Record a secondary cleanup failure without replacing an active fatal signal.
+
+    Raises the text error instead when reading the cleanup error's text raises a
+    fatal signal and ``active_error`` is not itself fatal.
+    """
+    try:
+        text = str(cleanup_error)
+    except BaseException as text_error:
+        if _fatal_outranks(text_error, active_error):
+            raise
+        text = "<exception str() failed>"
     active_error.add_note(
         f"{cleanup_name} cleanup also raised "
-        f"{type(cleanup_error).__name__}: {cleanup_error}"
+        f"{type(cleanup_error).__name__}: {text}"
     )
 
 
