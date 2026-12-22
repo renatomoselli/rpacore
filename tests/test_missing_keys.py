@@ -2,7 +2,9 @@
 
 from __future__ import annotations
 
+import inspect
 import sqlite3
+import typing
 from collections.abc import Callable
 from contextlib import closing
 
@@ -11,7 +13,7 @@ import pytest
 import rpacore
 import rpacore.runner as runner_module
 from rpacore._sqlite import TRANSACTION_SCHEMA_VERSION
-from rpacore.context import ProcessContext
+from rpacore.context import ProcessContext, T
 from rpacore.engine import Engine
 from rpacore.exceptions import (
     BusinessException,
@@ -795,3 +797,301 @@ def test_CFG_12_lost_lease_keeps_its_rule(tmp_path, _case: int) -> None:
     assert summary.lease_lost == 1
     assert summary.retry_scheduled == 0
     assert summary.terminal_failed == 0
+
+
+# -- Caller-classified state: S4 (STATE-01..08) ------------------------------
+
+def _call_state(method: str, ctx: ProcessContext, **kwargs) -> object:
+    if method == "require_state":
+        return ctx.require_state("invoice_id", str, **kwargs)
+    return ctx.optional_state("invoice_id", str, "", **kwargs)
+
+
+def _state_delivery(
+    runner: str, *, retry_business_failures: bool
+) -> tuple[FakeRemoteQueue, list[_CallStep], rpacore.QueueRunSummary | rpacore.QueueWorkerSummary]:
+    # max_retries=0 keeps one delivery; the retry argument is what the runner decides.
+    queue = FakeRemoteQueue(
+        [QueueItem(id="state-job", reference="state-job", payload={})], max_retries=0
+    )
+    steps: list[_CallStep] = []
+
+    def build(_item):
+        step = _CallStep(
+            "state",
+            1,
+            lambda ctx: ctx.require_state("invoice_id", str, business_failure=True),
+        )
+        steps.append(step)
+        return Transaction(
+            reference=_item.reference,
+            steps=[step],
+            definition_identity="tests.missing-keys/v1",
+        )
+
+    summary = _run_queue(
+        runner, queue, build, retry_business_failures=retry_business_failures
+    )
+    return queue, steps, summary
+
+
+# STATE-01: without business_failure the failure stays the retryable SystemException.
+@pytest.mark.parametrize(
+    "method",
+    ["require_state", "optional_state"],
+    ids=["STATE-01-require-state", "STATE-01-optional-state"],
+)
+def test_STATE_01_default_failure_is_system_exception_with_empty_code(method: str) -> None:
+    state = {} if method == "require_state" else {"invoice_id": 123}
+    ctx = ProcessContext(transaction=Transaction(reference="T1", state=state))
+
+    with pytest.raises(SystemException) as exc_info:
+        _call_state(method, ctx, action="read")
+
+    exc = exc_info.value
+    assert type(exc) is SystemException
+    assert exc.code == ""
+    assert exc.action == "read"
+
+
+@pytest.mark.parametrize(
+    "method",
+    ["require_state", "optional_state"],
+    ids=["STATE-01-require-state-retried", "STATE-01-optional-state-retried"],
+)
+def test_STATE_01_default_failure_is_retried_by_engine(method: str) -> None:
+    state = {} if method == "require_state" else {"invoice_id": 123}
+    step = _CallStep("state", 1, lambda ctx: _call_state(method, ctx))
+    tx = Transaction(reference="T1", steps=[step], state=state)
+
+    Engine(max_retries=2).run(ProcessContext(transaction=tx))
+
+    assert step.calls == 3
+    assert tx.outcome_category is OutcomeCategory.SYSTEM_FAILED
+    assert tx.retry_disposition is RetryDisposition.RETRY_EXHAUSTED
+
+
+# STATE-02: require_state with business_failure=True raises BusinessException.
+@pytest.mark.parametrize(
+    "case,expected_message",
+    [
+        pytest.param(
+            "missing", "Missing required state key: invoice_id", id="STATE-02-missing"
+        ),
+        pytest.param(
+            "wrong-type",
+            "invoice_id expected str; got int value=123",
+            id="STATE-02-wrong-type",
+        ),
+    ],
+)
+def test_STATE_02_require_state_business_failure(
+    case: str, expected_message: str
+) -> None:
+    state = {} if case == "missing" else {"invoice_id": 123}
+    ctx = ProcessContext(transaction=Transaction(reference="T1", state=state))
+
+    with pytest.raises(BusinessException) as exc_info:
+        ctx.require_state("invoice_id", str, action="load", business_failure=True)
+
+    exc = exc_info.value
+    assert str(exc) == expected_message
+    assert exc.action == "load"
+    assert exc.halts_remaining_steps is False
+
+
+@pytest.mark.parametrize("_case", [0], ids=["STATE-02-halt-given"])
+def test_STATE_02_require_state_business_failure_carries_halt(_case: int) -> None:
+    ctx = ProcessContext(transaction=Transaction(reference="T1"))
+
+    with pytest.raises(BusinessException) as exc_info:
+        ctx.require_state(
+            "invoice_id", str, business_failure=True, halts_remaining_steps=True
+        )
+
+    assert exc_info.value.halts_remaining_steps is True
+
+
+# STATE-03: optional_state rejects a present wrong-typed value as a business failure.
+@pytest.mark.parametrize("_case", [0], ids=["STATE-03-present-wrong-type"])
+def test_STATE_03_optional_state_business_failure(_case: int) -> None:
+    ctx = ProcessContext(
+        transaction=Transaction(reference="T1", state={"timeout": "30"})
+    )
+
+    with pytest.raises(BusinessException) as exc_info:
+        ctx.optional_state("timeout", int, 30, action="wait", business_failure=True)
+
+    exc = exc_info.value
+    assert str(exc) == "timeout expected int; got str value='30'"
+    assert exc.action == "wait"
+    assert exc.halts_remaining_steps is False
+
+
+@pytest.mark.parametrize("_case", [0], ids=["STATE-03-absent-returns-default"])
+def test_STATE_03_optional_state_business_failure_absent_returns_default(
+    _case: int,
+) -> None:
+    ctx = ProcessContext(transaction=Transaction(reference="T1"))
+
+    assert (
+        ctx.optional_state(
+            "timeout", int, 30, business_failure=True, halts_remaining_steps=True
+        )
+        == 30
+    )
+
+
+@pytest.mark.parametrize(
+    "method",
+    ["require_state", "optional_state"],
+    ids=["STATE-02-present-returns-value", "STATE-03-present-returns-value"],
+)
+def test_STATE_02_03_business_failure_returns_present_value(method: str) -> None:
+    ctx = ProcessContext(
+        transaction=Transaction(reference="T1", state={"invoice_id": "INV-1"})
+    )
+
+    assert _call_state(method, ctx, business_failure=True) == "INV-1"
+
+
+@pytest.mark.parametrize("_case", [0], ids=["STATE-02-key-removed-between-check-and-read"])
+def test_STATE_02_key_removed_between_check_and_read(_case: int) -> None:
+    ctx = ProcessContext(transaction=Transaction(reference="T1"))
+    # Assign after construction: Transaction copies its state dict in __post_init__.
+    ctx.transaction.state = _DisappearingDict(invoice_id="INV-1")
+
+    with pytest.raises(BusinessException) as exc_info:
+        ctx.require_state("invoice_id", str, business_failure=True)
+
+    assert isinstance(exc_info.value.__cause__, KeyError)
+
+
+# STATE-04: a halting business failure skips later pending steps.
+@pytest.mark.parametrize("_case", [0], ids=["STATE-04-halt-skips-later"])
+def test_STATE_04_halt_skips_later_pending_steps(_case: int) -> None:
+    halt = _CallStep(
+        "halt",
+        1,
+        lambda ctx: ctx.require_state(
+            "invoice_id", str, business_failure=True, halts_remaining_steps=True
+        ),
+    )
+    later = _CallStep("later", 2, lambda ctx: None)
+    tx = Transaction(reference="T1", steps=[halt, later])
+
+    Engine(max_retries=2).run(ProcessContext(transaction=tx))
+
+    assert halt.calls == 1
+    assert later.calls == 0
+    assert later.status is Status.SKIPPED
+    assert tx.outcome_category is OutcomeCategory.BUSINESS_FAILED
+
+
+# STATE-05: halts_remaining_steps without business_failure is rejected before lookup.
+@pytest.mark.parametrize(
+    "method,present",
+    [
+        pytest.param(
+            method, present, id=f"STATE-05-{method}-{'present' if present else 'absent'}"
+        )
+        for method in ("require_state", "optional_state")
+        for present in (False, True)
+    ],
+)
+def test_STATE_05_halt_without_business_failure_raises_value_error(
+    method: str, present: bool
+) -> None:
+    state = {"invoice_id": "123"} if present else {}
+    ctx = ProcessContext(transaction=Transaction(reference="T1", state=state))
+
+    with pytest.raises(
+        ValueError, match="^halts_remaining_steps requires business_failure=True$"
+    ):
+        _call_state(method, ctx, halts_remaining_steps=True)
+
+
+# STATE-06: a non-bool flag is rejected before lookup, naming the argument.
+@pytest.mark.parametrize(
+    "argument,value,method,present",
+    [
+        pytest.param(
+            argument,
+            value,
+            method,
+            present,
+            id=f"STATE-06-{argument}-{method}-{'present' if present else 'absent'}",
+        )
+        for argument, value in (
+            ("business_failure", "yes"),
+            ("halts_remaining_steps", 1),
+        )
+        for method in ("require_state", "optional_state")
+        for present in (False, True)
+    ],
+)
+def test_STATE_06_non_bool_flag_raises_type_error(
+    argument: str, value: object, method: str, present: bool
+) -> None:
+    state = {"invoice_id": "123"} if present else {}
+    ctx = ProcessContext(transaction=Transaction(reference="T1", state=state))
+    kwargs = {argument: value}
+
+    with pytest.raises(TypeError) as exc_info:
+        _call_state(method, ctx, **kwargs)
+
+    assert argument in str(exc_info.value)
+
+
+# STATE-07: a business-classified state failure runs once and records business_failed.
+@pytest.mark.parametrize("_case", [0], ids=["STATE-07-engine-business-once"])
+def test_STATE_07_engine_runs_business_state_failure_once(_case: int) -> None:
+    step = _CallStep(
+        "state",
+        1,
+        lambda ctx: ctx.require_state("invoice_id", str, business_failure=True),
+    )
+    tx = Transaction(reference="T1", steps=[step])
+
+    Engine(max_retries=2).run(ProcessContext(transaction=tx))
+
+    assert step.calls == 1
+    assert tx.outcome_category is OutcomeCategory.BUSINESS_FAILED
+    assert tx.retry_disposition is RetryDisposition.NOT_REQUESTED
+
+
+@pytest.mark.parametrize("runner", [pytest.param("loop", id="loop"), pytest.param("worker", id="worker")])
+@pytest.mark.parametrize("retry_business_failures", [False, True])
+def test_STATE_07_queue_retry_matches_business_option(
+    runner: str, retry_business_failures: bool
+) -> None:
+    queue, steps, summary = _state_delivery(
+        runner, retry_business_failures=retry_business_failures
+    )
+
+    assert sum(step.calls for step in steps) == 1
+    fail_calls = queue.calls_for("fail")
+    assert len(fail_calls) == 1
+    assert fail_calls[0].retry is retry_business_failures
+    assert summary.failed == 1
+    if not retry_business_failures:
+        assert summary.terminal_failed == 1
+        assert queue.get_item("state-job").status is QueueStatus.FAILED
+
+
+# STATE-08: every overload and the implementation accept the new arguments.
+@pytest.mark.parametrize("_case", [0], ids=["STATE-08-overloads-accept-new-arguments"])
+def test_STATE_08_overloads_accept_new_arguments(_case: int) -> None:
+    for method in (ProcessContext.require_state, ProcessContext.optional_state):
+        overloads = typing.get_overloads(method)
+        assert len(overloads) == 2
+        typed, untyped = overloads
+        assert typing.get_type_hints(typed)["return"] is T
+        assert typing.get_type_hints(untyped)["return"] is object
+        assert typing.get_type_hints(method)["return"] is object
+        for declared in (*overloads, method):
+            signature = inspect.signature(declared)
+            for name in ("business_failure", "halts_remaining_steps"):
+                parameter = signature.parameters[name]
+                assert parameter.kind is inspect.Parameter.KEYWORD_ONLY
+                assert parameter.default is False

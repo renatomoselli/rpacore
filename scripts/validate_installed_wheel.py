@@ -414,7 +414,13 @@ context = ProcessContext(transaction=transaction, config=config)
 config_retries: int = context.require_config("retries", int)
 context.state["label"] = label
 state_label: str = context.require_state("label", str)
+state_label_business: str = context.require_state(
+    "label", str, business_failure=True, halts_remaining_steps=True
+)
 state_retries: int = context.optional_state("retries", int, retries)
+state_retries_business: int = context.optional_state(
+    "retries", int, retries, business_failure=True
+)
 transitions: list[ExecutionTransition] = []
 Engine().run(
     context,
@@ -425,6 +431,8 @@ transition_record: dict[str, object] = transitions[-1].to_record()
 
 assert config_retries == state_retries
 assert state_label == label
+assert state_label_business == state_label
+assert state_retries_business == state_retries
 assert transition_record["schema_version"] == 2
 
 def queue_types(path: str) -> None:

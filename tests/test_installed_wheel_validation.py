@@ -87,6 +87,14 @@ def test_typing_consumer_uses_scalar_accessor_types() -> None:
 
     assert 'retries: int = require_config(config, "retries", int)' in consumer_code
     assert 'state_label: str = context.require_state("label", str)' in consumer_code
+    assert (
+        'state_label_business: str = context.require_state(\n'
+        '    "label", str, business_failure=True, halts_remaining_steps=True\n)'
+    ) in consumer_code
+    assert (
+        'state_retries_business: int = context.optional_state(\n'
+        '    "retries", int, retries, business_failure=True\n)'
+    ) in consumer_code
     assert "transitions: list[ExecutionTransition] = []" in consumer_code
     assert "transition_sink=transitions.append" in consumer_code
     compile(consumer_code, "<typing-consumer>", "exec")

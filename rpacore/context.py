@@ -15,6 +15,25 @@ from rpacore.transaction import Artifact, Transaction
 T = TypeVar("T")
 
 
+def _state_failure(
+    action: str, business_failure: bool, halts_remaining_steps: bool
+) -> Callable[[str], BusinessException | SystemException]:
+    """Validate the classification flags and return the exception constructor."""
+    for name, value in (
+        ("business_failure", business_failure),
+        ("halts_remaining_steps", halts_remaining_steps),
+    ):
+        if not isinstance(value, bool):
+            raise TypeError(f"{name} must be a bool, got {type(value).__name__}")
+    if halts_remaining_steps and not business_failure:
+        raise ValueError("halts_remaining_steps requires business_failure=True")
+    if business_failure:
+        return lambda message: BusinessException(
+            message, action=action, halts_remaining_steps=halts_remaining_steps
+        )
+    return lambda message: SystemException(message, action=action)
+
+
 @dataclass
 class ProcessContext:
     """Carries all state a step may need during execution.
@@ -62,6 +81,8 @@ class ProcessContext:
         expected_type: type[T],
         *,
         action: str = "",
+        business_failure: bool = False,
+        halts_remaining_steps: bool = False,
     ) -> T: ...
 
 
@@ -72,6 +93,8 @@ class ProcessContext:
         expected_type: tuple[type, ...] | None = None,
         *,
         action: str = "",
+        business_failure: bool = False,
+        halts_remaining_steps: bool = False,
     ) -> object: ...
 
     def require_state(
@@ -80,14 +103,22 @@ class ProcessContext:
         expected_type: ExpectedType | None = None,
         *,
         action: str = "",
+        business_failure: bool = False,
+        halts_remaining_steps: bool = False,
     ) -> object:
-        """Return required durable state or raise an actionable SystemException."""
+        """Return required durable state or raise an actionable exception.
+
+        By default a failure is a retryable ``SystemException``. Pass
+        ``business_failure=True`` to raise ``BusinessException`` instead, and
+        ``halts_remaining_steps=True`` to stop later steps in the same pass.
+        """
+        fail = _state_failure(action, business_failure, halts_remaining_steps)
         return self._require_value(
             self.state,
             key,
             expected_type,
             source="state",
-            fail=lambda message: SystemException(message, action=action),
+            fail=fail,
         )
 
     @overload
@@ -98,6 +129,8 @@ class ProcessContext:
         default: T,
         *,
         action: str = "",
+        business_failure: bool = False,
+        halts_remaining_steps: bool = False,
     ) -> T: ...
 
 
@@ -109,6 +142,8 @@ class ProcessContext:
         default: object,
         *,
         action: str = "",
+        business_failure: bool = False,
+        halts_remaining_steps: bool = False,
     ) -> object: ...
 
     def optional_state(
@@ -118,8 +153,15 @@ class ProcessContext:
         default: object,
         *,
         action: str = "",
+        business_failure: bool = False,
+        halts_remaining_steps: bool = False,
     ) -> object:
-        """Return optional durable state or default, validating present values."""
+        """Return optional durable state or default, validating present values.
+
+        The classification arguments behave as in ``require_state``; a present
+        value of the wrong type follows the chosen failure class.
+        """
+        fail = _state_failure(action, business_failure, halts_remaining_steps)
         if key not in self.state:
             return default
         return self._require_value(
@@ -127,7 +169,7 @@ class ProcessContext:
             key,
             expected_type,
             source="state",
-            fail=lambda message: SystemException(message, action=action),
+            fail=fail,
         )
 
     @overload
