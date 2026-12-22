@@ -38,11 +38,14 @@ class Engine:
     Exception semantics:
         BusinessException → step FAILED, execution continues
         SystemException   → step FAILED, execution stops
+        ConfigurationError → step FAILED, execution stops, never retried
         Any other exception → wrapped as SystemException, execution stops
 
     Retry semantics:
         After all steps run, retryable failed steps are reset and re-run.
         Only steps whose last recorded exception is a SystemException are retried.
+        A ConfigurationError starts no retry pass for the rest of the run: it is
+        recorded as validation_failed / not_requested with its code.
         BusinessException failures are permanent — retrying won't fix bad data.
         Each retry pass increments transaction.retry_count.
         Retry happens within the same Engine.run() call after the configured

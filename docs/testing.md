@@ -72,6 +72,11 @@ itself, assert that exception directly. If the step raises another unexpected
 exception, use an engine-level test to verify the framework wraps it as a
 `SystemException` and applies retry behavior.
 
+`ConfigurationError` from `ctx.require_config` is the technical failure that is
+not retried: the step runs once, so assert the exception directly and do not
+expect another attempt. `require_state` and `optional_state` failures stay
+retryable unless the step passes `business_failure=True`.
+
 ```python
 import pytest
 

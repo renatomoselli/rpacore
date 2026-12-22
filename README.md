@@ -380,6 +380,7 @@ paths declared in `rpacore.toml`, which resolve from the manifest's directory.
 |---|---|---|
 | `BusinessException` | Expected rule violation, such as invalid input data. | Step fails; remaining steps continue unless explicitly halted. |
 | `SystemException` | Technical failure, such as network or file errors. | Step fails, execution stops, retryable. |
+| `ConfigurationError` | Missing or mistyped configuration, read through `ctx.require_config`. A `SystemException` subclass. | Step fails, execution stops, not retried; recorded as `validation_failed` with code `rpacore.validation.config` when `require_config` raised it, otherwise the exception's own code. |
 | Any other exception | Unhandled Python exception. | Wrapped as `SystemException` with the original as its `__cause__`; its traceback is logged. |
 
 Use `halts_remaining_steps=True` for a business failure that should halt downstream work:

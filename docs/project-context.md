@@ -153,6 +153,9 @@ There are two exception categories:
   default
 - `SystemException`: technical failure; stops execution by default
 
+`ConfigurationError` is the `SystemException` for missing or mistyped
+configuration, and it is not retried.
+
 All exceptions should be logged and persisted.
 
 ## Coding Conventions

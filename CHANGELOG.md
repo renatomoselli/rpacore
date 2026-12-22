@@ -143,9 +143,22 @@ All notable user-facing changes are recorded here.
   `pass` or `not_applicable` into `warning`, keeps `fail` as `fail`, and never
   shows the path, server, share or drive letter. No examples-repository update
   is required.
+- Added the public `ConfigurationError` for missing or mistyped configuration
+  read through `ProcessContext.require_config`, and the `business_failure` and
+  `halts_remaining_steps` arguments on `ProcessContext.require_state` and
+  `optional_state` so a step author can classify missing state as a business
+  failure and optionally halt later steps. No examples-repository update is
+  required.
 
 ### Changed
 
+- Breaking: a missing or mistyped config key read through
+  `ProcessContext.require_config` now raises `ConfigurationError`, a
+  `SystemException` the Engine never retries. The step runs once, the
+  transaction records `validation_failed` / `not_requested` with code
+  `rpacore.validation.config`, and a queue item ends failed after one delivery
+  instead of spending its retries. Consumers that filter on `system_failed` now
+  see `validation_failed`. No examples-repository update is required.
 - Breaking: a resource scope no longer suppresses a fatal signal in
   `execute_transaction`. `MemoryError`, `KeyboardInterrupt` and `SystemExit`
   from a step, checkpoint or transition sink always reach the caller, as they

@@ -110,7 +110,9 @@ class ProcessContext:
 
         By default a failure is a retryable ``SystemException``. Pass
         ``business_failure=True`` to raise ``BusinessException`` instead, and
-        ``halts_remaining_steps=True`` to stop later steps in the same pass.
+        ``halts_remaining_steps=True`` to stop later steps in the same pass;
+        without the halt, later steps still run after a business failure.
+        ``halts_remaining_steps=True`` requires ``business_failure=True``.
         """
         fail = _state_failure(action, business_failure, halts_remaining_steps)
         return self._require_value(
@@ -158,8 +160,10 @@ class ProcessContext:
     ) -> object:
         """Return optional durable state or default, validating present values.
 
-        The classification arguments behave as in ``require_state``; a present
-        value of the wrong type follows the chosen failure class.
+        ``business_failure`` and ``halts_remaining_steps`` behave as in
+        ``require_state``; a present value of the wrong type follows the chosen
+        failure class. Without ``halts_remaining_steps=True``, later steps still
+        run after a business failure.
         """
         fail = _state_failure(action, business_failure, halts_remaining_steps)
         if key not in self.state:
@@ -198,7 +202,13 @@ class ProcessContext:
         *,
         action: str = "",
     ) -> object:
-        """Return required configuration or raise an actionable SystemException."""
+        """Return required configuration or raise ``ConfigurationError``.
+
+        Missing or mistyped configuration raises ``ConfigurationError``, a
+        ``SystemException`` the Engine never retries, with code
+        ``rpacore.validation.config``. An application raising the class itself
+        keeps its own code, empty when it gives none.
+        """
         return self._require_value(
             self.config,
             key,

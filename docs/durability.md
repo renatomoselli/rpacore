@@ -112,6 +112,10 @@ history. If matching history is absent, the highest execution order in the
 winning category supplies the cause. A failed step without an exception, or an
 unsuccessful execution with no failed step, yields `system_failed` /
 `retry_exhausted` with an empty code. A selected empty code stays empty.
+A `ConfigurationError` is a system failure for this selection, but it is never
+retried: the transaction is recorded `validation_failed` / `not_requested` with
+its code (empty for an application's own error that gave none), and the queue
+fails the item without a queue retry.
 Explicit resume recomputes the outcome on completion while retaining transaction
 identity and diagnostics. Loading old completed records preserves their captured
 fields; there is no backfill or format/schema migration. Business-only terminal
@@ -517,6 +521,7 @@ Runner failure dispositions:
 | transaction build | item fails with queue retry unless validation is terminal | propagates |
 | payload/state validation | terminal queue failure without retry | propagates |
 | engine system failure | queue failure with retry | propagates |
+| engine configuration failure (`ConfigurationError`) | terminal queue failure without retry, whatever `retry_business_failures` is | propagates |
 | engine business-only failure | terminal queue failure unless `retry_business_failures=True` | propagates |
 | transaction checkpoint | queue retry only before successful/skipped/terminal business work is durably at risk | propagates |
 | `transition_sink` raises | report, `always` item reports and `after_item` still run unless lease loss was already confirmed before post-processing; any `failure` report follows the actual `fail()` result; item failed with retry, or no queue transition when the lease is confirmed lost; worker stops and the sink's exception is raised even if `resource_scope.__exit__` returns truthy | propagates unwrapped, with no queue transition |
@@ -1369,7 +1374,9 @@ it increments `Transaction.retry_count`. The queue owns item delivery retry:
 `SqliteQueue(max_retries=...)` increments `QueueItem.retry_count` only when
 `run_queue_loop()` calls `queue.fail(..., retry=True)`. These counters are not
 interchangeable, and a queue retry may resume an already persisted transaction
-when `transaction_db_path` is configured.
+when `transaction_db_path` is configured. A `ConfigurationError` spends neither
+layer: the Engine starts no retry pass for it, and the runner fails the item
+without a queue retry.
 
 `QueueRunSummary.processed` counts claims handed to the runner, and its legacy
 `failed` counter includes every non-completed claim, including a requeue or

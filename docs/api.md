@@ -117,13 +117,27 @@ versions they do not support.
 | --- | --- | --- |
 | `BusinessException` | Expected business-rule failure. | Terminal for that step unless user data or code changes. Downstream steps continue unless `halts_remaining_steps=True`. |
 | `SystemException` | Technical failure such as file, network, or service errors. | Retryable by `Engine(max_retries=...)`. |
-| `ConfigurationError` | Missing or mistyped configuration, raised by `ProcessContext.require_config`. A `SystemException` subclass. | Not retryable; the same configuration would fail again. Records `validation_failed` / `not_requested` with code `rpacore.validation.config`. |
+| `ConfigurationError` | Missing or mistyped configuration, raised by `ProcessContext.require_config`. A `SystemException` subclass. | Not retryable; the same configuration would fail again. Records `validation_failed` / `not_requested` with the exception's code. An application's own `ConfigurationError` has an empty code unless it gives one. |
 | `ExecutionValidationError` | Invalid transaction wiring or invalid durable state. | Not retryable; fix code or persisted state. |
 | `DefinitionIdentityError` | Missing, invalid, changed, unidentified, or incompatible automation definition identity. | Not retryable with the current definition; supply the exact compatible identity or start a new transaction. |
 | `TransactionFenceError` | A durable queue checkpoint has a stale claim token or transaction revision. | Not retryable by that worker; stop and reacquire the queue item. |
 
 Unhandled exceptions from step code are recorded as system failures.
 `MemoryError` is not masked by checkpoint errors.
+
+`ConfigurationError` raised by `ProcessContext.require_config` carries code
+`rpacore.validation.config`. The Engine starts no further step or retry pass in
+that run and records the transaction as `validation_failed` / `not_requested`
+with that code, so both queue runners fail the item without a queue retry.
+Application code may raise `ConfigurationError` itself; it keeps its own
+message and the code it gives, or an empty code when it gives none.
+`ProcessContext.require_state` accepts `business_failure=True` to classify a
+missing or mistyped state value as a `BusinessException`; `optional_state`
+classifies a present value of the wrong type the same way. Both accept
+`halts_remaining_steps=True` to skip later steps. Without the halt, later steps
+still run after a business failure.
+`halts_remaining_steps=True` requires `business_failure=True`, and both
+arguments must be booleans.
 
 Both `BusinessException` and `SystemException` carry two plain attributes —
 not constructor parameters — that the Engine records from the exception the
