@@ -46,10 +46,10 @@ one-off runs that should persist strict SQLite checkpoints. Use raw
 With a `resource_scope`, `execute_transaction` lets the scope suppress an
 ordinary execution exception by returning a truthy value from `__exit__`; the
 transaction status and history still record the engine outcome. A scope cannot
-suppress a fatal signal (`MemoryError`, `KeyboardInterrupt` or `SystemExit`),
-and it cannot suppress a `transition_sink` exception either: both are raised to
-the caller even when `__exit__` returns a truthy value. Cleanup still runs, and
-if it raises while a fatal signal is active, the signal stays primary with the
+suppress a fatal signal (`MemoryError`, `KeyboardInterrupt` or `SystemExit`) or
+an `Exception` raised by `transition_sink`: both reach the caller even when
+`__exit__` returns a truthy value. Cleanup still runs, and if it raises while a
+fatal signal is active, the signal is still the exception raised, with the
 cleanup failure added to it as an exception note.
 
 ### Execution transition sink

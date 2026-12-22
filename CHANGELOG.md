@@ -150,9 +150,9 @@ All notable user-facing changes are recorded here.
   `execute_transaction`. `MemoryError`, `KeyboardInterrupt` and `SystemExit`
   from a step, checkpoint or transition sink always reach the caller, as they
   already did in the queue runners, and a cleanup failure is added to the
-  signal as an exception note instead of replacing it. A scope still suppresses
-  ordinary execution exceptions, and a `transition_sink` exception is still
-  never suppressed. No examples-repository update is required.
+  signal as an exception note instead of replacing it. A scope can still
+  suppress an ordinary execution exception. No examples-repository update is
+  required.
 - The `RPACORE__` prefix is now reserved: a process holding an `RPACORE__`
   variable that is not a documented setting fails at `load_config` with a
   `ValueError` that lists the names, instead of ignoring them. Rename the
@@ -232,10 +232,11 @@ All notable user-facing changes are recorded here.
   runs read a database there. `rpacore doctor` no longer fails a healthy
   database on such a path; it reports the network advisory instead. The
   location stays unsupported. No examples-repository update is required.
-- A cleanup failure whose text cannot be read no longer replaces an active
-  fatal signal in `execute_transaction`, `run_queue_loop` or
-  `run_queue_worker`: the signal stays primary and its cleanup note reads
-  `<exception str() failed>`. No examples-repository update is required.
+- In the queue runners, a cleanup failure whose `str()` raises no longer
+  replaces the error it is noted on, such as a fatal signal or a
+  `transition_sink` exception: that error is raised with a note that reads
+  `<exception str() failed>`. A fatal signal raised by that `str()` call still
+  replaces an ordinary error. No examples-repository update is required.
 - `execute_transaction` no longer makes a re-raised exception its own
   `__cause__`: when a scope raises the active non-fatal exception again, it is
   raised unchanged. No examples-repository update is required.

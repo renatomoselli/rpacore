@@ -314,7 +314,6 @@ def run_queue_loop(
                     transition_state_fields=fields_tuple,
                 )
             except BaseException as error:
-                exc_info = sys.exc_info()
                 if isinstance(error, _TransitionSinkError):
                     # Defer __exit__ until after this handler so a cleanup
                     # failure (or a scope re-raising the sink exception) is
@@ -323,7 +322,7 @@ def run_queue_loop(
                 elif isinstance(error, _FATAL_SIGNALS):
                     _exit_scope_for_fatal(resource_scope, error)
                     raise
-                elif not resource_scope.__exit__(*exc_info):
+                elif not resource_scope.__exit__(*sys.exc_info()):
                     raise
                 result = summary
             else:

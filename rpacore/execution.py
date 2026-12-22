@@ -5,7 +5,6 @@ from __future__ import annotations
 import logging
 import os
 import sqlite3
-import sys
 import time
 from collections.abc import Iterable
 from contextlib import AbstractContextManager
@@ -17,7 +16,6 @@ from rpacore._kernel import (
     _EngineRunKwargs,
     _TransitionSinkError,
     _engine_run_kwargs,
-    _sink_exc_info,
     _validate_transition_args,
 )
 from rpacore._sqlite_retry import is_transient_sqlite_lock, sqlite_retry_delay
@@ -54,11 +52,11 @@ def execute_transaction(
     A ``resource_scope`` may suppress ordinary execution exceptions by
     returning a truthy value from ``__exit__``; in that case the transaction
     status still records the engine outcome. It cannot suppress a fatal signal
-    (``MemoryError``, ``KeyboardInterrupt`` or ``SystemExit``), and it cannot
-    suppress a ``transition_sink`` exception either: both are raised to the
-    caller even when ``__exit__`` returns a truthy value. If cleanup raises
-    while a fatal signal is active, the signal stays primary and the cleanup
-    failure is added to it as a note.
+    (``MemoryError``, ``KeyboardInterrupt`` or ``SystemExit``) or an
+    ``Exception`` raised by ``transition_sink``: both reach the caller even
+    when ``__exit__`` returns a truthy value. If cleanup raises while a fatal
+    signal is active, the signal is still the exception raised, with the
+    cleanup failure added to it as a note.
     """
     if checkpoint is not None and transaction_db_path is not None:
         raise ValueError("checkpoint and transaction_db_path are mutually exclusive")
@@ -119,28 +117,34 @@ def execute_transaction(
         _exit_scope_for_fatal(resource_scope, signal)
         raise
     except BaseException as exc:
-        exc_info = sys.exc_info()
-        try:
-            suppress = resource_scope.__exit__(*exc_info)
-        except BaseException as cleanup_exc:
-            if cleanup_exc is exc:
-                raise
-            raise cleanup_exc from exc
-        if not suppress:
+        if not _exit_scope_for_error(resource_scope, exc):
             raise
         return
     if sink_error is None:
         resource_scope.__exit__(None, None, None)
         return
     # A sink error is unsuppressible: ``__exit__`` sees it, but its return
-    # value is ignored.
-    try:
-        resource_scope.__exit__(*_sink_exc_info(sink_error))
-    except BaseException as cleanup_exc:
-        if cleanup_exc is sink_error:
-            raise
-        raise cleanup_exc from sink_error
+    # value is ignored. It is never a fatal signal, which ``_runner_sink``
+    # leaves unwrapped for the fatal clause above.
+    _exit_scope_for_error(resource_scope, sink_error)
     raise sink_error
+
+
+def _exit_scope_for_error(
+    scope: AbstractContextManager[object],
+    error: BaseException,
+) -> bool | None:
+    """Exit ``scope`` under a non-fatal error and return what ``__exit__`` returned.
+
+    A different exception from ``__exit__`` replaces ``error``, with ``error``
+    as its cause.
+    """
+    try:
+        return scope.__exit__(type(error), error, error.__traceback__)
+    except BaseException as cleanup_error:
+        if cleanup_error is error:
+            raise
+        raise cleanup_error from error
 
 
 def _run_engine(

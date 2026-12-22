@@ -4,14 +4,16 @@ from __future__ import annotations
 
 from contextlib import AbstractContextManager
 
-# Cleanup precedence:
-# - no active error + cleanup error: propagate the cleanup error
-# - active fatal error + cleanup error: preserve the fatal error and attach
-#   the cleanup error as a note
-# - any other active error + cleanup error: each caller keeps its own rule;
-#   run_queue_loop and execute_transaction may let the cleanup error replace
-#   an ordinary or sink error, and the worker attaches a note instead
-# - fatal error + truthy resource_scope.__exit__: propagate the fatal error
+# Cleanup precedence for a resource scope:
+# - no active error: a cleanup error propagates
+# - active fatal signal: the signal propagates whatever __exit__ returns, and a
+#   cleanup error becomes a note on it
+# - any other active error: a fatal cleanup error replaces it; for an ordinary
+#   cleanup error each caller keeps its own rule:
+#   - execute_transaction: the cleanup error replaces it
+#   - run_queue_loop: the cleanup error replaces it, except that an Exception
+#     becomes a note on a sink error
+#   - run_queue_worker: the cleanup error becomes a note on it
 _FATAL_SIGNALS: tuple[type[BaseException], ...] = (
     MemoryError,
     KeyboardInterrupt,

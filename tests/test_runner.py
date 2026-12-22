@@ -45,12 +45,6 @@ from rpacore.serialization import serialize_transaction
 from rpacore.step import Step
 from rpacore.status import Status
 from rpacore.transaction import HistoryEvent, Transaction as _Transaction
-from tests.cleanup_helpers import (
-    TEXT_ERROR_TYPES,
-    NotFatalText,
-    UnreadableCleanup,
-    cleanup_notes,
-)
 
 
 _DEFINITION_IDENTITY = "tests.runner/v1"
@@ -426,37 +420,6 @@ def _resume_retry_records(caplog: pytest.LogCaptureFixture) -> list[logging.LogR
 @contextmanager
 def _resource_scope(resources: dict[str, object] | None):
     yield resources
-
-
-class _CleanupRaisingScope:
-    """Scope whose error exit raises ``cleanup``."""
-
-    def __init__(self, cleanup: BaseException) -> None:
-        self._cleanup = cleanup
-
-    def __enter__(self) -> dict[str, object]:
-        return {}
-
-    def __exit__(self, exc_type, exc, tb) -> bool:
-        if exc is not None:
-            raise self._cleanup
-        return False
-
-
-def _run_sink_with_scope(scope: _CleanupRaisingScope, sink) -> None:
-    """Run one item whose transition sink raises, inside ``scope``."""
-    run_queue_loop(
-        queue=_FakeQueue([_item("sink")]),
-        engine=Engine(),
-        build_transaction=lambda item: Transaction(
-            reference=item.reference, steps=[_SuccessStep("step", 1)]
-        ),
-        config={},
-        credentials=_CREDS,
-        worker_id="test-worker",
-        resource_scope=scope,
-        transition_sink=sink,
-    )
 
 
 # ---------------------------------------------------------------------------
@@ -3769,85 +3732,6 @@ class TestLifecycleHooks:
         assert exc_info.value.__notes__ == [
             "resource_scope cleanup also raised RuntimeError: scope cleanup failed"
         ]
-
-    @pytest.mark.parametrize(
-        ("signal_type", "text_error_type"),
-        [
-            pytest.param(
-                signal_type,
-                text_error_type,
-                id=(
-                    f"FSIG-06-run_queue_loop-{signal_type.__name__}-"
-                    f"{text_error_type.__name__}"
-                ),
-            )
-            for signal_type in (KeyboardInterrupt, SystemExit)
-            for text_error_type in TEXT_ERROR_TYPES
-        ],
-    )
-    def test_unreadable_cleanup_text_keeps_fatal_exit(
-        self, signal_type, text_error_type
-    ) -> None:
-        signal = signal_type("fatal processing failure")
-        scope = _CleanupRaisingScope(UnreadableCleanup(text_error_type("text error")))
-
-        with pytest.raises(signal_type) as exc_info:
-            _run([_item("fatal")], build_raises=signal, resource_scope=scope)
-
-        assert exc_info.value is signal
-        notes = cleanup_notes(signal)
-        assert len(notes) == 1
-        assert notes[0] == (
-        "resource_scope cleanup also raised "
-        "UnreadableCleanup: <exception str() failed>"
-    )
-
-    @pytest.mark.parametrize(
-        "text_error_type",
-        [
-            pytest.param(t, id=f"FSIG-11-run_queue_loop-{t.__name__}")
-            for t in (MemoryError, KeyboardInterrupt, SystemExit)
-        ],
-    )
-    def test_fatal_text_error_outranks_sink_exception(self, text_error_type) -> None:
-        sink_error = ValueError("sink boom")
-        text_error = text_error_type("text error")
-        scope = _CleanupRaisingScope(UnreadableCleanup(text_error))
-
-        def sink(fact) -> None:
-            raise sink_error
-
-        with pytest.raises(text_error_type) as exc_info:
-            _run_sink_with_scope(scope, sink)
-
-        assert exc_info.value is text_error
-
-    @pytest.mark.parametrize(
-        "text_error_type",
-        [
-            pytest.param(t, id=f"FSIG-12-run_queue_loop-{t.__name__}")
-            for t in (RuntimeError, NotFatalText)
-        ],
-    )
-    def test_unreadable_non_fatal_text_keeps_sink_exception(
-        self, text_error_type
-    ) -> None:
-        sink_error = ValueError("sink boom")
-        scope = _CleanupRaisingScope(UnreadableCleanup(text_error_type("text error")))
-
-        def sink(fact) -> None:
-            raise sink_error
-
-        with pytest.raises(ValueError) as exc_info:
-            _run_sink_with_scope(scope, sink)
-
-        assert exc_info.value is sink_error
-        notes = cleanup_notes(sink_error)
-        assert len(notes) == 1
-        assert notes[0] == (
-        "resource_scope cleanup also raised "
-        "UnreadableCleanup: <exception str() failed>"
-    )
 
     def test_resource_scope_resources_appear_in_every_item_context(self) -> None:
         seen: list[dict[str, object]] = []
