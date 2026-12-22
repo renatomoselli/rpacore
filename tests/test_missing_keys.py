@@ -2,11 +2,15 @@
 
 from __future__ import annotations
 
+import sqlite3
 from collections.abc import Callable
+from contextlib import closing
 
 import pytest
 
 import rpacore
+import rpacore.runner as runner_module
+from rpacore._sqlite import TRANSACTION_SCHEMA_VERSION
 from rpacore.context import ProcessContext
 from rpacore.engine import Engine
 from rpacore.exceptions import (
@@ -16,9 +20,12 @@ from rpacore.exceptions import (
     SystemException,
 )
 from rpacore.outcome import OutcomeCategory, RetryDisposition
+from rpacore.persistence import load_transaction, save_transaction
+from rpacore.queue import QueueItem, QueueStatus, SqliteQueue
 from rpacore.status import Status
 from rpacore.step import Step
 from rpacore.transaction import HistoryEvent, Transaction
+from tests.fake_remote_queue import FakeRemoteQueue
 
 
 class _CallStep(Step):
@@ -448,3 +455,343 @@ def test_CFG_14_old_config_failure_behind_halting_business_starts_no_retry(
     assert tx.outcome_category is OutcomeCategory.VALIDATION_FAILED
     assert tx.retry_disposition is RetryDisposition.NOT_REQUESTED
     assert tx.failure_code == "rpacore.validation.config"
+
+
+# -- Queue items: S3 (CFG-07..10, CFG-12) ------------------------------------
+
+_CREDS = rpacore.EnvCredentialProvider()
+
+
+def _queue(tmp_path, *, max_retries: int = 2) -> SqliteQueue:
+    return SqliteQueue(
+        {
+            "db_path": str(tmp_path / "queue.db"),
+            "retry_delay": 0,
+            "max_retries": max_retries,
+        }
+    )
+
+
+def _run_queue(
+    runner: str,
+    queue,
+    build,
+    *,
+    config: dict[str, object] | None = None,
+    retry_business_failures: bool = False,
+    transaction_db_path: str | None = None,
+    transition_sink=None,
+):
+    options = {
+        "worker_id": "worker",
+        "retry_business_failures": retry_business_failures,
+        "transaction_db_path": transaction_db_path,
+        "transition_sink": transition_sink,
+    }
+    if runner == "loop":
+        return rpacore.run_queue_loop(
+            queue, Engine(), build, config or {}, _CREDS, **options
+        )
+    if runner == "worker":
+        return rpacore.run_queue_worker(
+            queue,
+            Engine(),
+            build,
+            config or {},
+            _CREDS,
+            max_items=1,
+            poll_interval=0.01,
+            **options,
+        )
+    raise ValueError(f"unknown runner: {runner}")
+
+
+def _one_config_delivery(
+    tmp_path,
+    runner: str,
+    *,
+    retry_business_failures: bool = False,
+    with_db: bool = False,
+):
+    queue = _queue(tmp_path)
+    item = QueueItem(reference="job", payload={})
+    queue.add(item)
+    steps: list[_CallStep] = []
+
+    def build(_item):
+        step = _config_step()
+        steps.append(step)
+        return Transaction(
+            reference=_item.reference,
+            steps=[step],
+            definition_identity="tests.missing-keys/v1",
+        )
+
+    tx_db = str(tmp_path / "transactions.db") if with_db else None
+    summary = _run_queue(
+        runner,
+        queue,
+        build,
+        retry_business_failures=retry_business_failures,
+        transaction_db_path=tx_db,
+    )
+    return queue, item, steps, summary
+
+
+# CFG-07: a config failure ends the item failed after one delivery.
+@pytest.mark.parametrize(
+    "runner,with_db",
+    [
+        pytest.param("loop", False, id="CFG-07-loop-without-db"),
+        pytest.param("loop", True, id="CFG-07-loop-with-db"),
+        pytest.param("worker", False, id="CFG-07-worker-without-db"),
+        pytest.param("worker", True, id="CFG-07-worker-with-db"),
+    ],
+)
+def test_CFG_07_config_failure_is_not_redelivered(
+    tmp_path, runner: str, with_db: bool
+) -> None:
+    queue, item, steps, summary = _one_config_delivery(
+        tmp_path, runner, with_db=with_db
+    )
+
+    assert sum(step.calls for step in steps) == 1
+    assert summary.processed == 1
+    assert summary.terminal_failed == 1
+    assert summary.retry_scheduled == 0
+    assert queue.get_item(item.id).status is QueueStatus.FAILED
+
+
+# CFG-08: retry_business_failures does not apply to a config failure.
+@pytest.mark.parametrize(
+    "runner,with_db",
+    [
+        pytest.param("loop", False, id="CFG-08-loop-without-db"),
+        pytest.param("loop", True, id="CFG-08-loop-with-db"),
+        pytest.param("worker", False, id="CFG-08-worker-without-db"),
+        pytest.param("worker", True, id="CFG-08-worker-with-db"),
+    ],
+)
+def test_CFG_08_retry_business_failures_still_fails_config_without_retry(
+    tmp_path, runner: str, with_db: bool
+) -> None:
+    queue, item, steps, summary = _one_config_delivery(
+        tmp_path, runner, retry_business_failures=True, with_db=with_db
+    )
+
+    assert sum(step.calls for step in steps) == 1
+    assert summary.terminal_failed == 1
+    assert summary.retry_scheduled == 0
+    assert queue.get_item(item.id).status is QueueStatus.FAILED
+
+
+@pytest.mark.parametrize("_case", [0], ids=["CFG-07-custom-provider"])
+def test_CFG_07_custom_provider_receives_retry_false(tmp_path, _case: int) -> None:
+    queue = FakeRemoteQueue(
+        [QueueItem(id="custom-job", reference="custom-job", payload={})],
+        max_retries=2,
+    )
+    steps: list[_CallStep] = []
+
+    def build(_item):
+        step = _config_step()
+        steps.append(step)
+        return Transaction(reference=_item.reference, steps=[step])
+
+    summary = rpacore.run_queue_loop(
+        queue, Engine(), build, {}, _CREDS, worker_id="worker"
+    )
+
+    assert sum(step.calls for step in steps) == 1
+    assert summary.terminal_failed == 1
+    assert summary.retry_scheduled == 0
+    fail_calls = queue.calls_for("fail")
+    assert len(fail_calls) == 1
+    assert fail_calls[0].retry is False
+    assert queue.get_item("custom-job").status is QueueStatus.FAILED
+
+
+# CFG-09: a requeued config failure resumes its transaction after the fix.
+@pytest.mark.parametrize(
+    "runner",
+    [pytest.param("loop", id="CFG-09-requeue-resumes-loop"), pytest.param("worker", id="CFG-09-requeue-resumes-worker")],
+)
+def test_CFG_09_requeued_config_failure_resumes_and_completes(
+    tmp_path, runner: str
+) -> None:
+    queue = _queue(tmp_path, max_retries=1)
+    item = QueueItem(reference="requeue-job", payload={})
+    queue.add(item)
+    tx_db = str(tmp_path / "transactions.db")
+    counters = {"first": 0, "config": 0, "last": 0}
+
+    def build(_item):
+        class First(Step):
+            def execute(self, ctx):
+                counters["first"] += 1
+
+        class Config(Step):
+            def execute(self, ctx):
+                counters["config"] += 1
+                ctx.require_config("db_path", str)
+
+        class Last(Step):
+            def execute(self, ctx):
+                counters["last"] += 1
+
+        return Transaction(
+            reference=_item.reference,
+            steps=[First("first", 1), Config("config", 2), Last("last", 3)],
+            definition_identity="tests.missing-keys/v1",
+        )
+
+    first = _run_queue(runner, queue, build, transaction_db_path=tx_db)
+    assert first.terminal_failed == 1
+    assert counters == {"first": 1, "config": 1, "last": 0}
+    stored = queue.get_item(item.id)
+    assert stored.status is QueueStatus.FAILED
+    bound_id = stored.transaction_id
+
+    queue.requeue(item.id, reason="config fixed")
+    second = _run_queue(
+        runner,
+        queue,
+        build,
+        config={"db_path": "queue.db"},
+        transaction_db_path=tx_db,
+    )
+
+    assert second.completed == 1
+    assert counters == {"first": 1, "config": 2, "last": 1}
+    stored = queue.get_item(item.id)
+    assert stored.status is QueueStatus.SUCCESSFUL
+    assert stored.transaction_id == bound_id
+    assert load_transaction(bound_id, tx_db).status is Status.SUCCESSFUL
+
+
+# CFG-10: a config failure round-trips with its outcome and code.
+@pytest.mark.parametrize("_case", [0], ids=["CFG-10-round-trip"])
+def test_CFG_10_config_failure_loads_as_system_exception(tmp_path, _case: int) -> None:
+    step = _config_step()
+    tx = Transaction(reference="T1", steps=[step])
+    Engine(max_retries=2).run(ProcessContext(transaction=tx))
+    assert tx.outcome_category is OutcomeCategory.VALIDATION_FAILED
+    db_path = str(tmp_path / "transactions.db")
+    save_transaction(tx, db_path)
+
+    loaded = load_transaction(tx.id, db_path)
+
+    assert loaded.outcome_category is OutcomeCategory.VALIDATION_FAILED
+    assert loaded.retry_disposition is RetryDisposition.NOT_REQUESTED
+    assert loaded.failure_code == "rpacore.validation.config"
+    exc = loaded.steps[0].exceptions[-1]
+    assert type(exc) is SystemException
+    assert exc.code == "rpacore.validation.config"
+    assert exc.original_exception_class == "rpacore.exceptions.ConfigurationError"
+    with closing(sqlite3.connect(db_path)) as conn:
+        version = conn.execute(
+            "SELECT version FROM rpacore_schema_versions WHERE component = 'transactions'"
+        ).fetchone()[0]
+    assert version == TRANSACTION_SCHEMA_VERSION
+
+
+# CFG-12: another failure in the same delivery keeps its own retry rule.
+
+
+@pytest.mark.parametrize("_case", [0], ids=["CFG-12-checkpoint"])
+def test_CFG_12_checkpoint_failure_keeps_its_retry_rule(
+    tmp_path, monkeypatch, _case: int
+) -> None:
+    queue = FakeRemoteQueue(
+        [QueueItem(id="checkpoint-job", reference="checkpoint-job", payload={})],
+        max_retries=0,
+    )
+    real_save = runner_module._save_local_transaction_fenced
+
+    def failing_save(transaction, **kwargs):
+        # The terminal checkpoint is the one that records the config failure;
+        # its failure must keep the checkpoint's own retry rule.
+        if (
+            transaction.history
+            and transaction.history[-1].event is HistoryEvent.TRANSACTION_COMPLETED
+        ):
+            raise RuntimeError("injected checkpoint failure")
+        return real_save(transaction, **kwargs)
+
+    monkeypatch.setattr(runner_module, "_save_local_transaction_fenced", failing_save)
+
+    summary = _run_queue(
+        "loop",
+        queue,
+        lambda _item: Transaction(
+            reference=_item.reference,
+            steps=[_config_step()],
+            definition_identity="tests.missing-keys/v1",
+        ),
+        transaction_db_path=str(tmp_path / "transactions.db"),
+    )
+
+    assert summary.persistence_errors == 1
+    fail_calls = queue.calls_for("fail")
+    assert len(fail_calls) == 1
+    assert fail_calls[0].retry is True
+
+
+@pytest.mark.parametrize("_case", [0], ids=["CFG-12-transition-sink"])
+def test_CFG_12_transition_sink_failure_keeps_its_retry_rule(
+    tmp_path, _case: int
+) -> None:
+    queue = FakeRemoteQueue(
+        [QueueItem(id="sink-job", reference="sink-job", payload={})],
+        max_retries=0,
+    )
+
+    def sink(fact) -> None:
+        if fact.event == HistoryEvent.STEP_FAILED.value:
+            raise RuntimeError("injected sink failure")
+
+    with pytest.raises(RuntimeError, match="injected sink failure"):
+        _run_queue(
+            "loop",
+            queue,
+            lambda _item: Transaction(
+                reference=_item.reference,
+                steps=[_config_step()],
+                definition_identity="tests.missing-keys/v1",
+            ),
+            transaction_db_path=str(tmp_path / "transactions.db"),
+            transition_sink=sink,
+        )
+
+    fail_calls = queue.calls_for("fail")
+    assert len(fail_calls) == 1
+    assert fail_calls[0].retry is True
+
+
+@pytest.mark.parametrize("_case", [0], ids=["CFG-12-lease-lost"])
+def test_CFG_12_lost_lease_keeps_its_rule(tmp_path, _case: int) -> None:
+    item = QueueItem(id="lease-job", reference="lease-job", payload={})
+    queue = FakeRemoteQueue([item], max_retries=0)
+
+    def build(claimed):
+        class Config(Step):
+            def execute(self, ctx):
+                queue.replace_claim(claimed.id)
+                ctx.require_config("db_path", str)
+
+        return Transaction(
+            reference=claimed.reference,
+            steps=[Config("config", 1)],
+            definition_identity="tests.missing-keys/v1",
+        )
+
+    summary = _run_queue(
+        "loop",
+        queue,
+        build,
+        transaction_db_path=str(tmp_path / "transactions.db"),
+    )
+
+    assert summary.lease_lost == 1
+    assert summary.retry_scheduled == 0
+    assert summary.terminal_failed == 0

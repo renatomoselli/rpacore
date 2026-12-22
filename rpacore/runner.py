@@ -54,6 +54,7 @@ from rpacore.exceptions import BusinessException, ExecutionValidationError, Syst
 from rpacore.engine import Engine
 from rpacore.logger import bind_log_context, get_logger
 from rpacore.notify import Notifier
+from rpacore.outcome import OutcomeCategory
 from rpacore.persistence import (
     TransactionFenceError,
     _load_transaction_with_revision,
@@ -969,6 +970,12 @@ def _fail_claimed_item(
     elif isinstance(outcome_error, _LeaseRenewalError):
         retry = True
     elif isinstance(outcome_error, (ExecutionValidationError, JsonStateError)):
+        retry = False
+    elif (
+        outcome_error is None
+        and transaction is not None
+        and transaction.outcome_category is OutcomeCategory.VALIDATION_FAILED
+    ):
         retry = False
     else:
         retry = (
