@@ -11,6 +11,7 @@ from collections.abc import Iterable
 from contextlib import AbstractContextManager
 from typing import Callable
 
+from rpacore._cleanup import _FATAL_SIGNALS, _exit_scope_for_fatal
 from rpacore._definition import validate_definition_identity
 from rpacore._kernel import (
     _EngineRunKwargs,
@@ -110,6 +111,9 @@ def execute_transaction(
             credentials=run_credentials,
         )
         sink_error = _run_engine(runner, ctx, run_kwargs)
+    except _FATAL_SIGNALS as signal:
+        _exit_scope_for_fatal(resource_scope, signal)
+        raise
     except BaseException as exc:
         exc_info = sys.exc_info()
         try:

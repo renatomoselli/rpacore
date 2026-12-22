@@ -13,6 +13,11 @@ from contextlib import AbstractContextManager
 from dataclasses import dataclass, field
 from typing import Callable, TypeVar
 
+from rpacore._cleanup import (
+    _FATAL_SIGNALS,
+    _add_cleanup_failure_note,
+    _exit_scope_for_fatal,
+)
 from rpacore._clock import _Clock, _SYSTEM_CLOCK
 from rpacore._definition import validate_definition_identity
 from rpacore._json_state import JsonStateError, validate_json_object
@@ -78,13 +83,6 @@ _TRANSACTION_PREPARE_ATTEMPTS = 3
 _TRANSACTION_PREPARE_RETRY_DELAY_SECONDS = 0.05
 _DEFAULT_LEASE_RENEWAL_INTERVAL_SECONDS = 10.0
 _monotonic = time.monotonic
-
-# Cleanup precedence:
-# - no active error + cleanup error: propagate the cleanup error
-# - active ordinary/fatal error + cleanup error: preserve the active error and
-#   attach the cleanup error as a note
-# - fatal error + truthy resource_scope.__exit__: propagate the fatal error
-_FATAL_SIGNALS = (MemoryError, KeyboardInterrupt, SystemExit)
 
 
 class _CheckpointError(RuntimeError):
@@ -323,13 +321,7 @@ def run_queue_loop(
                     # not born with the wrapper as its context.
                     deferred_sink = error.original
                 elif isinstance(error, _FATAL_SIGNALS):
-                    try:
-                        resource_scope.__exit__(*exc_info)
-                    except BaseException as cleanup_error:
-                        if cleanup_error is not error:
-                            _add_cleanup_failure_note(
-                                error, "resource_scope", cleanup_error
-                            )
+                    _exit_scope_for_fatal(resource_scope, error)
                     raise
                 elif not resource_scope.__exit__(*exc_info):
                     raise
@@ -465,18 +457,6 @@ def _uses_builtin_claim(queue: QueueProvider) -> bool:
     return (
         isinstance(queue, SqliteQueue)
         and getattr(queue.next_item, "__func__", None) is SqliteQueue.next_item
-    )
-
-
-def _add_cleanup_failure_note(
-    active_error: BaseException,
-    cleanup_name: str,
-    cleanup_error: BaseException,
-) -> None:
-    """Record a secondary cleanup failure without replacing an active fatal signal."""
-    active_error.add_note(
-        f"{cleanup_name} cleanup also raised "
-        f"{type(cleanup_error).__name__}: {cleanup_error}"
     )
 
 

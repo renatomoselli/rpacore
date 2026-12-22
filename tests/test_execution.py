@@ -68,6 +68,123 @@ def _resource_scope(value: object) -> Iterator[dict[str, object]]:
     yield {"session": value}
 
 
+class _SignalStep(Step):
+    def __init__(self, signal: BaseException) -> None:
+        super().__init__("step", 1)
+        self._signal = signal
+
+    def execute(self, ctx: ProcessContext) -> None:
+        raise self._signal
+
+
+class _ExitRequest(SystemExit):
+    """A SystemExit subclass, to prove the rule matches subclasses."""
+
+
+class _RecordingScope:
+    def __init__(
+        self,
+        *,
+        result: bool = True,
+        cleanup: BaseException | None = None,
+    ) -> None:
+        self.result = result
+        self.cleanup = cleanup
+        self.seen: list[
+            tuple[type[BaseException] | None, BaseException | None, object, bool]
+        ] = []
+
+    def __enter__(self) -> dict[str, object]:
+        return {}
+
+    def __exit__(
+        self,
+        exc_type: type[BaseException] | None,
+        exc: BaseException | None,
+        tb: object,
+    ) -> bool:
+        self.seen.append(
+            (exc_type, exc, tb, tb is (exc.__traceback__ if exc else None))
+        )
+        if self.cleanup is not None:
+            raise self.cleanup
+        return self.result
+
+
+def _run_raising(
+    signal: BaseException,
+    origin: str,
+    scope: _RecordingScope,
+) -> None:
+    if origin == "step":
+        execute_transaction(_transaction(_SignalStep(signal)), resource_scope=scope)
+    elif origin == "checkpoint":
+
+        def checkpoint(transaction: Transaction) -> None:
+            raise signal
+
+        execute_transaction(
+            _transaction(_SuccessStep("step", 1)),
+            resource_scope=scope,
+            checkpoint=checkpoint,
+        )
+    elif origin == "sink":
+
+        def sink(fact: ExecutionTransition) -> None:
+            raise signal
+
+        execute_transaction(
+            _transaction(_SuccessStep("step", 1)),
+            resource_scope=scope,
+            transition_sink=sink,
+        )
+    else:
+        raise AssertionError(f"unknown origin {origin!r}")
+
+
+def _fatal_cases(requirement: str, *, include_subclass: bool = False) -> list:
+    cases = [
+        pytest.param(
+            signal_type,
+            origin,
+            id=f"{requirement}-{origin}-{signal_type.__name__}",
+        )
+        for origin in ("step", "checkpoint", "sink")
+        for signal_type in (MemoryError, KeyboardInterrupt, SystemExit)
+    ]
+    if include_subclass:
+        cases.append(
+            pytest.param(
+                _ExitRequest,
+                "step",
+                id=f"{requirement}-step-SystemExit-subclass",
+            )
+        )
+    return cases
+
+
+def _cleanup_cases() -> list:
+    cases = [
+        pytest.param(
+            signal_type,
+            cleanup_kind,
+            "step",
+            id=f"FSIG-02-{signal_type.__name__}-{cleanup_kind}-cleanup",
+        )
+        for signal_type in (MemoryError, KeyboardInterrupt, SystemExit)
+        for cleanup_kind in ("ordinary", "fatal")
+    ]
+    cases.append(
+        pytest.param(
+            MemoryError,
+            "ordinary",
+            "sink",
+            id="FSIG-02-MemoryError-ordinary-cleanup-sink",
+        )
+    )
+    return cases
+
+
 class TestExecuteTransaction:
     def test_transaction_db_path_requires_definition_identity_before_mutation(
         self,
@@ -403,6 +520,98 @@ class TestExecuteTransaction:
         assert transaction.status is Status.FAILED
 
 
+class TestExecuteTransactionFatalSignals:
+    @pytest.mark.parametrize(
+        ("signal_type", "origin"),
+        _fatal_cases("FSIG-01", include_subclass=True),
+    )
+    def test_truthy_scope_cannot_swallow_fatal_signal(
+        self, signal_type: type[BaseException], origin: str
+    ) -> None:
+        signal = signal_type("fatal")
+        scope = _RecordingScope(result=True)
+
+        with pytest.raises(type(signal)) as excinfo:
+            _run_raising(signal, origin, scope)
+
+        assert excinfo.value is signal
+
+    @pytest.mark.parametrize(("signal_type", "cleanup_kind", "origin"), _cleanup_cases())
+    def test_cleanup_error_becomes_note_on_fatal_signal(
+        self, signal_type: type[BaseException], cleanup_kind: str, origin: str
+    ) -> None:
+        signal = signal_type("fatal")
+        signal.__cause__ = RuntimeError("inner cause")
+        cleanup = (
+            RuntimeError("scope cleanup failed")
+            if cleanup_kind == "ordinary"
+            else KeyboardInterrupt("cleanup interrupted")
+        )
+        scope = _RecordingScope(cleanup=cleanup)
+        cause_before = signal.__cause__
+
+        with pytest.raises(type(signal)) as excinfo:
+            _run_raising(signal, origin, scope)
+
+        raised = excinfo.value
+        assert raised is signal
+        assert raised.__cause__ is cause_before
+        assert len(scope.seen) == 1
+        assert scope.seen[0][0] is type(signal)
+        assert scope.seen[0][1] is signal
+        notes = [
+            note
+            for note in getattr(raised, "__notes__", [])
+            if note.startswith("resource_scope cleanup also raised")
+        ]
+        assert len(notes) == 1
+        assert type(cleanup).__name__ in notes[0]
+        assert str(cleanup) in notes[0]
+
+    @pytest.mark.parametrize(
+        "signal_type",
+        [
+            pytest.param(
+                signal_type, id=f"FSIG-01-contextmanager-{signal_type.__name__}"
+            )
+            for signal_type in (MemoryError, KeyboardInterrupt, SystemExit)
+        ],
+    )
+    def test_contextmanager_scope_cannot_swallow_fatal_signal(
+        self, signal_type: type[BaseException]
+    ) -> None:
+        signal = signal_type("fatal")
+
+        @contextmanager
+        def scope() -> Iterator[dict[str, object]]:
+            try:
+                yield {}
+            except BaseException:
+                pass
+
+        with pytest.raises(type(signal)) as excinfo:
+            execute_transaction(_transaction(_SignalStep(signal)), resource_scope=scope())
+
+        assert excinfo.value is signal
+
+    @pytest.mark.parametrize(("signal_type", "origin"), _fatal_cases("FSIG-04"))
+    def test_scope_exit_called_once_with_signal(
+        self, signal_type: type[BaseException], origin: str
+    ) -> None:
+        signal = signal_type("fatal")
+        scope = _RecordingScope(result=True)
+
+        with pytest.raises(type(signal)):
+            _run_raising(signal, origin, scope)
+
+        assert len(scope.seen) == 1
+        exc_type, exc, tb, tb_is_exc_tb = scope.seen[0]
+        assert exc_type is type(signal)
+        assert exc is signal
+        assert tb is not None
+        assert tb_is_exc_tb
+
+
 class TestExecuteTransactionSink:
     @pytest.mark.parametrize(
         ("fields", "expected_terminal_state"),
@@ -704,34 +913,23 @@ class TestExecuteTransactionSink:
     @pytest.mark.parametrize(
         "case", [pytest.param("memory-error-carve-out", id="SINK-14")]
     )
-    def test_sink_memory_error_keeps_existing_scope_rule(self, case: str) -> None:
+    def test_sink_memory_error_reaches_caller_through_scope(self, case: str) -> None:
         boom = MemoryError("sink out of memory")
-        seen: list[tuple[type[BaseException] | None, BaseException | None]] = []
-
-        class _Scope:
-            def __enter__(self) -> dict[str, object]:
-                return {}
-
-            def __exit__(
-                self,
-                exc_type: type[BaseException] | None,
-                exc: BaseException | None,
-                tb: object,
-            ) -> bool:
-                seen.append((exc_type, exc))
-                return True
+        scope = _RecordingScope(result=True)
 
         def sink(fact: ExecutionTransition) -> None:
             raise boom
 
         transaction = _transaction(_SuccessStep("step", 1))
-        execute_transaction(
-            transaction,
-            resource_scope=_Scope(),
-            transition_sink=sink,
-        )
+        with pytest.raises(MemoryError) as excinfo:
+            execute_transaction(
+                transaction,
+                resource_scope=scope,
+                transition_sink=sink,
+            )
 
-        assert seen == [(type(boom), boom)]
+        assert excinfo.value is boom
+        assert scope.seen[0][:2] == (type(boom), boom)
 
     @pytest.mark.parametrize(
         "kind",

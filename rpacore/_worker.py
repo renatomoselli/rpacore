@@ -15,6 +15,7 @@ from dataclasses import dataclass, field
 from enum import StrEnum
 from typing import Callable
 
+from rpacore._cleanup import _FATAL_SIGNALS, _add_cleanup_failure_note
 from rpacore._clock import _Clock, _SYSTEM_CLOCK, _is_aware_datetime
 from rpacore._kernel import _TransitionSinkError
 from rpacore._run_notifications import _RunNotifications
@@ -26,9 +27,7 @@ from rpacore.logger import get_logger
 from rpacore.notify import Notifier
 from rpacore.queue import QueueItem, QueueProvider, SqliteQueue
 from rpacore.runner import (
-    _FATAL_SIGNALS,
     QueueRunSummary,
-    _add_cleanup_failure_note,
     _clock_for_queue,
     _finish_queue_run,
     _lease_timeout_seconds,

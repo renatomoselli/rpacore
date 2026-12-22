@@ -11,6 +11,7 @@ from datetime import datetime, timedelta, timezone
 from enum import StrEnum
 from typing import TYPE_CHECKING
 
+from rpacore._cleanup import _FATAL_SIGNALS
 from rpacore._run_summary import RunSummaryFailure, RunSummaryReport
 from rpacore.exceptions import _exception_text
 from rpacore.notify import (
@@ -250,7 +251,7 @@ class _RunNotifications:
         stop_reason: str | None,
     ) -> None:
         """Send each summary notifier its one final run summary."""
-        if isinstance(run_error, (MemoryError, KeyboardInterrupt, SystemExit)):
+        if isinstance(run_error, _FATAL_SIGNALS):
             return
         if run_error is None and not self._settled_any:
             return
