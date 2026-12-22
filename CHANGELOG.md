@@ -237,6 +237,11 @@ All notable user-facing changes are recorded here.
   `transition_sink` exception: that error is raised with a note that reads
   `<exception str() failed>`. A fatal signal raised by that `str()` call still
   replaces an ordinary error. No examples-repository update is required.
+- `MemoryError`, `KeyboardInterrupt` or `SystemExit` raised while a queue
+  runner stops an item's lease heartbeat is no longer reduced to a note on an
+  ordinary error that is already active, where a resource scope could suppress
+  both. The signal is raised with that error as its cause. No
+  examples-repository update is required.
 - `execute_transaction` no longer makes a re-raised exception its own
   `__cause__`: when a scope raises the active non-fatal exception again, it is
   raised unchanged. No examples-repository update is required.

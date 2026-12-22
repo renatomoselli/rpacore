@@ -17,6 +17,7 @@ from rpacore._cleanup import (
     _FATAL_SIGNALS,
     _add_cleanup_failure_note,
     _exit_scope_for_fatal,
+    _fatal_outranks,
 )
 from rpacore._clock import _Clock, _SYSTEM_CLOCK
 from rpacore._definition import validate_definition_identity
@@ -1184,15 +1185,27 @@ def _warn_if_renewal_late(
 
 
 def _stop_lease_heartbeat_preserving_error(heartbeat: _LeaseHeartbeat) -> None:
-    """Stop a heartbeat without replacing an exception already in flight."""
-    active_error = sys.exception()
-    if isinstance(active_error, _TransitionSinkError):
-        active_error = active_error.original
+    """Stop a heartbeat without replacing an exception already in flight.
+
+    A fatal signal, such as Ctrl+C while the thread is joined, still outranks
+    an ordinary error.
+    """
+    in_flight = sys.exception()
+    active_error = (
+        in_flight.original
+        if isinstance(in_flight, _TransitionSinkError)
+        else in_flight
+    )
     try:
         _stop_lease_heartbeat(heartbeat)
     except BaseException as cleanup_error:
         if active_error is None:
             raise
+        if _fatal_outranks(cleanup_error, active_error):
+            if cleanup_error.__context__ is in_flight:
+                # Python set the context; keep the sink wrapper out of it.
+                cleanup_error.__context__ = active_error
+            raise cleanup_error from active_error
         _add_cleanup_failure_note(active_error, "lease heartbeat", cleanup_error)
 
 

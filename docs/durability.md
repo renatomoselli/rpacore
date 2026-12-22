@@ -303,7 +303,9 @@ Every exit after a claim stops and joins that item's heartbeat exactly once,
 including fatal failures from execution, reporting, notification, callbacks,
 and final queue transitions. If heartbeat cleanup also fails while another
 exception is active, the active exception remains primary and the cleanup
-failure is attached to it as an exception note.
+failure is attached to it as an exception note. A fatal signal, such as Ctrl+C
+during that cleanup, instead replaces an active ordinary exception, which
+becomes its cause.
 
 The renewal interval is shorter than `lease_timeout`; for `SqliteQueue` the
 runner uses one third of the lease timeout, bounded between 0.1 and 10 seconds.

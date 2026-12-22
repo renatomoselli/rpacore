@@ -14,8 +14,10 @@ from typing import Any
 
 import pytest
 
+import rpacore.runner as runner_module
 from rpacore import ProcessContext, Step, execute_transaction
-from rpacore.queue import QueueItem
+from rpacore.queue import QueueItem, SqliteQueue
+from tests.sink_helpers import assert_no_sink_wrapper
 from tests.worker_helpers import (
     NoopStep,
     Transaction,
@@ -80,8 +82,9 @@ class _RaisingStep(Step):
         raise self._error
 
 
-def _transaction(error: BaseException, origin: str) -> Transaction:
-    step = _RaisingStep(error) if origin == "step" else NoopStep("step", 1)
+def _transaction(error: BaseException | None, origin: str) -> Transaction:
+    raises = error is not None and origin == "step"
+    step = _RaisingStep(error) if raises else NoopStep("step", 1)
     return Transaction(reference="run", steps=[step])
 
 
@@ -103,9 +106,16 @@ def _execute(error: BaseException, origin: str, scope: Any) -> None:
 
 
 def _run_through(
-    runner: str, error: BaseException, origin: str, scope: _Scope, tmp_path: Path
+    runner: str,
+    error: BaseException | None,
+    origin: str,
+    scope: _Scope,
+    tmp_path: Path,
 ) -> None:
-    """Run one transaction through ``runner``; ``origin`` is "step" or "sink"."""
+    """Run one transaction through ``runner``; ``origin`` is "step" or "sink".
+
+    With no ``error`` the transaction succeeds.
+    """
     if runner == "execute_transaction":
         _execute(error, origin, scope)
         return
@@ -355,6 +365,93 @@ class TestOnePolicyInEveryRunner:
 
         assert raised.value is sink_error
         assert _notes(sink_error) == [UNREADABLE_NOTE]
+
+
+class TestFatalSignalWhileHeartbeatStops:
+    @pytest.fixture
+    def interrupt_heartbeat_stop(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> Callable[[BaseException], None]:
+        """Raise a given signal as soon as the lease heartbeat has stopped."""
+        stop = runner_module._stop_lease_heartbeat
+
+        def install(signal: BaseException) -> None:
+            def interrupted_stop(heartbeat: Any) -> None:
+                stop(heartbeat)
+                raise signal
+
+            monkeypatch.setattr(
+                runner_module, "_stop_lease_heartbeat", interrupted_stop
+            )
+
+        return install
+
+    @pytest.mark.parametrize(
+        ("runner", "signal_type"), _cases("ordinary", QUEUE_RUNNERS, FATAL_SIGNALS)
+    )
+    def test_signal_outranks_ordinary_error(
+        self,
+        runner: str,
+        signal_type: type[BaseException],
+        interrupt_heartbeat_stop: Callable[[BaseException], None],
+        tmp_path: Path,
+        monkeypatch: pytest.MonkeyPatch,
+    ) -> None:
+        signal = signal_type("stop")
+        provider_error = RuntimeError("provider down")
+
+        def failing_complete(*args: object, **kwargs: object) -> None:
+            raise provider_error
+
+        monkeypatch.setattr(SqliteQueue, "complete", failing_complete)
+        interrupt_heartbeat_stop(signal)
+        scope = _Scope(True)
+
+        with pytest.raises(signal_type) as raised:
+            _run_through(runner, None, "step", scope, tmp_path)
+
+        assert raised.value is signal
+        assert signal.__cause__ is provider_error
+        assert scope.exits == [(signal_type, signal)]
+
+    @pytest.mark.parametrize(
+        ("runner", "signal_type"), _cases("sink", QUEUE_RUNNERS, FATAL_SIGNALS)
+    )
+    def test_signal_outranks_sink_error_without_the_wrapper(
+        self,
+        runner: str,
+        signal_type: type[BaseException],
+        interrupt_heartbeat_stop: Callable[[BaseException], None],
+        tmp_path: Path,
+    ) -> None:
+        signal = signal_type("stop")
+        sink_error = ValueError("sink failed")
+        interrupt_heartbeat_stop(signal)
+
+        with pytest.raises(signal_type) as raised:
+            _run_through(runner, sink_error, "sink", _Scope(True), tmp_path)
+
+        assert raised.value is signal
+        assert signal.__cause__ is sink_error
+        assert_no_sink_wrapper(signal)
+
+    @pytest.mark.parametrize("runner", QUEUE_RUNNERS)
+    def test_first_signal_stays_primary(
+        self,
+        runner: str,
+        interrupt_heartbeat_stop: Callable[[BaseException], None],
+        tmp_path: Path,
+    ) -> None:
+        first = MemoryError("first")
+        interrupt_heartbeat_stop(KeyboardInterrupt("second"))
+
+        with pytest.raises(MemoryError) as raised:
+            _run_through(runner, first, "step", _Scope(True), tmp_path)
+
+        assert raised.value is first
+        assert _notes(first) == [
+            "lease heartbeat cleanup also raised KeyboardInterrupt: second"
+        ]
 
 
 class TestOrdinaryErrorInExecuteTransaction:
