@@ -27,8 +27,15 @@ from rpacore import (
     load_transaction,
 )
 from rpacore._kernel import _TransitionSinkError
+from rpacore.queue import QueueItem
 from tests.sink_helpers import OldSignatureEngine
 from tests.sink_helpers import assert_no_sink_wrapper as _assert_no_sink_wrapper
+from tests.worker_helpers import (
+    Transaction as _QueueTransaction,
+    run_loop,
+    run_worker,
+    sqlite_queue,
+)
 
 
 class _SuccessStep(Step):
@@ -114,7 +121,7 @@ class _RecordingScope:
 def _run_raising(
     signal: BaseException,
     origin: str,
-    scope: _RecordingScope,
+    scope: _RecordingScope | _BehaviorScope,
 ) -> None:
     if origin == "step":
         execute_transaction(_transaction(_SignalStep(signal)), resource_scope=scope)
@@ -183,6 +190,66 @@ def _cleanup_cases() -> list:
         )
     )
     return cases
+
+
+class _BehaviorScope:
+    """Scope whose error exit behaves as one row of the FSIG-07 table."""
+
+    def __init__(self, behavior: str) -> None:
+        self.behavior = behavior
+        self.seen: list[tuple[type[BaseException] | None, BaseException | None, object]] = []
+
+    def __enter__(self) -> dict[str, object]:
+        return {}
+
+    def __exit__(
+        self,
+        exc_type: type[BaseException] | None,
+        exc: BaseException | None,
+        tb: object,
+    ) -> bool:
+        self.seen.append((exc_type, exc, tb))
+        if self.behavior == "returns-true":
+            return True
+        if self.behavior == "returns-false":
+            return False
+        if self.behavior == "raises-other":
+            raise RuntimeError("scope cleanup failed")
+        assert exc is not None
+        raise exc
+
+
+_RUNNERS = ("execute_transaction", "run_queue_loop", "run_queue_worker")
+_SCOPE_BEHAVIORS = ("returns-true", "returns-false", "raises-other", "reraises")
+
+
+def _run_signal_through(
+    runner: str,
+    signal: BaseException,
+    scope: _BehaviorScope,
+    tmp_path: Path,
+) -> None:
+    if runner == "execute_transaction":
+        execute_transaction(_transaction(_SignalStep(signal)), resource_scope=scope)
+        return
+    queue = sqlite_queue(tmp_path)
+    queue.add(QueueItem(reference="fatal", payload={}))
+
+    def build(item: QueueItem) -> _QueueTransaction:
+        return _QueueTransaction(
+            reference=item.reference, steps=[_SignalStep(signal)]
+        )
+
+    if runner == "run_queue_loop":
+        run_loop(queue, build, resource_scope=scope)
+    else:
+        run_worker(
+            queue,
+            build,
+            resource_scope_factory=lambda: scope,
+            release_scope_after_idle=None,
+            poll_interval=0.05,
+        )
 
 
 class TestExecuteTransaction:
@@ -610,6 +677,127 @@ class TestExecuteTransactionFatalSignals:
         assert exc is signal
         assert tb is not None
         assert tb_is_exc_tb
+
+    @pytest.mark.parametrize(
+        ("origin", "signal_type"),
+        [
+            pytest.param(
+                origin,
+                signal_type,
+                id=f"FSIG-03-{origin}-{signal_type.__name__}-reraises",
+            )
+            for origin in ("step", "checkpoint", "sink")
+            for signal_type in (MemoryError, KeyboardInterrupt, SystemExit)
+        ],
+    )
+    def test_scope_reraising_fatal_signal_adds_no_note_or_self_cause(
+        self, origin: str, signal_type: type[BaseException]
+    ) -> None:
+        signal = signal_type("fatal")
+        cause = RuntimeError("inner cause")
+        signal.__cause__ = cause
+        scope = _BehaviorScope("reraises")
+
+        with pytest.raises(signal_type) as excinfo:
+            _run_raising(signal, origin, scope)
+
+        raised = excinfo.value
+        assert raised is signal
+        assert raised.__cause__ is cause
+        assert raised.__cause__ is not raised
+        assert getattr(raised, "__notes__", []) == []
+        assert len(scope.seen) == 1
+        assert scope.seen[0][:2] == (type(signal), signal)
+
+    @pytest.mark.parametrize(
+        ("behavior", "signal_type"),
+        [
+            pytest.param(
+                behavior,
+                signal_type,
+                id=f"FSIG-05-step-{signal_type.__name__}-{behavior}",
+            )
+            for behavior in ("returns-true", "raises-other")
+            for signal_type in (MemoryError, KeyboardInterrupt, SystemExit)
+        ],
+    )
+    def test_scope_does_not_change_transaction_state_on_fatal_signal(
+        self, behavior: str, signal_type: type[BaseException]
+    ) -> None:
+        def run_once(scope: _RecordingScope | None) -> tuple:
+            signal = signal_type("fatal")
+            transaction = _transaction(_SignalStep(signal))
+            with pytest.raises(signal_type) as excinfo:
+                execute_transaction(transaction, resource_scope=scope)
+            assert excinfo.value is signal
+            return (
+                transaction.status,
+                transaction.outcome_category,
+                transaction.retry_disposition,
+                transaction.failure_code,
+                tuple(step.status for step in transaction.steps),
+                tuple(
+                    (
+                        entry.sequence,
+                        entry.event,
+                        entry.status,
+                        entry.retry_number,
+                        entry.step_name,
+                        entry.step_execution_order,
+                    )
+                    for entry in transaction.history
+                ),
+            )
+
+        without_scope = run_once(None)
+        scope = (
+            _RecordingScope(result=True)
+            if behavior == "returns-true"
+            else _RecordingScope(cleanup=RuntimeError("scope cleanup failed"))
+        )
+        with_scope = run_once(scope)
+
+        assert with_scope == without_scope
+        assert without_scope[4]
+        assert without_scope[5]
+
+    @pytest.mark.parametrize(
+        ("runner", "behavior", "signal_type"),
+        [
+            pytest.param(
+                runner,
+                behavior,
+                signal_type,
+                id=f"FSIG-07-{runner}-{behavior}-{signal_type.__name__}",
+            )
+            for runner in _RUNNERS
+            for behavior in _SCOPE_BEHAVIORS
+            for signal_type in (MemoryError, KeyboardInterrupt, SystemExit)
+        ],
+    )
+    def test_same_signal_and_notes_in_every_runner(
+        self,
+        runner: str,
+        behavior: str,
+        signal_type: type[BaseException],
+        tmp_path: Path,
+    ) -> None:
+        signal = signal_type("fatal")
+        scope = _BehaviorScope(behavior)
+
+        with pytest.raises(signal_type) as excinfo:
+            _run_signal_through(runner, signal, scope, tmp_path)
+
+        raised = excinfo.value
+        assert raised is signal
+        assert len(scope.seen) == 1
+        assert scope.seen[0][:2] == (type(signal), signal)
+        expected_notes = (
+            ["resource_scope cleanup also raised RuntimeError: scope cleanup failed"]
+            if behavior == "raises-other"
+            else []
+        )
+        assert getattr(raised, "__notes__", []) == expected_notes
 
 
 class TestExecuteTransactionSink:
