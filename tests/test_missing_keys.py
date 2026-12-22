@@ -9,7 +9,12 @@ import pytest
 import rpacore
 from rpacore.context import ProcessContext
 from rpacore.engine import Engine
-from rpacore.exceptions import BusinessException, ConfigurationError, SystemException
+from rpacore.exceptions import (
+    BusinessException,
+    ConfigurationError,
+    ExecutionValidationError,
+    SystemException,
+)
 from rpacore.outcome import OutcomeCategory, RetryDisposition
 from rpacore.status import Status
 from rpacore.step import Step
@@ -201,6 +206,244 @@ def test_CFG_05_config_failure_records_validation_outcome(max_retries: int) -> N
 
     Engine(max_retries=max_retries).run(ProcessContext(transaction=tx))
 
+    assert tx.status is Status.FAILED
+    assert tx.outcome_category is OutcomeCategory.VALIDATION_FAILED
+    assert tx.retry_disposition is RetryDisposition.NOT_REQUESTED
+    assert tx.failure_code == "rpacore.validation.config"
+
+
+# CFG-02: a wrong type keeps today's message and is a ConfigurationError.
+@pytest.mark.parametrize(
+    "value,expected_type,expected_message",
+    [
+        pytest.param(
+            "3", int, "max_retries expected int; got str value='3'", id="CFG-02-wrong-type"
+        ),
+        pytest.param(
+            True, int, "max_retries expected int; got bool value=True", id="CFG-02-bool-for-int"
+        ),
+    ],
+)
+def test_CFG_02_wrong_type_raises_configuration_error(
+    value: object, expected_type: type, expected_message: str
+) -> None:
+    ctx = ProcessContext(
+        transaction=Transaction(reference="T1"), config={"max_retries": value}
+    )
+
+    with pytest.raises(ConfigurationError) as exc_info:
+        ctx.require_config("max_retries", expected_type, action="configure_engine")
+
+    exc = exc_info.value
+    assert str(exc) == expected_message
+    assert exc.action == "configure_engine"
+    assert exc.code == "rpacore.validation.config"
+    assert isinstance(exc.__cause__, TypeError)
+
+
+# CFG-06: the completed transition of a config failure recommends no retry.
+@pytest.mark.parametrize("_case", [0], ids=["CFG-06-no-retry-recommended"])
+def test_CFG_06_config_failure_transition_does_not_recommend_retry(_case: int) -> None:
+    config = _config_step()
+    tx = Transaction(reference="T1", steps=[config])
+    transitions = []
+
+    Engine(max_retries=2).run(
+        ProcessContext(transaction=tx), transition_sink=transitions.append
+    )
+
+    completed = [t for t in transitions if t.event == "transaction_completed"]
+    assert len(completed) == 1
+    assert completed[0].retry_recommended is False
+    assert completed[0].outcome_category == OutcomeCategory.VALIDATION_FAILED.value
+
+
+class _ApplicationConfigurationError(ConfigurationError):
+    """An application's own config failure."""
+
+
+# CFG-11: an application ConfigurationError applies CFG-04 and CFG-05 with its code.
+@pytest.mark.parametrize(
+    "code",
+    [
+        pytest.param("acme.invoice.missing_number", id="CFG-11-subclass-with-code"),
+        pytest.param(None, id="CFG-11-subclass-without-code"),
+    ],
+)
+def test_CFG_11_application_configuration_error_uses_its_code(code: str | None) -> None:
+    error = _ApplicationConfigurationError("bad setting", action="config")
+    if code is not None:
+        error = _ApplicationConfigurationError("bad setting", action="config", code=code)
+    failing = _CallStep("config", 1, _raise(error))
+    later = _CallStep("later", 2, lambda ctx: None)
+    tx = Transaction(reference="T1", steps=[failing, later])
+
+    Engine(max_retries=2).run(ProcessContext(transaction=tx))
+
+    assert failing.calls == 1
+    assert later.calls == 0
+    assert tx.retry_count == 0
+    assert HistoryEvent.RETRY_SCHEDULED not in [entry.event for entry in tx.history]
+    assert tx.status is Status.FAILED
+    assert tx.outcome_category is OutcomeCategory.VALIDATION_FAILED
+    assert tx.retry_disposition is RetryDisposition.NOT_REQUESTED
+    assert tx.failure_code == ("" if code is None else code)
+
+
+@pytest.mark.parametrize("_case", [0], ids=["CFG-11-subclass-stops-retry-by-class"])
+def test_CFG_11_subclass_config_failure_stops_retry_by_class(_case: int) -> None:
+    subclass = _CallStep(
+        "config",
+        2,
+        _raise(
+            _ApplicationConfigurationError(
+                "bad setting", action="config", code="acme.invoice.missing_number"
+            )
+        ),
+    )
+    tx = Transaction(reference="T1", steps=[subclass])
+    Engine(max_retries=0).run(ProcessContext(transaction=tx))
+    assert subclass.calls == 1
+
+    business = _CallStep(
+        "business",
+        1,
+        _raise(BusinessException("bad data", action="business", halts_remaining_steps=True)),
+    )
+    tx.steps = [business, subclass]
+    Engine(max_retries=2).run(ProcessContext(transaction=tx))
+
+    assert business.calls == 1
+    assert subclass.calls == 1
+    assert tx.retry_count == 0
+    assert HistoryEvent.RETRY_SCHEDULED not in [entry.event for entry in tx.history]
+    assert tx.outcome_category is OutcomeCategory.VALIDATION_FAILED
+    assert tx.failure_code == "acme.invoice.missing_number"
+
+
+# CFG-13: every other failure keeps today's classification, retries and record.
+@pytest.mark.parametrize(
+    "raised,expected_code",
+    [
+        pytest.param(
+            SystemException("transient", action="work", code="test.system"),
+            "test.system",
+            id="CFG-13-system-exception",
+        ),
+        pytest.param(
+            KeyError("payload"), "rpacore.system.unexpected", id="CFG-13-key-error"
+        ),
+        pytest.param(
+            ExecutionValidationError("bad wiring"),
+            "rpacore.system.unexpected",
+            id="CFG-13-execution-validation-error",
+        ),
+    ],
+)
+def test_CFG_13_other_failures_keep_todays_behavior(
+    raised: BaseException, expected_code: str
+) -> None:
+    step = _CallStep("work", 1, _raise(raised))
+    tx = Transaction(reference="T1", steps=[step])
+
+    Engine(max_retries=2).run(ProcessContext(transaction=tx))
+
+    assert step.calls == 3
+    assert tx.retry_count == 2
+    assert tx.status is Status.FAILED
+    assert tx.outcome_category is OutcomeCategory.SYSTEM_FAILED
+    assert tx.retry_disposition is RetryDisposition.RETRY_EXHAUSTED
+    assert tx.failure_code == expected_code
+
+
+def _fail_first_pass(ctx: ProcessContext) -> None:
+    """Fail during the first pass of a run, then succeed in the retry pass."""
+    if ctx.transaction.retry_count == 0:
+        raise SystemException("transient", action="retryable")
+
+
+def _old_config_failure() -> tuple[_CallStep, Transaction]:
+    """Return a config step and transaction already failed on the missing key."""
+    config = _config_step(order=2)
+    tx = Transaction(reference="T1", steps=[config])
+    Engine(max_retries=0).run(ProcessContext(transaction=tx))
+    assert config.calls == 1
+    return config, tx
+
+
+# CFG-14: a second run of the same transaction does not retry because of the old
+# config failure, and reruns the config step only when a pass reaches it.
+@pytest.mark.parametrize("_case", [0], ids=["CFG-14-old-config-retryable-missing"])
+def test_CFG_14_second_run_with_missing_config_starts_no_retry_from_it(_case: int) -> None:
+    config, tx = _old_config_failure()
+
+    retryable = _CallStep("retryable", 1, _fail_first_pass)
+    tx.steps = [retryable, config]
+    Engine(max_retries=2).run(ProcessContext(transaction=tx))
+
+    assert retryable.calls == 2  # one failed pass, one retry pass
+    assert config.calls == 2  # run again by the retry pass that reached it
+    assert tx.retry_count == 1  # only the retryable step's pass
+    retry_events = [e.event for e in tx.history if e.event is HistoryEvent.RETRY_SCHEDULED]
+    assert len(retry_events) == 1
+    assert tx.status is Status.FAILED
+    assert tx.outcome_category is OutcomeCategory.VALIDATION_FAILED
+    assert tx.retry_disposition is RetryDisposition.NOT_REQUESTED
+    assert tx.failure_code == "rpacore.validation.config"
+
+
+@pytest.mark.parametrize("_case", [0], ids=["CFG-14-old-config-retryable-fixed"])
+def test_CFG_14_second_run_with_fixed_config_runs_failed_step_again(_case: int) -> None:
+    config, tx = _old_config_failure()
+    assert config.status is Status.FAILED
+
+    retryable = _CallStep("retryable", 1, _fail_first_pass)
+    tx.steps = [retryable, config]
+    Engine(max_retries=2).run(
+        ProcessContext(transaction=tx, config={"db_path": "queue.db"})
+    )
+
+    assert retryable.calls == 2
+    assert config.calls == 2
+    assert config.status is Status.SUCCESSFUL
+    assert tx.status is Status.SUCCESSFUL
+    assert tx.outcome_category is OutcomeCategory.SUCCESSFUL
+    assert tx.retry_disposition is RetryDisposition.NOT_APPLICABLE
+    assert tx.failure_code == ""
+
+
+@pytest.mark.parametrize("_case", [0], ids=["CFG-14-old-config-fixed-alone"])
+def test_CFG_14_fixed_config_reruns_failed_step_without_a_retry(_case: int) -> None:
+    config, tx = _old_config_failure()
+
+    Engine(max_retries=2).run(
+        ProcessContext(transaction=tx, config={"db_path": "queue.db"})
+    )
+
+    assert config.calls == 2
+    assert tx.retry_count == 0
+    assert HistoryEvent.RETRY_SCHEDULED not in [entry.event for entry in tx.history]
+    assert tx.status is Status.SUCCESSFUL
+
+
+@pytest.mark.parametrize("_case", [0], ids=["CFG-14-old-config-behind-halting-business"])
+def test_CFG_14_old_config_failure_behind_halting_business_starts_no_retry(
+    _case: int,
+) -> None:
+    config, tx = _old_config_failure()
+
+    business = _CallStep(
+        "business",
+        1,
+        _raise(BusinessException("bad data", action="business", halts_remaining_steps=True)),
+    )
+    tx.steps = [business, config]
+    Engine(max_retries=2).run(ProcessContext(transaction=tx))
+
+    assert business.calls == 1
+    assert config.calls == 1  # no pass reached it
+    assert tx.retry_count == 0
+    assert HistoryEvent.RETRY_SCHEDULED not in [entry.event for entry in tx.history]
     assert tx.status is Status.FAILED
     assert tx.outcome_category is OutcomeCategory.VALIDATION_FAILED
     assert tx.retry_disposition is RetryDisposition.NOT_REQUESTED
