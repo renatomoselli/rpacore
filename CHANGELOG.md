@@ -157,8 +157,10 @@ All notable user-facing changes are recorded here.
   `SystemException` the Engine never retries. The step runs once, the
   transaction records `validation_failed` / `not_requested` with code
   `rpacore.validation.config`, and a queue item ends failed after one delivery
-  instead of spending its retries. Consumers that filter on `system_failed` now
-  see `validation_failed`. No examples-repository update is required.
+  instead of spending its retries. A `ConfigurationError` that an application
+  raises in a step or in `build_transaction` is not retried either. Consumers
+  that filter on `system_failed` now see `validation_failed`. No
+  examples-repository update is required.
 - Breaking: a resource scope no longer suppresses a fatal signal in
   `execute_transaction`. `MemoryError`, `KeyboardInterrupt` and `SystemExit`
   from a step, checkpoint or transition sink always reach the caller, as they

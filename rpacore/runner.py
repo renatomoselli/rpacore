@@ -30,7 +30,6 @@ from rpacore._kernel import (
 )
 from rpacore._lease import (
     _LeaseHeartbeat,
-    _LeaseRenewalError,
     _lease_checked_checkpoint,
     _lease_first_checkpoint,
     _lease_only_checkpoint,
@@ -50,7 +49,7 @@ from rpacore._sqlite_retry import (
 from rpacore._validation import type_error
 from rpacore.context import ProcessContext
 from rpacore.credentials import CredentialProvider
-from rpacore.exceptions import BusinessException, ExecutionValidationError, SystemException
+from rpacore.exceptions import BusinessException, ConfigurationError, ExecutionValidationError, SystemException
 from rpacore.engine import Engine
 from rpacore.logger import bind_log_context, get_logger
 from rpacore.notify import Notifier
@@ -160,7 +159,9 @@ def run_queue_loop(
     - Calls queue.complete() if transaction.status is SUCCESSFUL.
     - Calls queue.fail() with retry=False for business-only transaction failures
       unless retry_business_failures=True.
-    - Calls queue.fail() with retry=True for system failures and unexpected errors.
+    - Calls queue.fail() with retry=False for configuration and validation failures,
+      whatever retry_business_failures is.
+    - Calls queue.fail() with retry=True for other system failures and unexpected errors.
     - Also calls queue.fail() if build_transaction() or any unexpected error raises.
     - Calls after_item(item, transaction, error) once per item on ordinary item
       outcomes after execution, checkpointing, reporting, and notification.
@@ -961,28 +962,17 @@ def _fail_claimed_item(
     force_retry: bool = False,
 ) -> tuple[bool, _ItemDisposition | None]:
     """Fail the item; return its continue flag and attested disposition."""
-    if force_retry or sink_error is not None:
-        retry = True
-    elif isinstance(outcome_error, _CheckpointError):
-        retry = outcome_error.retry
-    elif isinstance(outcome_error, _DurableTransactionBindingError):
-        retry = False
-    elif isinstance(outcome_error, _LeaseRenewalError):
-        retry = True
-    elif isinstance(outcome_error, (ExecutionValidationError, JsonStateError)):
-        retry = False
-    elif (
-        outcome_error is None
-        and transaction is not None
-        and transaction.outcome_category is OutcomeCategory.VALIDATION_FAILED
-    ):
-        retry = False
-    else:
-        retry = (
-            retry_business_failures
-            or outcome_error is not None
-            or not _transaction_has_only_business_failures(transaction)
+    # A sink error may share its class with a terminal error, so it is judged by
+    # origin and never reaches the class-based decision.
+    retry = (
+        force_retry
+        or sink_error is not None
+        or _failure_allows_queue_retry(
+            transaction,
+            outcome_error,
+            retry_business_failures=retry_business_failures,
         )
+    )
     with heartbeat.operation_lock:
         transition_outcome, transition_error = _fail_queue_item_with_retries(
             queue,
@@ -1025,6 +1015,41 @@ def _fail_claimed_item(
             extra={"event": "queue_item_fail", "queue_item_id": item.id, "queue_reference": item.reference, "worker_id": worker_id},
         )
     return True, disposition
+
+
+def _failure_allows_queue_retry(
+    transaction: Transaction | None,
+    outcome_error: Exception | None,
+    *,
+    retry_business_failures: bool,
+) -> bool:
+    """Decide whether another delivery could end differently.
+
+    An error raised around the Engine run decides first, because the
+    transaction may then lack a trustworthy outcome of its own.
+    """
+    if isinstance(outcome_error, _CheckpointError):
+        return outcome_error.retry
+    if isinstance(
+        outcome_error,
+        (
+            _DurableTransactionBindingError,
+            ConfigurationError,
+            ExecutionValidationError,
+            JsonStateError,
+        ),
+    ):
+        return False
+    if outcome_error is not None:
+        return True
+    if (
+        transaction is not None
+        and transaction.outcome_category is OutcomeCategory.VALIDATION_FAILED
+    ):
+        return False
+    return retry_business_failures or not _transaction_has_only_business_failures(
+        transaction
+    )
 
 
 def _claimed_item_checkpoint(

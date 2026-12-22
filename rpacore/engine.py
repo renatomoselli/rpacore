@@ -44,8 +44,9 @@ class Engine:
     Retry semantics:
         After all steps run, retryable failed steps are reset and re-run.
         Only steps whose last recorded exception is a SystemException are retried.
-        A ConfigurationError starts no retry pass for the rest of the run: it is
-        recorded as validation_failed / not_requested with its code.
+        A ConfigurationError ends the run without another retry pass, even when an
+        earlier failure could still be retried. A run that ends on one is recorded
+        as validation_failed / not_requested with its code.
         BusinessException failures are permanent — retrying won't fix bad data.
         Each retry pass increments transaction.retry_count.
         Retry happens within the same Engine.run() call after the configured
@@ -196,10 +197,10 @@ class Engine:
         else:
             transaction.status = Status.FAILED
             terminal_exception = self._terminal_cause(transaction)
-            # A missing cause and a dual-category exception both stay system failures.
             if isinstance(terminal_exception, ConfigurationError):
                 transaction.outcome_category = OutcomeCategory.VALIDATION_FAILED
                 transaction.retry_disposition = RetryDisposition.NOT_REQUESTED
+            # A missing cause and a dual-category exception both stay system failures.
             elif terminal_exception is None or isinstance(terminal_exception, SystemException):
                 transaction.outcome_category = OutcomeCategory.SYSTEM_FAILED
                 transaction.retry_disposition = RetryDisposition.RETRY_EXHAUSTED

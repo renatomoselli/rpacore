@@ -12,6 +12,7 @@ import pytest
 
 import rpacore
 import rpacore.runner as runner_module
+from rpacore._lease import _LeaseRenewalError
 from rpacore._sqlite import TRANSACTION_SCHEMA_VERSION
 from rpacore.context import ProcessContext, T
 from rpacore.engine import Engine
@@ -22,12 +23,17 @@ from rpacore.exceptions import (
     SystemException,
 )
 from rpacore.outcome import OutcomeCategory, RetryDisposition
-from rpacore.persistence import load_transaction, save_transaction
+from rpacore.persistence import list_transactions, load_transaction, save_transaction
 from rpacore.queue import QueueItem, QueueStatus, SqliteQueue
 from rpacore.status import Status
 from rpacore.step import Step
 from rpacore.transaction import HistoryEvent, Transaction
 from tests.fake_remote_queue import FakeRemoteQueue
+
+
+def _requirement(case_id: str) -> pytest.MarkDecorator:
+    """Put ``case_id`` in a single-case test's node id, so ``-v`` prints it."""
+    return pytest.mark.parametrize((), [pytest.param(id=case_id)])
 
 
 class _CallStep(Step):
@@ -109,8 +115,8 @@ def test_CFG_01_require_config_raises_configuration_error(
 
 
 # CFG-03: the class is exported, a SystemException and not a ValueError.
-@pytest.mark.parametrize("_case", [0], ids=["CFG-03-export"])
-def test_CFG_03_configuration_error_is_public_system_exception(_case: int) -> None:
+@_requirement("CFG-03-export")
+def test_CFG_03_configuration_error_is_public_system_exception() -> None:
     assert "ConfigurationError" in rpacore.__all__
     assert rpacore.ConfigurationError is ConfigurationError
     assert issubclass(ConfigurationError, SystemException)
@@ -140,8 +146,8 @@ def test_CFG_04_config_failure_does_not_retry(max_retries: int) -> None:
     assert "retry_scheduled" not in _events(transitions)
 
 
-@pytest.mark.parametrize("_case", [0], ids=["CFG-04-later-step"])
-def test_CFG_04_later_step_does_not_start(_case: int) -> None:
+@_requirement("CFG-04-later-step")
+def test_CFG_04_later_step_does_not_start() -> None:
     config = _config_step(order=1)
     later = _CallStep("later", 2, lambda ctx: None)
     tx = Transaction(reference="T1", steps=[config, later])
@@ -175,10 +181,8 @@ def test_CFG_04_earlier_step_does_not_cause_retry(earlier: str) -> None:
     assert HistoryEvent.RETRY_SCHEDULED not in [entry.event for entry in tx.history]
 
 
-@pytest.mark.parametrize("_case", [0], ids=["CFG-04-second-run-old-retryable"])
-def test_CFG_04_second_run_does_not_rerun_config_for_old_retryable_failure(
-    _case: int,
-) -> None:
+@_requirement("CFG-04-second-run-old-retryable")
+def test_CFG_04_second_run_does_not_rerun_config_for_old_retryable_failure() -> None:
     retryable = _CallStep("retryable", 2, _raise(SystemException("transient", action="retryable")))
     tx = Transaction(reference="T1", steps=[retryable])
     Engine(max_retries=0).run(ProcessContext(transaction=tx))
@@ -251,8 +255,8 @@ def test_CFG_02_wrong_type_raises_configuration_error(
 
 
 # CFG-06: the completed transition of a config failure recommends no retry.
-@pytest.mark.parametrize("_case", [0], ids=["CFG-06-no-retry-recommended"])
-def test_CFG_06_config_failure_transition_does_not_recommend_retry(_case: int) -> None:
+@_requirement("CFG-06-no-retry-recommended")
+def test_CFG_06_config_failure_transition_does_not_recommend_retry() -> None:
     config = _config_step()
     tx = Transaction(reference="T1", steps=[config])
     transitions = []
@@ -280,9 +284,10 @@ class _ApplicationConfigurationError(ConfigurationError):
     ],
 )
 def test_CFG_11_application_configuration_error_uses_its_code(code: str | None) -> None:
-    error = _ApplicationConfigurationError("bad setting", action="config")
-    if code is not None:
-        error = _ApplicationConfigurationError("bad setting", action="config", code=code)
+    code_argument = {} if code is None else {"code": code}
+    error = _ApplicationConfigurationError(
+        "bad setting", action="config", **code_argument
+    )
     failing = _CallStep("config", 1, _raise(error))
     later = _CallStep("later", 2, lambda ctx: None)
     tx = Transaction(reference="T1", steps=[failing, later])
@@ -299,8 +304,8 @@ def test_CFG_11_application_configuration_error_uses_its_code(code: str | None) 
     assert tx.failure_code == ("" if code is None else code)
 
 
-@pytest.mark.parametrize("_case", [0], ids=["CFG-11-subclass-stops-retry-by-class"])
-def test_CFG_11_subclass_config_failure_stops_retry_by_class(_case: int) -> None:
+@_requirement("CFG-11-subclass-stops-retry-by-class")
+def test_CFG_11_subclass_config_failure_stops_retry_by_class() -> None:
     subclass = _CallStep(
         "config",
         2,
@@ -382,8 +387,8 @@ def _old_config_failure() -> tuple[_CallStep, Transaction]:
 
 # CFG-14: a second run of the same transaction does not retry because of the old
 # config failure, and reruns the config step only when a pass reaches it.
-@pytest.mark.parametrize("_case", [0], ids=["CFG-14-old-config-retryable-missing"])
-def test_CFG_14_second_run_with_missing_config_starts_no_retry_from_it(_case: int) -> None:
+@_requirement("CFG-14-old-config-retryable-missing")
+def test_CFG_14_second_run_with_missing_config_starts_no_retry_from_it() -> None:
     config, tx = _old_config_failure()
 
     retryable = _CallStep("retryable", 1, _fail_first_pass)
@@ -401,8 +406,8 @@ def test_CFG_14_second_run_with_missing_config_starts_no_retry_from_it(_case: in
     assert tx.failure_code == "rpacore.validation.config"
 
 
-@pytest.mark.parametrize("_case", [0], ids=["CFG-14-old-config-retryable-fixed"])
-def test_CFG_14_second_run_with_fixed_config_runs_failed_step_again(_case: int) -> None:
+@_requirement("CFG-14-old-config-retryable-fixed")
+def test_CFG_14_second_run_with_fixed_config_runs_failed_step_again() -> None:
     config, tx = _old_config_failure()
     assert config.status is Status.FAILED
 
@@ -421,8 +426,8 @@ def test_CFG_14_second_run_with_fixed_config_runs_failed_step_again(_case: int) 
     assert tx.failure_code == ""
 
 
-@pytest.mark.parametrize("_case", [0], ids=["CFG-14-old-config-fixed-alone"])
-def test_CFG_14_fixed_config_reruns_failed_step_without_a_retry(_case: int) -> None:
+@_requirement("CFG-14-old-config-fixed-alone")
+def test_CFG_14_fixed_config_reruns_failed_step_without_a_retry() -> None:
     config, tx = _old_config_failure()
 
     Engine(max_retries=2).run(
@@ -435,10 +440,8 @@ def test_CFG_14_fixed_config_reruns_failed_step_without_a_retry(_case: int) -> N
     assert tx.status is Status.SUCCESSFUL
 
 
-@pytest.mark.parametrize("_case", [0], ids=["CFG-14-old-config-behind-halting-business"])
-def test_CFG_14_old_config_failure_behind_halting_business_starts_no_retry(
-    _case: int,
-) -> None:
+@_requirement("CFG-14-old-config-behind-halting-business")
+def test_CFG_14_old_config_failure_behind_halting_business_starts_no_retry() -> None:
     config, tx = _old_config_failure()
 
     business = _CallStep(
@@ -483,9 +486,11 @@ def _run_queue(
     retry_business_failures: bool = False,
     transaction_db_path: str | None = None,
     transition_sink=None,
+    after_item=None,
 ):
     options = {
         "worker_id": "worker",
+        "after_item": after_item,
         "retry_business_failures": retry_business_failures,
         "transaction_db_path": transaction_db_path,
         "transition_sink": transition_sink,
@@ -587,8 +592,8 @@ def test_CFG_08_retry_business_failures_still_fails_config_without_retry(
     assert queue.get_item(item.id).status is QueueStatus.FAILED
 
 
-@pytest.mark.parametrize("_case", [0], ids=["CFG-07-custom-provider"])
-def test_CFG_07_custom_provider_receives_retry_false(tmp_path, _case: int) -> None:
+@_requirement("CFG-07-custom-provider")
+def test_CFG_07_custom_provider_receives_retry_false(tmp_path) -> None:
     queue = FakeRemoteQueue(
         [QueueItem(id="custom-job", reference="custom-job", payload={})],
         max_retries=2,
@@ -611,6 +616,38 @@ def test_CFG_07_custom_provider_receives_retry_false(tmp_path, _case: int) -> No
     assert len(fail_calls) == 1
     assert fail_calls[0].retry is False
     assert queue.get_item("custom-job").status is QueueStatus.FAILED
+
+
+# CFG-15: an application ConfigurationError from build_transaction is terminal too.
+@pytest.mark.parametrize("with_db", [False, True], ids=["without-db", "with-db"])
+@pytest.mark.parametrize("runner", ["loop", "worker"], ids=["CFG-15-loop", "CFG-15-worker"])
+def test_CFG_15_config_failure_in_build_is_not_redelivered(
+    tmp_path, runner: str, with_db: bool
+) -> None:
+    queue = _queue(tmp_path)
+    item = QueueItem(reference="job", payload={})
+    queue.add(item)
+    builds: list[str] = []
+
+    def build(claimed):
+        builds.append(claimed.id)
+        raise ConfigurationError("base_url must use https")
+
+    tx_db = str(tmp_path / "transactions.db") if with_db else None
+    summary = _run_queue(
+        runner,
+        queue,
+        build,
+        retry_business_failures=True,
+        transaction_db_path=tx_db,
+    )
+
+    assert builds == [item.id]
+    assert summary.terminal_failed == 1
+    assert summary.retry_scheduled == 0
+    assert queue.get_item(item.id).status is QueueStatus.FAILED
+    if tx_db is not None:
+        assert list_transactions(tx_db) == []
 
 
 # CFG-09: a requeued config failure resumes its transaction after the fix.
@@ -672,8 +709,8 @@ def test_CFG_09_requeued_config_failure_resumes_and_completes(
 
 
 # CFG-10: a config failure round-trips with its outcome and code.
-@pytest.mark.parametrize("_case", [0], ids=["CFG-10-round-trip"])
-def test_CFG_10_config_failure_loads_as_system_exception(tmp_path, _case: int) -> None:
+@_requirement("CFG-10-round-trip")
+def test_CFG_10_config_failure_loads_as_system_exception(tmp_path) -> None:
     step = _config_step()
     tx = Transaction(reference="T1", steps=[step])
     Engine(max_retries=2).run(ProcessContext(transaction=tx))
@@ -700,9 +737,9 @@ def test_CFG_10_config_failure_loads_as_system_exception(tmp_path, _case: int) -
 # CFG-12: another failure in the same delivery keeps its own retry rule.
 
 
-@pytest.mark.parametrize("_case", [0], ids=["CFG-12-checkpoint"])
+@_requirement("CFG-12-checkpoint")
 def test_CFG_12_checkpoint_failure_keeps_its_retry_rule(
-    tmp_path, monkeypatch, _case: int
+    tmp_path, monkeypatch
 ) -> None:
     queue = FakeRemoteQueue(
         [QueueItem(id="checkpoint-job", reference="checkpoint-job", payload={})],
@@ -739,9 +776,15 @@ def test_CFG_12_checkpoint_failure_keeps_its_retry_rule(
     assert fail_calls[0].retry is True
 
 
-@pytest.mark.parametrize("_case", [0], ids=["CFG-12-transition-sink"])
+@pytest.mark.parametrize(
+    "failing_event",
+    [
+        pytest.param(HistoryEvent.STEP_FAILED, id="CFG-12-sink-before-outcome"),
+        pytest.param(HistoryEvent.TRANSACTION_COMPLETED, id="CFG-12-sink-after-outcome"),
+    ],
+)
 def test_CFG_12_transition_sink_failure_keeps_its_retry_rule(
-    tmp_path, _case: int
+    tmp_path, failing_event: HistoryEvent
 ) -> None:
     queue = FakeRemoteQueue(
         [QueueItem(id="sink-job", reference="sink-job", payload={})],
@@ -749,7 +792,7 @@ def test_CFG_12_transition_sink_failure_keeps_its_retry_rule(
     )
 
     def sink(fact) -> None:
-        if fact.event == HistoryEvent.STEP_FAILED.value:
+        if fact.event == failing_event.value:
             raise RuntimeError("injected sink failure")
 
     with pytest.raises(RuntimeError, match="injected sink failure"):
@@ -770,8 +813,42 @@ def test_CFG_12_transition_sink_failure_keeps_its_retry_rule(
     assert fail_calls[0].retry is True
 
 
-@pytest.mark.parametrize("_case", [0], ids=["CFG-12-lease-lost"])
-def test_CFG_12_lost_lease_keeps_its_rule(tmp_path, _case: int) -> None:
+@_requirement("CFG-12-lease-renewal-failed")
+def test_CFG_12_lease_renewal_failure_keeps_its_retry_rule(monkeypatch) -> None:
+    queue = FakeRemoteQueue(
+        [QueueItem(id="renewal-job", reference="renewal-job", payload={})],
+        max_retries=0,
+    )
+    heartbeats = []
+    real_start = runner_module._start_lease_heartbeat
+
+    def capture_heartbeat(*args, **kwargs):
+        heartbeat = real_start(*args, **kwargs)
+        heartbeats.append(heartbeat)
+        return heartbeat
+
+    def fail_renewal(item, transaction, error) -> None:
+        # The config failure is already recorded when the renewal fails.
+        assert transaction.outcome_category is OutcomeCategory.VALIDATION_FAILED
+        heartbeats[0].error = _LeaseRenewalError("injected renewal failure")
+
+    monkeypatch.setattr(runner_module, "_start_lease_heartbeat", capture_heartbeat)
+
+    summary = _run_queue(
+        "loop",
+        queue,
+        lambda _item: Transaction(reference=_item.reference, steps=[_config_step()]),
+        after_item=fail_renewal,
+    )
+
+    assert summary.callback_errors == 0
+    fail_calls = queue.calls_for("fail")
+    assert len(fail_calls) == 1
+    assert fail_calls[0].retry is True
+
+
+@_requirement("CFG-12-lease-lost")
+def test_CFG_12_lost_lease_keeps_its_rule(tmp_path) -> None:
     item = QueueItem(id="lease-job", reference="lease-job", payload={})
     queue = FakeRemoteQueue([item], max_retries=0)
 
@@ -900,8 +977,8 @@ def test_STATE_02_require_state_business_failure(
     assert exc.halts_remaining_steps is False
 
 
-@pytest.mark.parametrize("_case", [0], ids=["STATE-02-halt-given"])
-def test_STATE_02_require_state_business_failure_carries_halt(_case: int) -> None:
+@_requirement("STATE-02-halt-given")
+def test_STATE_02_require_state_business_failure_carries_halt() -> None:
     ctx = ProcessContext(transaction=Transaction(reference="T1"))
 
     with pytest.raises(BusinessException) as exc_info:
@@ -913,8 +990,8 @@ def test_STATE_02_require_state_business_failure_carries_halt(_case: int) -> Non
 
 
 # STATE-03: optional_state rejects a present wrong-typed value as a business failure.
-@pytest.mark.parametrize("_case", [0], ids=["STATE-03-present-wrong-type"])
-def test_STATE_03_optional_state_business_failure(_case: int) -> None:
+@_requirement("STATE-03-present-wrong-type")
+def test_STATE_03_optional_state_business_failure() -> None:
     ctx = ProcessContext(
         transaction=Transaction(reference="T1", state={"timeout": "30"})
     )
@@ -928,10 +1005,8 @@ def test_STATE_03_optional_state_business_failure(_case: int) -> None:
     assert exc.halts_remaining_steps is False
 
 
-@pytest.mark.parametrize("_case", [0], ids=["STATE-03-absent-returns-default"])
-def test_STATE_03_optional_state_business_failure_absent_returns_default(
-    _case: int,
-) -> None:
+@_requirement("STATE-03-absent-returns-default")
+def test_STATE_03_optional_state_business_failure_absent_returns_default() -> None:
     ctx = ProcessContext(transaction=Transaction(reference="T1"))
 
     assert (
@@ -955,8 +1030,8 @@ def test_STATE_02_03_business_failure_returns_present_value(method: str) -> None
     assert _call_state(method, ctx, business_failure=True) == "INV-1"
 
 
-@pytest.mark.parametrize("_case", [0], ids=["STATE-02-key-removed-between-check-and-read"])
-def test_STATE_02_key_removed_between_check_and_read(_case: int) -> None:
+@_requirement("STATE-02-key-removed-between-check-and-read")
+def test_STATE_02_key_removed_between_check_and_read() -> None:
     ctx = ProcessContext(transaction=Transaction(reference="T1"))
     # Assign after construction: Transaction copies its state dict in __post_init__.
     ctx.transaction.state = _DisappearingDict(invoice_id="INV-1")
@@ -968,8 +1043,8 @@ def test_STATE_02_key_removed_between_check_and_read(_case: int) -> None:
 
 
 # STATE-04: a halting business failure skips later pending steps.
-@pytest.mark.parametrize("_case", [0], ids=["STATE-04-halt-skips-later"])
-def test_STATE_04_halt_skips_later_pending_steps(_case: int) -> None:
+@_requirement("STATE-04-halt-skips-later")
+def test_STATE_04_halt_skips_later_pending_steps() -> None:
     halt = _CallStep(
         "halt",
         1,
@@ -1044,8 +1119,8 @@ def test_STATE_06_non_bool_flag_raises_type_error(
 
 
 # STATE-07: a business-classified state failure runs once and records business_failed.
-@pytest.mark.parametrize("_case", [0], ids=["STATE-07-engine-business-once"])
-def test_STATE_07_engine_runs_business_state_failure_once(_case: int) -> None:
+@_requirement("STATE-07-engine-business-once")
+def test_STATE_07_engine_runs_business_state_failure_once() -> None:
     step = _CallStep(
         "state",
         1,
@@ -1080,8 +1155,8 @@ def test_STATE_07_queue_retry_matches_business_option(
 
 
 # STATE-08: every overload and the implementation accept the new arguments.
-@pytest.mark.parametrize("_case", [0], ids=["STATE-08-overloads-accept-new-arguments"])
-def test_STATE_08_overloads_accept_new_arguments(_case: int) -> None:
+@_requirement("STATE-08-overloads-accept-new-arguments")
+def test_STATE_08_overloads_accept_new_arguments() -> None:
     for method in (ProcessContext.require_state, ProcessContext.optional_state):
         overloads = typing.get_overloads(method)
         assert len(overloads) == 2

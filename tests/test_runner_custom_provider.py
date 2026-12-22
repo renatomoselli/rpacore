@@ -10,6 +10,7 @@ import time
 import pytest
 
 import rpacore.runner as runner_module
+from rpacore._lease import _LeaseRenewalError
 from rpacore._queue_checkpoint import _save_local_transaction_fenced
 from rpacore.context import ProcessContext
 from rpacore.credentials import EnvCredentialProvider
@@ -1394,7 +1395,7 @@ def test_LCKP_11_lease_check_ordinary_exception_fails_with_retry(tmp_path, _lckp
     assert queue.call_count("complete") == 0
     assert len(after_items) == 1
     error = after_items[0][2]
-    assert isinstance(error, runner_module._LeaseRenewalError)
+    assert isinstance(error, _LeaseRenewalError)
     assert error.__cause__ is created[0]
     records = list_transactions(str(db_path), readonly=True)
     assert len(records) == 1
@@ -1488,7 +1489,7 @@ def test_LCKP_11_ordinary_error_at_step_started_fails_with_retry(tmp_path, _lckp
     assert queue.call_count("complete") == 0
     assert len(after_items) == 1
     error = after_items[0][2]
-    assert isinstance(error, runner_module._LeaseRenewalError)
+    assert isinstance(error, _LeaseRenewalError)
     assert error.__cause__ is created[0]
     records = list_transactions(str(db_path), readonly=True)
     assert len(records) == 1

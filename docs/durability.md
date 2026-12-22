@@ -518,7 +518,7 @@ Runner failure dispositions:
 | queue claim (`run_queue_worker`) | built-in SQLite lock/busy retries up to three total calls; on exhaustion the worker logs `queue_claim_contended`, treats the poll as empty and keeps running; other errors propagate | propagates |
 | resource scope entry (`run_queue_worker` `resource_scope_factory`) | entered after the claim (heartbeat running) and before transaction build, only when no scope is open; on entry failure the item does not run — it is failed with retry (no transition when its lease is lost), the scope's `__exit__` runs exactly once when `__enter__` returned, the worker stops, and the exception propagates after `on_finish` | propagates |
 | idle wait and due probes (`run_queue_worker`) | per the probe contract in extension-points.md: `next_due_at` when callable, else `has_due_item` when callable (first poll claims without probing), else a claim on every poll; a `has_due_item`-only worker also claims once per `lease_timeout` (30 seconds when the provider exposes none) to reclaim expired leases; a built-in probe that meets a lock, or a rollback journal left by a process that died while writing, counts as due, and the claim that follows recovers the journal; other probe errors propagate | propagates |
-| transaction build | item fails with queue retry unless validation is terminal | propagates |
+| transaction build | item fails with queue retry, or without one for a validation failure or a `ConfigurationError` | propagates |
 | payload/state validation | terminal queue failure without retry | propagates |
 | engine system failure | queue failure with retry | propagates |
 | engine configuration failure (`ConfigurationError`) | terminal queue failure without retry, whatever `retry_business_failures` is | propagates |
@@ -1408,12 +1408,13 @@ custom-provider claim methods remain single-attempt, as described in the
 [Runner Failure Policy](#runner-failure-policy). Other SQLite operational errors
 remain loud and are not retried merely because they came from SQLite.
 
-Deterministic input and wiring failures are terminal queue outcomes. Invalid
-transaction wiring, invalid queue payload/state JSON, and invalid durable data
-are failed after one delivery attempt without queue retry. Initial validation
+Deterministic input, wiring and configuration failures are terminal queue
+outcomes. Invalid transaction wiring, invalid queue payload/state JSON, invalid
+durable data, and a `ConfigurationError` from a step or `build_transaction` are
+failed after one delivery attempt without queue retry. Initial validation
 applies queue payload precedence first, then validates wiring, state, transaction
 metadata, artifact metadata, and step arguments before any transaction database
-write or queue binding. System failures and unexpected processing errors,
+write or queue binding. Other system failures and unexpected processing errors,
 including checkpoint failures, remain retryable unless the failed step was a
 business failure, the data failed validation, or the database shows that the
 save after a finished step did land.
