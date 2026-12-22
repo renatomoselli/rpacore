@@ -3267,9 +3267,11 @@ class TestSinceFilterUtc:
             for key, value in os.environ.items()
             if key not in {"PYTHONWARNINGS", "PYTHONDEVMODE"}
         }
-        repo_root = str(Path(__file__).resolve().parents[1])
+        # The installed-wheel gate runs a copy of this file, so find the package
+        # by import: a path relative to the copy would expose the temp directory.
+        import_root = str(Path(persistence_module.__file__).resolve().parents[1])
         existing = env.get("PYTHONPATH")
-        env["PYTHONPATH"] = repo_root if not existing else repo_root + os.pathsep + existing
+        env["PYTHONPATH"] = import_root if not existing else import_root + os.pathsep + existing
 
         result = subprocess.run(
             [sys.executable, "-c", "import since_caller"],
