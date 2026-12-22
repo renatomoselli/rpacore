@@ -117,7 +117,7 @@ versions they do not support.
 | --- | --- | --- |
 | `BusinessException` | Expected business-rule failure. | Terminal for that step unless user data or code changes. Downstream steps continue unless `halts_remaining_steps=True`. |
 | `SystemException` | Technical failure such as file, network, or service errors. | Retryable by `Engine(max_retries=...)`. |
-| `ConfigurationError` | Missing or mistyped configuration, raised by `ProcessContext.require_config`. A `SystemException` subclass. | Not retryable; the same configuration would fail again. Records `validation_failed` / `not_requested` with the exception's code. An application's own `ConfigurationError` has an empty code unless it gives one. |
+| `ConfigurationError` | Missing or mistyped configuration, raised by `ProcessContext.require_config`. A `SystemException` subclass. | Not retryable; the same configuration would fail again. Raised in a step, it records `validation_failed` / `not_requested` with the exception's code. |
 | `ExecutionValidationError` | Invalid transaction wiring or invalid durable state. | Not retryable; fix code or persisted state. |
 | `DefinitionIdentityError` | Missing, invalid, changed, unidentified, or incompatible automation definition identity. | Not retryable with the current definition; supply the exact compatible identity or start a new transaction. |
 | `TransactionFenceError` | A durable queue checkpoint has a stale claim token or transaction revision. | Not retryable by that worker; stop and reacquire the queue item. |
@@ -129,15 +129,18 @@ Unhandled exceptions from step code are recorded as system failures.
 `rpacore.validation.config`. The Engine starts no further step or retry pass in
 that run and records the transaction as `validation_failed` / `not_requested`
 with that code, so both queue runners fail the item without a queue retry.
-Application code may raise `ConfigurationError` itself; it keeps its own
-message and the code it gives, or an empty code when it gives none.
+Application code may raise `ConfigurationError` itself, in a step or in
+`build_transaction`; it keeps its own message and the code it gives, or an empty
+code when it gives none. One raised in `build_transaction` also fails the item
+without a queue retry, but records no transaction outcome, because the Engine
+has not run.
+
 `ProcessContext.require_state` accepts `business_failure=True` to classify a
 missing or mistyped state value as a `BusinessException`; `optional_state`
 classifies a present value of the wrong type the same way. Both accept
 `halts_remaining_steps=True` to skip later steps. Without the halt, later steps
-still run after a business failure.
-`halts_remaining_steps=True` requires `business_failure=True`, and both
-arguments must be booleans.
+still run after a business failure. `halts_remaining_steps=True` requires
+`business_failure=True`, and both arguments must be booleans.
 
 Both `BusinessException` and `SystemException` carry two plain attributes —
 not constructor parameters — that the Engine records from the exception the
@@ -177,9 +180,13 @@ causes. The Engine records its terminal transaction outcome separately from
 `Status`: success is `successful`/`not_applicable`, a terminal business or
 validation result is `not_requested`, and a system failure after the Engine's
 configured retry budget is `retry_exhausted`. Interrupted and legacy/incomplete
-records remain explicit rather than guessed. Validation failures receive their
-in-memory outcome before they are re-raised, but strict persistence still does
-not create a transaction row for invalid wiring or durable data.
+records remain explicit rather than guessed.
+
+`validation_failed` covers two cases. A `ConfigurationError` raised by a step is
+recorded and persisted like any other failed run. Invalid step wiring raises
+`ExecutionValidationError` before any step runs: the transaction receives its
+outcome in memory before the error is re-raised. Strict persistence creates no
+transaction row for invalid wiring or durable data.
 
 Terminal failure selection uses only the latest exception on each step still
 `FAILED`. Recovered or skipped steps retain diagnostic exceptions but do not
