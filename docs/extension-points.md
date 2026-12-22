@@ -259,10 +259,12 @@ queue. The sink must not change the transaction: treat each fact as a
 read-only snapshot to forward, not as a handle for steering the run.
 
 The sink callable owns its errors. In `Engine.run` and `execute_transaction`,
-a raising sink propagates its exception — fatal signals (`MemoryError`,
-`KeyboardInterrupt`, `SystemExit`) keep their existing rules — as documented
-in the [Execution transition sink](api.md#execution-transition-sink)
-section. In both queue runners, a raising sink whose exception is an
+a raising sink propagates its exception, as documented in the
+[Execution transition sink](api.md#execution-transition-sink) section:
+`execute_transaction` does not let a resource scope suppress it, and
+`MemoryError`, `KeyboardInterrupt` and `SystemExit` follow the one
+fatal-signal policy shared by every runner. In both queue runners, a raising
+sink whose exception is an
 `Exception` other than `MemoryError` fails the item for retry (with no
 queue transition when the lease is lost), stops the worker, and raises the
 sink's exception — for `run_queue_worker` the factory scope's `__exit__`

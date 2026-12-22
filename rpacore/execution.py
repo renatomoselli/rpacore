@@ -49,12 +49,16 @@ def execute_transaction(
 
     Pass ``transaction_db_path`` for the common SQLite checkpoint path, or pass
     ``checkpoint`` for custom persistence. Supplying both is rejected so the
-    persistence boundary stays explicit. A resource scope may suppress execution
-    exceptions by returning a truthy value from ``__exit__``; in that case the
-    transaction status still records the engine outcome. A ``transition_sink``
-    exception that is not a fatal signal (``MemoryError``, ``KeyboardInterrupt``
-    or ``SystemExit``) is never suppressed: it is raised to the caller even
-    when ``__exit__`` returns a truthy value.
+    persistence boundary stays explicit.
+
+    A ``resource_scope`` may suppress ordinary execution exceptions by
+    returning a truthy value from ``__exit__``; in that case the transaction
+    status still records the engine outcome. It cannot suppress a fatal signal
+    (``MemoryError``, ``KeyboardInterrupt`` or ``SystemExit``), and it cannot
+    suppress a ``transition_sink`` exception either: both are raised to the
+    caller even when ``__exit__`` returns a truthy value. If cleanup raises
+    while a fatal signal is active, the signal stays primary and the cleanup
+    failure is added to it as a note.
     """
     if checkpoint is not None and transaction_db_path is not None:
         raise ValueError("checkpoint and transaction_db_path are mutually exclusive")

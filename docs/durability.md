@@ -181,6 +181,9 @@ One-off transaction lifecycle:
 - a custom context manager that returns truthy from `__exit__` may suppress an
   execution exception; the transaction status and history still record the
   engine outcome
+- `MemoryError`, `KeyboardInterrupt`, and `SystemExit` cannot be suppressed by
+  `resource_scope`; cleanup still runs, and a cleanup failure is added to the
+  signal as an exception note before it propagates
 
 When `run_queue_loop()` is configured with `transaction_db_path`, queue items
 also retain a durable `transaction_id` binding. The single SQLite commit that
@@ -494,9 +497,10 @@ apply only once a run has begun.
 
 For this lifecycle policy, fatal process signals are `MemoryError`,
 `KeyboardInterrupt`, and `SystemExit`. They always propagate and cannot be
-suppressed by `resource_scope`. Cleanup still runs. If cleanup raises while a
-fatal signal is active, the fatal signal remains primary and the cleanup
-failure is visible in its exception notes.
+suppressed by `resource_scope`, in `execute_transaction` as in both queue
+runners. Cleanup still runs. If cleanup raises while a fatal signal is active,
+the fatal signal remains primary and the cleanup failure is visible in its
+exception notes.
 
 Runner failure dispositions:
 

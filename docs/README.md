@@ -47,7 +47,8 @@ Start here:
 - [Migrating from v0.3 to v0.4](v0.4-migration.md): queue schema and record
   versions, queue retry timing, and scaffold and configuration changes.
 - [Migrating from v0.4 to v0.5](v0.5-migration.md): read-only inspection
-  defaults, explicit transaction database migration, and naive `since` errors.
+  defaults, explicit transaction database migration, naive `since` errors, and
+  fatal signals passing through resource scopes.
 - [Runtime Dependency Decisions](runtime-dependencies.md): runtime, optional,
   and development dependency posture.
 - [Non-Goals](non-goals.md): deferred features and rejected runtime behavior.
