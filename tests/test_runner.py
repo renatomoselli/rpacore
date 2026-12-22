@@ -283,7 +283,7 @@ def _run(
     items: list[QueueItem],
     step_cls: type[Step] = _SuccessStep,
     *,
-    build_raises: Exception | None = None,
+    build_raises: BaseException | None = None,
     after_item=None,
     stop_event: threading.Event | None = None,
     retry_business_failures: bool = False,
