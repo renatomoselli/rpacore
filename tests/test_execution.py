@@ -28,7 +28,12 @@ from rpacore import (
 )
 from rpacore._kernel import _TransitionSinkError
 from rpacore.queue import QueueItem
-from tests.cleanup_helpers import TEXT_ERROR_TYPES, UnreadableCleanup, cleanup_notes
+from tests.cleanup_helpers import (
+    TEXT_ERROR_TYPES,
+    NotFatalText,
+    UnreadableCleanup,
+    cleanup_notes,
+)
 from tests.sink_helpers import OldSignatureEngine
 from tests.sink_helpers import assert_no_sink_wrapper as _assert_no_sink_wrapper
 from tests.worker_helpers import (
@@ -833,6 +838,137 @@ class TestExecuteTransactionFatalSignals:
             else []
         )
         assert getattr(raised, "__notes__", []) == expected_notes
+
+
+class TestExecuteTransactionOrdinaryExceptions:
+    @pytest.mark.parametrize(
+        "active_type",
+        [
+            pytest.param(
+                active_type, id=f"FSIG-08-{active_type.__name__}-returns-true"
+            )
+            for active_type in (RuntimeError, NotFatalText)
+        ],
+    )
+    def test_truthy_scope_returns_normally_for_non_fatal_error(
+        self, active_type: type[BaseException]
+    ) -> None:
+        active = active_type("active")
+        scope = _RecordingScope(result=True)
+
+        assert _run_raising(active, "checkpoint", scope) is None
+
+        assert len(scope.seen) == 1
+        assert scope.seen[0][:2] == (type(active), active)
+
+    @pytest.mark.parametrize(
+        ("active_type", "cleanup_type"),
+        [
+            pytest.param(
+                active_type,
+                cleanup_type,
+                id=f"FSIG-09-{active_type.__name__}-{cleanup_type.__name__}-cleanup",
+            )
+            for active_type in (RuntimeError, NotFatalText)
+            for cleanup_type in (RuntimeError, KeyboardInterrupt)
+        ],
+    )
+    def test_cleanup_error_wins_with_active_as_cause(
+        self, active_type: type[BaseException], cleanup_type: type[BaseException]
+    ) -> None:
+        active = active_type("active")
+        cleanup = cleanup_type("cleanup")
+        scope = _RecordingScope(cleanup=cleanup)
+
+        with pytest.raises(cleanup_type) as excinfo:
+            _run_raising(active, "checkpoint", scope)
+
+        raised = excinfo.value
+        assert raised is cleanup
+        assert raised.__cause__ is active
+        assert raised.__cause__ is not raised
+
+    @pytest.mark.parametrize(
+        "case",
+        [pytest.param("equal-not-identical", id="FSIG-09-RuntimeError-equal-not-identical")],
+    )
+    def test_equal_but_distinct_cleanup_error_keeps_active_as_cause(
+        self, case: str
+    ) -> None:
+        active = RuntimeError("same text")
+        cleanup = RuntimeError("same text")
+        assert cleanup is not active
+        scope = _RecordingScope(cleanup=cleanup)
+
+        with pytest.raises(RuntimeError) as excinfo:
+            _run_raising(active, "checkpoint", scope)
+
+        raised = excinfo.value
+        assert raised is cleanup
+        assert raised.__cause__ is active
+        assert raised.__cause__ is not raised
+
+    @pytest.mark.parametrize(
+        "cleanup_type",
+        [
+            pytest.param(t, id=f"FSIG-09-sink-{t.__name__}-cleanup")
+            for t in (RuntimeError, KeyboardInterrupt)
+        ],
+    )
+    def test_sink_error_with_failing_exit_keeps_sink_as_cause(
+        self, cleanup_type: type[BaseException]
+    ) -> None:
+        boom = RuntimeError("sink failed")
+        cleanup = cleanup_type("scope cleanup failed")
+        scope = _RecordingScope(cleanup=cleanup)
+
+        with pytest.raises(cleanup_type) as excinfo:
+            _run_raising(boom, "sink", scope)
+
+        raised = excinfo.value
+        assert raised is cleanup
+        assert raised.__cause__ is boom
+        assert raised.__cause__ is not raised
+
+    @pytest.mark.parametrize(
+        "active_type",
+        [
+            pytest.param(active_type, id=f"FSIG-10-{active_type.__name__}-reraises")
+            for active_type in (RuntimeError, NotFatalText)
+        ],
+    )
+    def test_scope_reraising_active_error_keeps_cause(
+        self, active_type: type[BaseException]
+    ) -> None:
+        active = active_type("active")
+        cause = ValueError("inner cause")
+        active.__cause__ = cause
+        scope = _BehaviorScope("reraises")
+
+        with pytest.raises(active_type) as excinfo:
+            _run_raising(active, "checkpoint", scope)
+
+        raised = excinfo.value
+        assert raised is active
+        assert raised.__cause__ is cause
+        assert raised.__cause__ is not raised
+
+    @pytest.mark.parametrize(
+        "case", [pytest.param("reraises", id="FSIG-10-sink-reraises")]
+    )
+    def test_sink_error_reraised_by_scope_keeps_cause(self, case: str) -> None:
+        boom = RuntimeError("sink failed")
+        cause = ValueError("inner cause")
+        boom.__cause__ = cause
+        scope = _BehaviorScope("reraises")
+
+        with pytest.raises(RuntimeError) as excinfo:
+            _run_raising(boom, "sink", scope)
+
+        raised = excinfo.value
+        assert raised is boom
+        assert raised.__cause__ is cause
+        assert raised.__cause__ is not raised
 
 
 class TestExecuteTransactionSink:

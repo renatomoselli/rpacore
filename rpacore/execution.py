@@ -119,6 +119,8 @@ def execute_transaction(
         try:
             suppress = resource_scope.__exit__(*exc_info)
         except BaseException as cleanup_exc:
+            if cleanup_exc is exc:
+                raise
             raise cleanup_exc from exc
         if not suppress:
             raise
