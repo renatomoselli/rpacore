@@ -152,7 +152,7 @@ def _with_location_advisory(
         on_network = network_probe(
             validate_durable_sqlite_path(db_path, field="db_path")
         )
-    except Exception:
+    except Exception:  # noqa: BLE001 - a location that cannot be determined never fails doctor
         # A location that cannot be determined must never fail doctor.
         return checks
     if not on_network:
@@ -173,11 +173,11 @@ def _discover_manifest() -> tuple[ProjectManifest | None, list[DoctorCheck]]:
         candidate = find_project_manifest()
     except FileNotFoundError:
         return None, [DoctorCheck("project.manifest", NOT_APPLICABLE, "No project manifest found")]
-    except Exception as exc:
+    except Exception as exc:  # noqa: BLE001 - reported as the project.manifest input failure
         return None, [input_failure("project.manifest", "Project manifest", exc)]
     try:
         manifest = load_project_manifest(candidate)
-    except Exception as exc:
+    except Exception as exc:  # noqa: BLE001 - reported as the project.manifest input failure
         return None, [input_failure("project.manifest", "Project manifest", exc)]
     return manifest, [DoctorCheck("project.manifest", PASS, "Project manifest is valid")]
 
@@ -211,7 +211,7 @@ def _database_checks(
             )
             return checks
         return _failed_database_checks(prefix, f"{label} database is unavailable")
-    except Exception:
+    except Exception:  # noqa: BLE001 - reported as the database unavailable failure
         return _failed_database_checks(prefix, f"{label} database is unavailable")
     if header_journal_mode == "not_sqlite":
         return _failed_database_checks(prefix, f"{label} database is not an SQLite database")
@@ -219,7 +219,7 @@ def _database_checks(
         return _wal_database_checks(prefix, label)
     try:
         connection = connect_sqlite(db_path, field=f"doctor.{component}_db_path", readonly=True)
-    except Exception:
+    except Exception:  # noqa: BLE001 - reported as the database unavailable failure
         return _failed_database_checks(prefix, f"{label} database is unavailable")
     try:
         try:
@@ -230,7 +230,7 @@ def _database_checks(
                 supported_version=supported_version,
                 label=label.lower(),
             )
-        except Exception:
+        except Exception:  # noqa: BLE001 - reported as the schema incompatible failure
             return _failed_database_checks(prefix, f"{label} database schema is incompatible")
         try:
             structurally_incomplete = missing_schema_objects(connection, component)
@@ -339,7 +339,7 @@ def _queue_health_check(db_path: str) -> DoctorCheck:
         connection = connect_sqlite(db_path, field="doctor.queue_db_path", readonly=True)
     except FileNotFoundError:
         return DoctorCheck("queue.health", NOT_APPLICABLE, "Queue database is absent and unchecked")
-    except Exception:
+    except Exception:  # noqa: BLE001 - reported as queue.health not applicable
         return DoctorCheck("queue.health", NOT_APPLICABLE, "Queue database is unavailable")
     try:
         try:
@@ -366,7 +366,7 @@ def _queue_health_check(db_path: str) -> DoctorCheck:
                 ).fetchone()[0]
             )
             oldest = connection.execute("SELECT MIN(created_at) FROM queue_items").fetchone()[0]
-        except Exception:
+        except Exception:  # noqa: BLE001 - reported as queue.health not applicable
             return DoctorCheck("queue.health", NOT_APPLICABLE, "Queue health requires a current readable schema")
     finally:
         connection.close()

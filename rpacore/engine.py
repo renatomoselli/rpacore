@@ -185,7 +185,7 @@ class Engine:
                 self._checkpoint(transaction, checkpoint)
             except MemoryError:
                 raise
-            except Exception:
+            except Exception:  # noqa: BLE001 - the original failure stays primary; the checkpoint error is not raised over it
                 pass
             raise
 
@@ -341,7 +341,7 @@ class Engine:
                 )
                 self._checkpoint(transaction, checkpoint)
                 raise
-            except Exception as exc:
+            except Exception as exc:  # noqa: BLE001 - wrapped into a SystemException with the original as its cause
                 wrapped = SystemException(
                     _unexpected_failure_message(exc),
                     action=step.name,

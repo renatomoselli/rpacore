@@ -114,7 +114,7 @@ def _inspect_queue(args: argparse.Namespace) -> int:
             lines=lines,
         )
         return SUCCESS
-    except Exception as exc:
+    except Exception as exc:  # noqa: BLE001 - printed by type; EXECUTION_ERROR follows
         _print_error(
             f"Could not inspect queue storage ({type(exc).__name__}); check file "
             "readability/locks, current schemas, rollback journal, record data, "
@@ -130,7 +130,7 @@ def _queue_stats_command(args: argparse.Namespace) -> int:
         return EXECUTION_ERROR
     try:
         stats = query_queue_stats(db_path)
-    except Exception as exc:
+    except Exception as exc:  # noqa: BLE001 - printed by type; EXECUTION_ERROR follows
         _print_error(
             f"Could not read queue statistics ({type(exc).__name__}); check file "
             "readability/locks, current schemas, rollback journal, and stored records"
@@ -141,7 +141,7 @@ def _queue_stats_command(args: argparse.Namespace) -> int:
     lines = _stats_lines(stats)
     try:
         _write_output(as_json=args.json, envelope=envelope, lines=lines)
-    except Exception:
+    except Exception:  # noqa: BLE001 - printed as an output failure; EXECUTION_ERROR follows
         _print_error("Could not write queue statistics output")
         return EXECUTION_ERROR
     return SUCCESS
@@ -252,7 +252,7 @@ def _select_queue_storage(
     """
     try:
         db_path = _queue_db_path(args)
-    except Exception as exc:
+    except Exception as exc:  # noqa: BLE001 - printed as a selection error; EXECUTION_ERROR follows
         cause = input_error_details(exc)["cause"]
         _print_error(
             f"Could not select queue storage ({cause}); check --db, --config, "

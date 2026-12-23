@@ -52,7 +52,7 @@ def _inspect_transactions(args: argparse.Namespace) -> int:
             return USAGE_ERROR
     try:
         db_path = _transaction_db_path(args.db_path)
-    except Exception as exc:
+    except Exception as exc:  # noqa: BLE001 - printed; EXECUTION_ERROR follows
         _print_error(str(exc))
         return EXECUTION_ERROR
     try:
@@ -118,7 +118,7 @@ def _inspect_transactions(args: argparse.Namespace) -> int:
     except TypeError as exc:
         _print_error(str(exc))
         return EXECUTION_ERROR
-    except Exception as exc:
+    except Exception as exc:  # noqa: BLE001 - printed; EXECUTION_ERROR follows
         _print_error(f"Could not inspect transactions in {db_path}: {exc}")
         return EXECUTION_ERROR
 

@@ -58,7 +58,7 @@ def _call_must_succeed(
         return call()
     except MemoryError:
         raise
-    except Exception as exc:
+    except Exception as exc:  # noqa: BLE001 - turned into a reported _Violation
         raise _Violation(f"{description} raised {_describe_error(exc)}") from None
 
 
@@ -850,7 +850,7 @@ def check_queue_provider(
             entry = f"{exc.label or case.label}: {exc.detail}"
         except MemoryError:
             raise
-        except Exception as exc:
+        except Exception as exc:  # noqa: BLE001 - turned into a reported violation entry
             obligation = case.obligation
             entry = f"{case.label}: unexpected {_describe_error(exc)}"
         else:

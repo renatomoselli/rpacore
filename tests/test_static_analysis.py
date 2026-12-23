@@ -232,3 +232,94 @@ def test_type_06_installed_wheel_ignores_the_repo_mypy_config(
     mypy = next(c for c in calls if c[1:4] == ["-m", "mypy", "--no-incremental"])
     assert mypy[4] == "--config-file="
     assert mypy[-1] == "typing_consumer.py"
+
+
+def _project_settings() -> dict:
+    with (REPO_ROOT / "pyproject.toml").open("rb") as handle:
+        return tomllib.load(handle)
+
+
+def _ruff(cwd: Path, *args: str) -> subprocess.CompletedProcess[str]:
+    return subprocess.run(
+        [sys.executable, "-m", "ruff", "check", "--no-cache", *args],
+        cwd=cwd,
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+
+
+@pytest.mark.parametrize("_case", [0], ids=["LINT-01-rule-selection"])
+def test_lint_01_selects_exactly_the_defect_rules(_case: int) -> None:
+    lint = _project_settings()["tool"]["ruff"]["lint"]
+
+    assert lint["select"] == ["B", "BLE001", "DTZ", "E7", "F", "PGH", "PLE", "RUF100"]
+    assert lint["ignore"] == ["B009"]
+
+
+@pytest.mark.parametrize("_case", [0], ids=["LINT-02-clean"])
+def test_lint_02_ruff_reports_nothing(_case: int) -> None:
+    result = _ruff(REPO_ROOT, "rpacore")
+
+    assert result.returncode == 0, result.stdout + result.stderr
+
+
+LINT_03_CASES = {
+    # case: (source, expected rule, or None when it must pass)
+    "broad-handler": ("try:\n    pass\nexcept Exception:\n    pass\n", "BLE001"),
+    "bare-except": ("try:\n    pass\nexcept:\n    pass\n", "E722"),
+    "naive-now": ("from datetime import datetime\n\ndatetime.now()\n", "DTZ005"),
+    "loop-closure": (
+        "funcs = []\nfor i in range(2):\n    funcs.append(lambda: i)\n",
+        "B023",
+    ),
+    "ignore-without-code": ('value: int = "text"  # type: ignore\n', "PGH003"),
+    "unused-ignore": ("value = 1  # noqa: F841\nprint(value)\n", "RUF100"),
+    "logs-traceback": (
+        'import logging\n\nlog = logging.getLogger(__name__)\ntry:\n    pass\n'
+        'except Exception:\n    log.exception("failed")\n',
+        None,
+    ),
+}
+
+
+@pytest.mark.parametrize(
+    "case",
+    list(LINT_03_CASES),
+    ids=[f"LINT-03-{case}" for case in LINT_03_CASES],
+)
+def test_lint_03_refuses_a_planted_defect(tmp_path: Path, case: str) -> None:
+    source, code = LINT_03_CASES[case]
+    project = _plant(tmp_path, source)
+
+    result = _ruff(project, "rpacore")
+
+    if code is None:
+        assert result.returncode == 0, result.stdout
+    else:
+        assert result.returncode != 0, result.stdout
+        assert code in result.stdout
+
+
+@pytest.mark.parametrize("_case", [0], ids=["LINT-04-noqa-reasons"])
+def test_lint_04_every_noqa_names_its_rule_and_reason(_case: int) -> None:
+    pattern = re.compile(r"# noqa: [A-Z]+\d+(?:, ?[A-Z]+\d+)* - \S")
+    directives = [
+        line
+        for path in (REPO_ROOT / "rpacore").rglob("*.py")
+        for line in path.read_text(encoding="utf-8").splitlines()
+        if "# noqa" in line
+    ]
+
+    assert directives
+    for line in directives:
+        assert pattern.search(line), line
+
+
+@pytest.mark.parametrize("_case", [0], ids=["LINT-05-ruff-pin"])
+def test_lint_05_dev_extra_pins_one_ruff_version(_case: int) -> None:
+    dev = _project_settings()["project"]["optional-dependencies"]["dev"]
+    ruff = [entry for entry in dev if entry.startswith("ruff")]
+
+    assert len(ruff) == 1
+    assert re.fullmatch(r"ruff==\d+\.\d+\.\d+", ruff[0]), ruff[0]

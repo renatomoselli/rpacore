@@ -95,7 +95,7 @@ class _EventFormatter(logging.Formatter):
     ) -> str:
         try:
             return super().formatException(ei)
-        except Exception:
+        except Exception:  # noqa: BLE001 - an unformattable traceback becomes a placeholder; the event is kept
             return "<traceback formatting failed>"
 
 

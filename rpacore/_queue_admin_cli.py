@@ -35,7 +35,7 @@ def _administer_queue(args: argparse.Namespace) -> int:
         }, sort_keys=True, separators=(",", ":")) if args.json else (
             f"Administrative {args.queue_command} applied for queue item {args.item_id!r}"
         )
-    except Exception:
+    except Exception:  # noqa: BLE001 - printed; no storage was accessed and EXECUTION_ERROR follows
         _print_error("Could not prepare queue override acknowledgement; no storage was accessed")
         return EXECUTION_ERROR
 
@@ -60,7 +60,7 @@ def _administer_queue(args: argparse.Namespace) -> int:
     except KeyError:
         _print_error("Queue item not found; storage initialization may already have changed the database")
         return EXECUTION_ERROR
-    except Exception as exc:
+    except Exception as exc:  # noqa: BLE001 - printed by type; EXECUTION_ERROR follows
         _print_error(
             f"Could not apply queue override ({type(exc).__name__}); check storage "
             "access/locks, compatible schemas and journal mode; storage initialization "
@@ -70,7 +70,7 @@ def _administer_queue(args: argparse.Namespace) -> int:
 
     try:
         print(output, flush=True)
-    except Exception:
+    except Exception:  # noqa: BLE001 - the applied override is reported as unwritable, not undone
         _print_error(
             "Queue override applied but acknowledgement could not be written; "
             "inspect state and list_admin_events() through Python before retrying"

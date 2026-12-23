@@ -61,6 +61,6 @@ def _exit_scope_for_fatal(
     """
     try:
         scope.__exit__(type(signal), signal, signal.__traceback__)
-    except BaseException as cleanup_error:
+    except BaseException as cleanup_error:  # noqa: BLE001 - a cleanup failure is a note on the main signal, which stays primary
         if cleanup_error is not signal:
             _add_cleanup_failure_note(signal, "resource_scope", cleanup_error)

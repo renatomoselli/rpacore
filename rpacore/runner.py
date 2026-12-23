@@ -335,7 +335,7 @@ def run_queue_loop(
                     resource_scope.__exit__(*_sink_exc_info(deferred_sink))
                 except _FATAL_SIGNALS as cleanup_error:
                     raise cleanup_error from deferred_sink
-                except Exception as cleanup_error:
+                except Exception as cleanup_error:  # noqa: BLE001 - noted on the deferred sink error, which stays primary
                     if cleanup_error is not deferred_sink:
                         _add_cleanup_failure_note(
                             deferred_sink, "resource_scope", cleanup_error
@@ -549,7 +549,7 @@ def _settle_scope_entry_failure(
         return
     except _FATAL_SIGNALS:
         raise
-    except Exception:
+    except Exception:  # noqa: BLE001 - the lease is not known lost; the fail transition decides
         pass  # The lease is not known to be lost; the fail transition decides.
     try:
         _, disposition = _fail_claimed_item(
@@ -571,7 +571,7 @@ def _settle_scope_entry_failure(
         )
     except _FATAL_SIGNALS:
         raise
-    except Exception as transition_error:
+    except Exception as transition_error:  # noqa: BLE001 - noted on the original error, which stays primary
         if transition_error is not error:
             _add_cleanup_failure_note(error, "queue.fail", transition_error)
     else:
@@ -838,7 +838,7 @@ def _run_claimed_item_with_context(
             lease_lost = True
         except _FATAL_SIGNALS:
             raise
-        except Exception as exc:
+        except Exception as exc:  # noqa: BLE001 - kept as the outcome error and reported
             if error is None:
                 error = exc
             if outcome_error is None:
@@ -880,7 +880,7 @@ def _run_claimed_item_with_context(
             lease_lost = True
         except _FATAL_SIGNALS:
             raise
-        except Exception as exc:
+        except Exception as exc:  # noqa: BLE001 - kept as the outcome error and reported
             if error is None:
                 error = exc
             if outcome_error is None:
@@ -1294,7 +1294,7 @@ def _renew_lease_with_retries(
             )
         except MemoryError as exc:
             return exc
-        except Exception as exc:
+        except Exception as exc:  # noqa: BLE001 - returned to the caller as the renewal failure
             return exc
     return None
 
@@ -1332,7 +1332,7 @@ def _complete_queue_item_with_retries(
             )
         except MemoryError:
             raise
-        except Exception as exc:
+        except Exception as exc:  # noqa: BLE001 - returned as the completion failure
             return exc
     return None
 
@@ -1381,7 +1381,7 @@ def _fail_queue_item_with_retries(
             )
         except MemoryError:
             raise
-        except Exception as exc:
+        except Exception as exc:  # noqa: BLE001 - returned as the fail-transition failure
             return None, exc
     return None, RuntimeError("Queue fail transition exhausted without a result")
 
@@ -1831,7 +1831,7 @@ def _checkpoint_failure_allows_queue_retry(transaction: Transaction, *, db_path:
     """Return False only when the current durable snapshot proves retry is unsafe."""
     try:
         durable = load_transaction(transaction.id, db_path, readonly=False)
-    except Exception:
+    except Exception:  # noqa: BLE001 - falls back to the in-memory retry guard
         return _in_memory_checkpoint_failure_allows_queue_retry(transaction)
 
     # A failed checkpoint did not publish the in-memory change that triggered
@@ -1926,6 +1926,6 @@ def _save_queue_transaction_with_retries(
             )
         except MemoryError:
             raise
-        except Exception as exc:
+        except Exception as exc:  # noqa: BLE001 - returned as the fenced-save failure
             return None, exc
     raise RuntimeError("Fenced transaction save exhausted without a result")

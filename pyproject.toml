@@ -71,6 +71,6 @@ ignore_missing_imports = true
 
 [tool.ruff.lint]
 # Defect rules only. Each noqa in rpacore/ names its rule and gives a reason.
-select = ["B", "DTZ", "E7", "F", "PGH", "PLE", "RUF100"]
+select = ["B", "BLE001", "DTZ", "E7", "F", "PGH", "PLE", "RUF100"]
 # B009 rejects getattr(provider, "name"), the call for optional provider methods.
 ignore = ["B009"]

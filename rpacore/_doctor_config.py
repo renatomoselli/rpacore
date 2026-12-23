@@ -143,11 +143,11 @@ def discover_config(
             return None, [DoctorCheck("project.config", NOT_APPLICABLE, "No configuration file selected")]
         # The manifest's config.toml is absent: overrides apply to the defaults.
         require_file = False
-    except Exception as exc:
+    except Exception as exc:  # noqa: BLE001 - reported as the project.config input failure
         return None, [input_failure("project.config", "Configuration file", exc)]
     try:
         loaded = _load_config(candidate, require_file=require_file, environ=environ)
-    except Exception as exc:
+    except Exception as exc:  # noqa: BLE001 - reported as the project.config failure
         return None, [_config_failure(exc)]
     config, source, overrides = loaded.config, loaded.source, loaded.overrides
     queue = config.get("queue")

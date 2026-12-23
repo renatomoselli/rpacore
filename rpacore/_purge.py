@@ -909,7 +909,7 @@ def _operator_text(operator: str | None) -> str:
         return operator.strip()
     try:
         return getpass.getuser()
-    except Exception:
+    except Exception:  # noqa: BLE001 - a missing user name only empties the operator field
         return ""
 
 
@@ -986,11 +986,11 @@ def _vacuum_database(path: Path) -> tuple[bool, str | None, int | None]:
         conn = connect_sqlite(str(path), field="db_path")
         conn.execute("VACUUM")
         return True, None, _free_bytes(conn)
-    except Exception as error:  # a failed VACUUM is reported, never re-raised
+    except Exception as error:  # noqa: BLE001 - a failed VACUUM is reported, never re-raised
         return False, type(error).__name__, None
     finally:
         if conn is not None:
             try:
                 conn.close()
-            except Exception:
+            except Exception:  # noqa: BLE001 - closing in a finally must not hide the purge result
                 pass

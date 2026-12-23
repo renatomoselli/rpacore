@@ -96,7 +96,7 @@ _UNKNOWN_NAME = "<unknown>"
 def _class_name_part(cls: type[BaseException], attribute: str) -> str:
     try:
         value = getattr(cls, attribute)
-    except Exception:
+    except Exception:  # noqa: BLE001 - describing a failure must never prevent it from being recorded
         return _UNKNOWN_NAME
     return value if isinstance(value, str) else _UNKNOWN_NAME
 
@@ -116,7 +116,7 @@ def _exception_text(exc: BaseException) -> str:
     """Return str(exc), or CPython's traceback placeholder when it raises."""
     try:
         return str(exc)
-    except Exception:
+    except Exception:  # noqa: BLE001 - returns the traceback placeholder instead of hiding the failure
         return "<exception str() failed>"
 
 
@@ -133,7 +133,7 @@ def _next_in_chain(exc: BaseException) -> BaseException | None:
         if cause is not None or exc.__suppress_context__:
             return cause
         return exc.__context__
-    except Exception:
+    except Exception:  # noqa: BLE001 - an unreadable cause chain yields None; the failure is still reported
         return None
 
 
