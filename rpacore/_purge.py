@@ -18,6 +18,7 @@ import getpass
 import json
 import os
 import sqlite3
+import time
 from collections.abc import Callable, Iterable, Iterator, Mapping, Sequence
 from contextlib import closing, contextmanager
 from dataclasses import dataclass
@@ -67,6 +68,12 @@ _BATCH_SIZE = 31
 # references and deletes 31 held the write lock under 40 ms.
 _TRANSACTION_SCAN_LIMIT = 500
 _BATCH_PAUSE_SECONDS = 0.1
+# A batch on a slow disk can hold the write lock for longer than the minimum
+# pause, and a waiter that retries every 100 ms could miss one short pause after
+# another until its busy timeout. The pause follows the hold instead, capped so a
+# computer that slept during a batch does not pause for hours.
+_BATCH_PAUSE_MAX_SECONDS = 1.0
+_monotonic = time.monotonic
 _clock: _Clock = _SYSTEM_CLOCK
 
 _TRANSACTION_RECORD = "main.transaction_purges"
@@ -614,15 +621,19 @@ class _PurgeRecords:
 def _run_batches(conn: sqlite3.Connection, run_batch: Callable[[], bool]) -> None:
     """Run one write transaction per batch until a batch reports nothing left.
 
-    Between batches no transaction is open, and the pause lets a waiting
-    worker take the write lock well inside its busy timeout.
+    Between batches no transaction is open, and the pause is as long as the
+    batch held the write lock - at least ``_BATCH_PAUSE_SECONDS``, at most
+    ``_BATCH_PAUSE_MAX_SECONDS`` - so a waiting worker takes the lock well
+    inside its busy timeout even on a slow disk.
     """
     while True:
         with _write_transaction(conn):
+            started = _monotonic()
             more = run_batch()
+        held = _monotonic() - started
         if not more:
             return
-        _clock.sleep(_BATCH_PAUSE_SECONDS)
+        _clock.sleep(min(max(_BATCH_PAUSE_SECONDS, held), _BATCH_PAUSE_MAX_SECONDS))
 
 
 @contextmanager

@@ -6,6 +6,7 @@ import json
 import sqlite3
 import threading
 import time
+from contextlib import contextmanager
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
@@ -982,6 +983,48 @@ def _seed_finished_items(
     return [item.id for item in items]
 
 
+class _FixedStep:
+    """A monotonic clock that advances by a fixed amount on every read."""
+
+    def __init__(self, step: float) -> None:
+        self._step = step
+        self._now = 0.0
+
+    def __call__(self) -> float:
+        value = self._now
+        self._now += self._step
+        return value
+
+
+@pytest.mark.parametrize(
+    ("held", "pause"),
+    [(0.01, 0.1), (0.4, 0.4), (5.0, 1.0)],
+    ids=[
+        "LOCK-01-queue-held-10ms",
+        "LOCK-01-queue-held-400ms",
+        "LOCK-01-queue-held-5s",
+    ],
+)
+def test_lock_01_queue_pause_follows_batch_hold(
+    tmp_path, monkeypatch, held, pause
+):
+    cutoff = NOW - timedelta(days=30)
+    queue = _queue(tmp_path, NOW)
+    _seed_finished_items(
+        queue,
+        purge_module._BATCH_SIZE + 1,
+        first_finished=NOW - timedelta(days=100),
+    )
+    clock = _RecordingClock(NOW)
+    monkeypatch.setattr(purge_module, "_clock", clock)
+    monkeypatch.setattr(purge_module, "_monotonic", _FixedStep(held))
+
+    purge_queue_items(queue.db_path, finished_before=cutoff, reason="retention")
+
+    # The last batch has nothing left, so only the full one is followed by a pause.
+    assert clock.sleeps == [pause]
+
+
 @pytest.mark.parametrize("_prg_id", [0], ids=["PRG-28"])
 def test_prg_28_full_batches_pause_between_them(tmp_path, monkeypatch, _prg_id):
     cutoff = NOW - timedelta(days=30)
@@ -992,6 +1035,7 @@ def test_prg_28_full_batches_pause_between_them(tmp_path, monkeypatch, _prg_id):
     )
     clock = _RecordingClock(NOW)
     monkeypatch.setattr(purge_module, "_clock", clock)
+    monkeypatch.setattr(purge_module, "_monotonic", lambda: 0.0)
     batch_sizes: list[int] = []
     original_delete = purge_module.delete_queue_rows
 
@@ -1082,8 +1126,28 @@ def _start_concurrent_writer(queue_path: str, transaction_path: str):
     return stop, thread, errors, writes
 
 
+def _record_write_holds(monkeypatch) -> list[float]:
+    """Record how long each write transaction held the lock."""
+    holds: list[float] = []
+    original = purge_module._write_transaction
+
+    @contextmanager
+    def recording(conn):
+        started = time.monotonic()
+        try:
+            with original(conn):
+                yield
+        finally:
+            holds.append(time.monotonic() - started)
+
+    monkeypatch.setattr(purge_module, "_write_transaction", recording)
+    return holds
+
+
 @pytest.mark.parametrize("_prg_id", [0], ids=["PRG-29"])
-def test_prg_29_concurrent_writer_completes_without_lock_errors(tmp_path, _prg_id):
+def test_prg_29_concurrent_writer_completes_without_lock_errors(
+    tmp_path, monkeypatch, _prg_id
+):
     cutoff = NOW - timedelta(days=30)
     queue = _queue(tmp_path, NOW)
     transaction_path = str(tmp_path / "transactions.db")
@@ -1091,6 +1155,7 @@ def test_prg_29_concurrent_writer_completes_without_lock_errors(tmp_path, _prg_i
         queue, 5000, first_finished=NOW - timedelta(days=100)
     )
     _seed_bound_transactions(queue, transaction_path, item_ids)
+    holds = _record_write_holds(monkeypatch)
 
     stop, thread, errors, writes = _start_concurrent_writer(
         queue.db_path, transaction_path
@@ -1108,7 +1173,7 @@ def test_prg_29_concurrent_writer_completes_without_lock_errors(tmp_path, _prg_i
         thread.join(timeout=30)
 
     assert not thread.is_alive()
-    assert errors == []
+    assert errors == [], f"longest batch hold was {max(holds, default=0.0):.3f}s"
     # A crashed writer would stop writing while the purge still ran.
     assert writes["queue"] > writes_before_purge["queue"]
     assert writes["transactions"] > writes_before_purge["transactions"]
@@ -1151,6 +1216,7 @@ def test_prg_30_changes_between_batches_are_respected(
 
     clock = _RecordingClock(NOW, on_sleep=between_batches)
     monkeypatch.setattr(purge_module, "_clock", clock)
+    monkeypatch.setattr(purge_module, "_monotonic", lambda: 0.0)
 
     result = purge_queue_items(
         queue.db_path,

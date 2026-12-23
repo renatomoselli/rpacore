@@ -898,8 +898,9 @@ transaction in one SQLite transaction across both files (one connection, the
 transaction file as main, the queue file attached, rollback journals), so a
 crash leaves neither file half of a pair. Work is deleted in batches of at most
 31 queue items or 31 transactions, with eligibility decided again inside each
-batch and at least 100 milliseconds without the write lock between batches, so a
-running worker's writes wait well inside their one-second busy timeout. A
+batch and, between batches, no write lock held for as long as the batch held it
+- at least 100 milliseconds and at most one second - so a running worker's
+writes wait well inside their one-second busy timeout even on a slow disk. A
 transaction purge also checks up to 500 finished transactions per batch, so
 finished transactions newer than the cutoff are skipped quickly instead of
 costing a pause every 31 rows. An item that is requeued, or a transaction that

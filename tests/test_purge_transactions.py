@@ -488,6 +488,7 @@ def test_prg_28_transaction_purge_runs_full_batches(
 
     clock = _RecordingClock(NOW)
     monkeypatch.setattr(purge_module, "_clock", clock)
+    monkeypatch.setattr(purge_module, "_monotonic", lambda: 0.0)
     batch_sizes = _record_transaction_deletes(monkeypatch)
 
     result = purge_transactions(
@@ -515,6 +516,7 @@ def test_prg_28_transaction_purge_pauses_per_scan_window_not_per_batch_size(
     monkeypatch.setattr(purge_module, "_TRANSACTION_SCAN_LIMIT", 10)
     clock = _RecordingClock(NOW)
     monkeypatch.setattr(purge_module, "_clock", clock)
+    monkeypatch.setattr(purge_module, "_monotonic", lambda: 0.0)
     batch_sizes = _record_transaction_deletes(monkeypatch)
 
     result = purge_transactions(
@@ -541,6 +543,46 @@ def _record_transaction_deletes(monkeypatch) -> list[int]:
 
     monkeypatch.setattr(purge_module, "delete_transaction_rows", recording_delete)
     return batch_sizes
+
+
+class _FixedStep:
+    """A monotonic clock that advances by a fixed amount on every read."""
+
+    def __init__(self, step: float) -> None:
+        self._step = step
+        self._now = 0.0
+
+    def __call__(self) -> float:
+        value = self._now
+        self._now += self._step
+        return value
+
+
+@pytest.mark.parametrize(
+    ("held", "pause"),
+    [(0.01, 0.1), (0.4, 0.4), (5.0, 1.0)],
+    ids=[
+        "LOCK-01-transaction-held-10ms",
+        "LOCK-01-transaction-held-400ms",
+        "LOCK-01-transaction-held-5s",
+    ],
+)
+def test_lock_01_transaction_pause_follows_batch_hold(
+    tmp_path, monkeypatch, held, pause
+):
+    path = _transaction_db(tmp_path)
+    for index in range(purge_module._BATCH_SIZE + 1):
+        _seed(path, f"tx-{index:03d}")
+    clock = _RecordingClock(NOW)
+    monkeypatch.setattr(purge_module, "_clock", clock)
+    monkeypatch.setattr(purge_module, "_monotonic", _FixedStep(held))
+
+    purge_transactions(
+        path, finished_before=CUTOFF, queue_db_path=None, reason="retention"
+    )
+
+    # The last batch has nothing left, so only the full one is followed by a pause.
+    assert clock.sleeps == [pause]
 
 
 @pytest.mark.parametrize("_prg_id", [0], ids=["PRG-18"])
