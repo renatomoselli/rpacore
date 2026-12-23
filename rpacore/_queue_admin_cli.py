@@ -60,7 +60,7 @@ def _administer_queue(args: argparse.Namespace) -> int:
     except KeyError:
         _print_error("Queue item not found; storage initialization may already have changed the database")
         return EXECUTION_ERROR
-    except Exception as exc:  # noqa: BLE001 - printed by type; EXECUTION_ERROR follows
+    except Exception as exc:  # noqa: BLE001 - override failed; type name printed and EXECUTION_ERROR follows
         _print_error(
             f"Could not apply queue override ({type(exc).__name__}); check storage "
             "access/locks, compatible schemas and journal mode; storage initialization "

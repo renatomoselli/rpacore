@@ -132,7 +132,7 @@ def _execute_purge(
     """
     try:
         result = purge()
-    except Exception as exc:  # noqa: BLE001 - printed by type; EXECUTION_ERROR follows and a rerun is safe
+    except Exception as exc:  # noqa: BLE001 - purge failed; type name printed, EXECUTION_ERROR follows, rerun is safe
         _print_error(
             f"Could not purge {storage_label} ({type(exc).__name__}); earlier batches "
             "may already be deleted and recorded; rerunning the same command is safe"
@@ -224,7 +224,7 @@ def _queue_purge_storage(args: argparse.Namespace) -> _QueuePurgeStorage | None:
         return None
     try:
         transaction_db_path = _queue_purge_transaction_path(args)
-    except Exception as exc:  # noqa: BLE001 - printed as a storage selection error; EXECUTION_ERROR follows
+    except Exception as exc:  # noqa: BLE001 - transaction path selection failed; printed as a storage selection error
         _print_error(_storage_selection_error("transaction", exc))
         return None
     if not _require_existing(transaction_db_path, label="transaction"):
@@ -267,7 +267,7 @@ def _transaction_purge_storage(
     """Resolve the transaction database and the selected queue database."""
     try:
         transaction_db_path = _transaction_db_path(args.db_path)
-    except Exception as exc:  # noqa: BLE001 - printed; EXECUTION_ERROR follows
+    except Exception as exc:  # noqa: BLE001 - transaction path selection failed; printed and EXECUTION_ERROR follows
         _print_error(str(exc))
         return None
     if not _require_existing(transaction_db_path, label="transaction"):
@@ -280,7 +280,7 @@ def _transaction_purge_storage(
     else:
         try:
             queue_db_path = _project_queue_path()
-        except Exception as exc:  # noqa: BLE001 - printed as a storage selection error; EXECUTION_ERROR follows
+        except Exception as exc:  # noqa: BLE001 - queue path selection failed; printed as a storage selection error
             _print_error(_storage_selection_error("queue", exc))
             return None
     if not _require_existing(

@@ -114,7 +114,7 @@ def _inspect_queue(args: argparse.Namespace) -> int:
             lines=lines,
         )
         return SUCCESS
-    except Exception as exc:  # noqa: BLE001 - printed by type; EXECUTION_ERROR follows
+    except Exception as exc:  # noqa: BLE001 - queue inspection failed; type name printed and EXECUTION_ERROR follows
         _print_error(
             f"Could not inspect queue storage ({type(exc).__name__}); check file "
             "readability/locks, current schemas, rollback journal, record data, "
@@ -130,7 +130,7 @@ def _queue_stats_command(args: argparse.Namespace) -> int:
         return EXECUTION_ERROR
     try:
         stats = query_queue_stats(db_path)
-    except Exception as exc:  # noqa: BLE001 - printed by type; EXECUTION_ERROR follows
+    except Exception as exc:  # noqa: BLE001 - statistics query failed; type name printed and EXECUTION_ERROR follows
         _print_error(
             f"Could not read queue statistics ({type(exc).__name__}); check file "
             "readability/locks, current schemas, rollback journal, and stored records"

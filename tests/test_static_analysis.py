@@ -255,6 +255,8 @@ def test_lint_01_selects_exactly_the_defect_rules(_case: int) -> None:
 
     assert lint["select"] == ["B", "BLE001", "DTZ", "E7", "F", "PGH", "PLE", "RUF100"]
     assert lint["ignore"] == ["B009"]
+    # No per-file ignore or extra rule key could switch a rule off again.
+    assert set(lint) == {"select", "ignore"}
 
 
 @pytest.mark.parametrize("_case", [0], ids=["LINT-02-clean"])
@@ -303,12 +305,12 @@ def test_lint_03_refuses_a_planted_defect(tmp_path: Path, case: str) -> None:
 
 @pytest.mark.parametrize("_case", [0], ids=["LINT-04-noqa-reasons"])
 def test_lint_04_every_noqa_names_its_rule_and_reason(_case: int) -> None:
-    pattern = re.compile(r"# noqa: [A-Z]+\d+(?:, ?[A-Z]+\d+)* - \S")
+    pattern = re.compile(r"#\s*noqa:\s*[A-Z]+\d+(?:, ?[A-Z]+\d+)* - \S", re.I)
     directives = [
         line
         for path in (REPO_ROOT / "rpacore").rglob("*.py")
         for line in path.read_text(encoding="utf-8").splitlines()
-        if "# noqa" in line
+        if re.search(r"#\s*noqa", line, re.I)
     ]
 
     assert directives

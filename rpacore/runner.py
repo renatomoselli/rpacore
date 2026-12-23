@@ -838,7 +838,7 @@ def _run_claimed_item_with_context(
             lease_lost = True
         except _FATAL_SIGNALS:
             raise
-        except Exception as exc:  # noqa: BLE001 - kept as the outcome error and reported
+        except Exception as exc:  # noqa: BLE001 - post-run heartbeat failure kept as the outcome error
             if error is None:
                 error = exc
             if outcome_error is None:
@@ -880,7 +880,7 @@ def _run_claimed_item_with_context(
             lease_lost = True
         except _FATAL_SIGNALS:
             raise
-        except Exception as exc:  # noqa: BLE001 - kept as the outcome error and reported
+        except Exception as exc:  # noqa: BLE001 - pre-finalization heartbeat failure kept as the outcome error
             if error is None:
                 error = exc
             if outcome_error is None:

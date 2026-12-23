@@ -736,7 +736,7 @@ def run_queue_worker(
             summary.stop_reason = reason
             scopes.release("stop")
             return summary
-        except BaseException as error:  # noqa: BLE001 - caught only to release the scopes and re-raise the same failure
+        except BaseException as error:  # noqa: BLE001 - releases the scopes and raises the unwrapped failure, so BLE001 still reports
             failure = (
                 error.original if isinstance(error, _TransitionSinkError) else error
             )

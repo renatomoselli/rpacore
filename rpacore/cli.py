@@ -295,7 +295,7 @@ def _init_project(project_dir: Path) -> int:
         except FileExistsError:
             _print_error(f"Project path already exists: {project_dir}")
             return USAGE_ERROR
-    except Exception as exc:  # noqa: BLE001 - printed; EXECUTION_ERROR follows
+    except Exception as exc:  # noqa: BLE001 - creating the project folder failed; printed and EXECUTION_ERROR follows
         _print_error(f"Could not create project {project_dir}: {exc}")
         return EXECUTION_ERROR
 
@@ -326,7 +326,7 @@ def _run_doctor(args: argparse.Namespace) -> int:
             queue_db_path=args.queue_db_path,
             config_path=args.config_path,
         )
-    except Exception:  # noqa: BLE001 - printed; EXECUTION_ERROR follows
+    except Exception:  # noqa: BLE001 - doctor diagnostics failed; printed and EXECUTION_ERROR follows
         _print_error("Could not complete doctor diagnostics")
         return EXECUTION_ERROR
     if args.json:

@@ -226,7 +226,7 @@ def _add_and_report(
         # With --once any status counts as queued, so a finished item is not
         # added again by a rerun; without it, an empty selection skips nothing.
         results = queue.add_many_once(items, active_statuses=None if args.once else ())
-    except Exception as exc:  # noqa: BLE001 - printed by type; EXECUTION_ERROR follows
+    except Exception as exc:  # noqa: BLE001 - adding items failed; type name printed and EXECUTION_ERROR follows
         _print_error(
             f"Could not add queue items ({type(exc).__name__}); check storage "
             "access/locks and compatible schemas"
