@@ -234,7 +234,7 @@ def _queue_purge_storage(args: argparse.Namespace) -> _QueuePurgeStorage | None:
 
 def _queue_purge_transaction_path(args: argparse.Namespace) -> str | None:
     if args.transaction_db_path is not None:
-        transaction_db_path: str | None = args.transaction_db_path
+        transaction_db_path: str = args.transaction_db_path
         return transaction_db_path
     if args.db_path is not None:
         # An explicit queue database selects no transaction database by itself.

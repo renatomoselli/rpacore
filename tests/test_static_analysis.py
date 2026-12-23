@@ -59,11 +59,11 @@ def _plant(tmp_path: Path, source: str) -> Path:
 @pytest.mark.parametrize("_case", [0], ids=["TYPE-01-static-job"])
 def test_type_01_ci_runs_both_platforms_in_the_static_job(_case: int) -> None:
     workflow = WORKFLOW.read_text(encoding="utf-8")
+    static = workflow.split("\n  static:\n", 1)[1].split("\n  package:\n", 1)[0]
 
-    assert "\n  static:\n" in workflow
     for command in MYPY_COMMANDS:
-        assert f"run: {command}" in workflow
-    assert workflow.count("python -m mypy ") == 2
+        assert f"run: {command}" in static
+    assert static.count("python -m mypy ") == 2
 
 
 @pytest.mark.parametrize("_case", [0], ids=["TYPE-02-strict-311"])
@@ -129,10 +129,26 @@ def test_type_04_optional_libraries_do_not_change_the_result(
     assert result.returncode == 0, result.stdout + result.stderr
 
 
+# case: (defect source, clean twin, platform, expected mypy error code)
 TYPE_05_CASES = {
-    "unannotated": "def f(x):\n    return x\n",
-    "newer-api": "from itertools import batched\n",
-    "windows-only": 'import sys\n\nif sys.platform == "win32":\n    value: int = "text"\n',
+    "unannotated": (
+        "def f(x):\n    return x\n",
+        "def f(x: int) -> int:\n    return x\n",
+        "linux",
+        "no-untyped-def",
+    ),
+    "newer-api": (
+        "from itertools import batched\n",
+        "from itertools import chain\n",
+        "linux",
+        "attr-defined",
+    ),
+    "windows-only": (
+        'import sys\n\nif sys.platform == "win32":\n    value: int = "text"\n',
+        'import sys\n\nif sys.platform == "win32":\n    value: int = 1\n',
+        "win32",
+        "assignment",
+    ),
 }
 
 
@@ -142,21 +158,31 @@ TYPE_05_CASES = {
     ids=["TYPE-05-unannotated", "TYPE-05-newer-api", "TYPE-05-windows-only"],
 )
 def test_type_05_refuses_a_planted_type_defect(tmp_path: Path, case: str) -> None:
-    project = _plant(tmp_path, TYPE_05_CASES[case])
-    platform = "win32" if case == "windows-only" else "linux"
+    defect, clean, platform, code = TYPE_05_CASES[case]
 
-    result = _mypy(
-        project, "--platform", platform, cache_dir=tmp_path / "cache"
+    defect_result = _mypy(
+        _plant(tmp_path / "defect", defect),
+        "--platform",
+        platform,
+        cache_dir=tmp_path / "defect-cache",
+    )
+    clean_result = _mypy(
+        _plant(tmp_path / "clean", clean),
+        "--platform",
+        platform,
+        cache_dir=tmp_path / "clean-cache",
     )
 
-    assert result.returncode != 0, result.stdout
+    assert defect_result.returncode != 0, defect_result.stdout
+    assert f"[{code}]" in defect_result.stdout
+    assert clean_result.returncode == 0, clean_result.stdout
 
 
 @pytest.mark.parametrize("_case", [0], ids=["TYPE-05-windows-only-passes-linux"])
 def test_type_05_windows_only_error_passes_on_linux(
     tmp_path: Path, _case: int
 ) -> None:
-    project = _plant(tmp_path, TYPE_05_CASES["windows-only"])
+    project = _plant(tmp_path, TYPE_05_CASES["windows-only"][0])
 
     result = _mypy(
         project, "--platform", "linux", cache_dir=tmp_path / "cache"
