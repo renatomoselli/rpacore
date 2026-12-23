@@ -77,12 +77,15 @@ def execute_transaction(
     resolved_checkpoint = checkpoint
     if transaction_db_path is not None:
         db_path = str(transaction_db_path)
-        def resolved_checkpoint(tx: Transaction) -> None:
+
+        def save(tx: Transaction) -> None:
             _save_transaction_with_retries(
                 tx,
                 db_path=db_path,
                 logger=runner.logger,
             )
+
+        resolved_checkpoint = save
     run_kwargs = _engine_run_kwargs(
         resolved_checkpoint, transition_sink, fields_tuple
     )

@@ -303,7 +303,7 @@ def _init_project(project_dir: Path) -> int:
         (project_dir / "steps").mkdir()
         (project_dir / "tests").mkdir()
         _write_project_files(project_dir)
-    except Exception as exc:  # noqa: BLE001 - the partial project is removed and both errors are printed
+    except Exception as exc:  # noqa: BLE001 - removes the partial project if it can; every error is printed and EXECUTION_ERROR follows
         if project_dir.exists():
             try:
                 shutil.rmtree(project_dir)

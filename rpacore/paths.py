@@ -73,7 +73,7 @@ def resolve_config_paths(
         if leaf not in parent:
             raise KeyError(f"Missing required config key: {key}")
         parent[leaf] = resolve_config_path(
-            parent[leaf],  # type: ignore[arg-type]
+            parent[leaf],  # type: ignore[arg-type]  # the callee refuses a value that is not a path
             base_dir=base_dir,
             root=root,
             key=key,

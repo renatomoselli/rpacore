@@ -152,8 +152,7 @@ def _with_location_advisory(
         on_network = network_probe(
             validate_durable_sqlite_path(db_path, field="db_path")
         )
-    except Exception:  # noqa: BLE001 - a location that cannot be determined never fails doctor
-        # A location that cannot be determined must never fail doctor.
+    except Exception:  # noqa: BLE001 - a location that cannot be determined must never fail doctor
         return checks
     if not on_network:
         return checks

@@ -35,7 +35,7 @@ def _administer_queue(args: argparse.Namespace) -> int:
         }, sort_keys=True, separators=(",", ":")) if args.json else (
             f"Administrative {args.queue_command} applied for queue item {args.item_id!r}"
         )
-    except Exception:  # noqa: BLE001 - printed; no storage was accessed and EXECUTION_ERROR follows
+    except Exception:  # noqa: BLE001 - preparing the acknowledgement failed; printed before any storage access and EXECUTION_ERROR follows
         _print_error("Could not prepare queue override acknowledgement; no storage was accessed")
         return EXECUTION_ERROR
 
@@ -70,7 +70,7 @@ def _administer_queue(args: argparse.Namespace) -> int:
 
     try:
         print(output, flush=True)
-    except Exception:  # noqa: BLE001 - the applied override is reported as unwritable, not undone
+    except Exception:  # noqa: BLE001 - the override is applied; the failed acknowledgement is reported and EXECUTION_ERROR follows
         _print_error(
             "Queue override applied but acknowledgement could not be written; "
             "inspect state and list_admin_events() through Python before retrying"

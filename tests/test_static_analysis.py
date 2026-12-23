@@ -51,6 +51,14 @@ def _project_settings() -> dict:
         return tomllib.load(handle)
 
 
+def _package_lines() -> list[str]:
+    return [
+        line
+        for path in (REPO_ROOT / "rpacore").rglob("*.py")
+        for line in path.read_text(encoding="utf-8").splitlines()
+    ]
+
+
 def _plant(tmp_path: Path, source: str) -> Path:
     """A one-file rpacore package beside a copy of the real pyproject.toml."""
     project = tmp_path / "project"
@@ -80,6 +88,11 @@ def test_type_02_mypy_is_strict_at_the_lowest_supported_python(_case: int) -> No
     assert mypy["strict"] is True
     assert mypy["python_version"] == "3.11"
     assert mypy["python_version"] == f"{match.group(1)}.{match.group(2)}"
+    # Nothing else may relax a setting, and only the optional extras have one.
+    assert set(mypy) == {"files", "python_version", "strict", "overrides"}
+    assert [override["module"] for override in mypy["overrides"]] == [
+        ["keyring.*", "mss.*"]
+    ]
 
 
 @pytest.mark.parametrize(
@@ -249,12 +262,25 @@ def _ruff(cwd: Path, *args: str) -> subprocess.CompletedProcess[str]:
 
 @pytest.mark.parametrize("_case", [0], ids=["LINT-01-rule-selection"])
 def test_lint_01_selects_exactly_the_defect_rules(_case: int) -> None:
-    lint = _project_settings()["tool"]["ruff"]["lint"]
+    ruff = _project_settings()["tool"]["ruff"]
+    lint = ruff["lint"]
 
     assert lint["select"] == ["B", "BLE001", "DTZ", "E7", "F", "PGH", "PLE", "RUF100"]
     assert lint["ignore"] == ["B009"]
-    # No per-file ignore or extra rule key could switch a rule off again.
+    # No excluded file, per-file ignore or extra rule key switches a rule off.
+    assert set(ruff) == {"lint"}
     assert set(lint) == {"select", "ignore"}
+
+
+@pytest.mark.parametrize(
+    "name",
+    ["ruff.toml", ".ruff.toml", "mypy.ini", ".mypy.ini"],
+    ids=lambda name: f"LINT-01-no-{name}",
+)
+def test_lint_01_no_file_overrides_the_project_settings(name: str) -> None:
+    """Each of these files would win over ``pyproject.toml`` without a word."""
+    assert not (REPO_ROOT / name).exists()
+    assert not (REPO_ROOT / "rpacore" / name).exists()
 
 
 @pytest.mark.parametrize("_case", [0], ids=["LINT-02-clean"])
@@ -305,15 +331,41 @@ def test_lint_03_refuses_a_planted_defect(tmp_path: Path, case: str) -> None:
 def test_lint_04_every_noqa_names_its_rule_and_reason(_case: int) -> None:
     pattern = re.compile(r"#\s*noqa:\s*[A-Z]+\d+(?:, ?[A-Z]+\d+)* - \S", re.I)
     directives = [
-        line
-        for path in (REPO_ROOT / "rpacore").rglob("*.py")
-        for line in path.read_text(encoding="utf-8").splitlines()
-        if re.search(r"#\s*noqa", line, re.I)
+        line for line in _package_lines() if re.search(r"#\s*noqa", line, re.I)
     ]
 
     assert directives
     for line in directives:
         assert pattern.search(line), line
+
+
+@pytest.mark.parametrize("_case", [0], ids=["LINT-04-type-ignore-reasons"])
+def test_lint_04_every_type_ignore_names_its_code_and_reason(_case: int) -> None:
+    ignores = [line for line in _package_lines() if re.search(r"#\s*type:\s*ignore", line)]
+
+    assert ignores
+    for line in ignores:
+        assert re.search(r"# type: ignore\[[a-z, -]+\]  # \S", line), line
+
+
+# A comment that switches a tool off for a whole file or a range of lines. A
+# module-wide ``type: ignore`` needs no pattern: mypy refuses it with a code and
+# PGH003 without one.
+WIDE_IGNORE = re.compile(r"#\s*(?:ruff|flake8|mypy)\s*:", re.I)
+
+
+@pytest.mark.parametrize(
+    "comment",
+    ["# ruff: noqa: BLE001", "# ruff: disable[BLE001]", "# mypy: ignore-errors"],
+    ids=["LINT-04-file-noqa", "LINT-04-range-disable", "LINT-04-mypy-file-ignore"],
+)
+def test_lint_04_wide_ignores_are_recognized(comment: str) -> None:
+    assert WIDE_IGNORE.search(comment)
+
+
+@pytest.mark.parametrize("_case", [0], ids=["LINT-04-no-wide-ignores"])
+def test_lint_04_no_ignore_covers_more_than_one_line(_case: int) -> None:
+    assert [line for line in _package_lines() if WIDE_IGNORE.search(line)] == []
 
 
 @pytest.mark.parametrize("_case", [0], ids=["LINT-05-ruff-pin"])

@@ -11,6 +11,7 @@ import time
 from collections.abc import Iterable
 from contextlib import AbstractContextManager
 from dataclasses import dataclass, field
+from functools import partial
 from typing import Callable, TypeVar
 
 from rpacore._cleanup import (
@@ -549,8 +550,8 @@ def _settle_scope_entry_failure(
         return
     except _FATAL_SIGNALS:
         raise
-    except Exception:  # noqa: BLE001 - the lease is not known lost; the fail transition decides
-        pass  # The lease is not known to be lost; the fail transition decides.
+    except Exception:  # noqa: BLE001 - the lease is not known to be lost; the fail transition decides
+        pass
     try:
         _, disposition = _fail_claimed_item(
             queue,
@@ -838,7 +839,7 @@ def _run_claimed_item_with_context(
             lease_lost = True
         except _FATAL_SIGNALS:
             raise
-        except Exception as exc:  # noqa: BLE001 - post-run heartbeat failure kept as the outcome error
+        except Exception as exc:  # noqa: BLE001 - a post-run heartbeat failure becomes the item's error unless one is already set
             if error is None:
                 error = exc
             if outcome_error is None:
@@ -880,7 +881,7 @@ def _run_claimed_item_with_context(
             lease_lost = True
         except _FATAL_SIGNALS:
             raise
-        except Exception as exc:  # noqa: BLE001 - pre-finalization heartbeat failure kept as the outcome error
+        except Exception as exc:  # noqa: BLE001 - a heartbeat failure before settlement becomes the item's error unless one is already set
             if error is None:
                 error = exc
             if outcome_error is None:
@@ -1097,9 +1098,7 @@ def _claimed_item_checkpoint(
             worker_id=worker_id,
         )
 
-    consume: Callable[[], None] | None = None
-    if consume_owed:
-        consume = lambda: _consume_fresh_attempt(queue, item)  # noqa: E731 - a zero-arg callable passed as a value; a nested def adds nothing
+    consume = partial(_consume_fresh_attempt, queue, item) if consume_owed else None
     return _lease_first_checkpoint(
         heartbeat, renew, save, item_id=item.id, consume=consume
     )

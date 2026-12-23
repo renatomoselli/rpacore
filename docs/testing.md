@@ -110,7 +110,7 @@ preserves any previous destination.
 
 ## Static Analysis
 
-Before pushing or opening a pull request, run the same static analysis checks that CI runs. These require the development dependencies.
+Before pushing or opening a pull request, run the same static analysis checks that CI runs. These require the development dependencies. mypy and Ruff are pinned to exact versions, so reinstall the development dependencies after a pin changes.
 
 Type checking with strict mypy, once for each code path:
 
@@ -125,12 +125,24 @@ Linting with Ruff:
 python -m ruff check rpacore
 ```
 
-The mypy settings in `pyproject.toml` are strict and check Python 3.11, the lowest supported version. The Ruff rule set is the defect families `B`, `BLE001`, `DTZ`, `E7`, `F`, `PGH`, `PLE` and `RUF100`; `B009` is the only ignored rule.
+The settings are in `pyproject.toml`. mypy is strict and checks Python 3.11, the lowest supported version. Ruff selects rules that find likely defects, not style:
 
-An ignore names its rule and gives a reason after ` - `:
+| Rule | Refuses |
+| --- | --- |
+| `B` | Likely bugs, such as a closure over a loop variable; only `B009` is ignored |
+| `BLE001` | A handler that catches every exception and neither raises it again nor logs its traceback |
+| `DTZ` | A timestamp without a timezone |
+| `E7` | A bare `except`, a comparison to `None` with `==`, or a lambda assigned to a name |
+| `F` | Pyflakes errors, such as an unused import or an undefined name |
+| `PGH` | A `type: ignore` or `noqa` that names no rule |
+| `PLE` | Pylint errors |
+| `RUF100` | An ignore that is no longer needed |
+
+An ignore applies to one line, names its rule and gives a reason. The tests refuse an ignore in `rpacore/` that has no reason, or that covers a whole file or a range of lines:
 
 ```python
 except Exception:  # noqa: BLE001 - the failure is printed and the command exits non-zero
+if value < minimum:  # type: ignore[operator]  # the TypeError is handled below
 ```
 
 CI runs these commands in the standalone `static` job. A failing mypy or Ruff check blocks the CI run.

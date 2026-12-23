@@ -185,9 +185,9 @@ def _write_transaction_list(transactions: list[Transaction], *, limit: int) -> N
     )
     widths = [max(minimum, max(len(row[i]) for row in rows))
               for i, minimum in enumerate((36, 12, 0, 0, 0))]
-    for row in rows:
-        # The last column is printed separately, so widths cover only the first five.
-        print(" ".join(value.ljust(width) for value, width in zip(row, widths, strict=False)) + " " + row[-1])
+    for *columns, reference in rows:
+        cells = [value.ljust(width) for value, width in zip(columns, widths, strict=True)]
+        print(" ".join([*cells, reference]))
 
 
 def _write_transaction_detail(transaction: Transaction) -> None:

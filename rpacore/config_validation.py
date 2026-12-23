@@ -373,7 +373,7 @@ def _validate_bounds(
     if min_value is None or max_value is None:
         return
     try:
-        if min_value > max_value:  # type: ignore[operator]
+        if min_value > max_value:  # type: ignore[operator]  # the TypeError is handled below
             raise ValueError(f"{key} min_value must be <= max_value")
     except TypeError as exc:
         raise value_error(key, f"{expected_text} comparable bounds", min_value) from exc
@@ -395,7 +395,7 @@ def _copy_json_default(key: str, value: object) -> object:
 
 def _is_below_min(key: str, expected_text: str, value: object, min_value: object) -> bool:
     try:
-        below: bool = value < min_value  # type: ignore[operator]
+        below: bool = value < min_value  # type: ignore[operator]  # the TypeError is handled below
         return below
     except TypeError as exc:
         raise value_error(key, f"{expected_text} comparable to {min_value!r}", value) from exc
@@ -403,7 +403,7 @@ def _is_below_min(key: str, expected_text: str, value: object, min_value: object
 
 def _is_above_max(key: str, expected_text: str, value: object, max_value: object) -> bool:
     try:
-        above: bool = value > max_value  # type: ignore[operator]
+        above: bool = value > max_value  # type: ignore[operator]  # the TypeError is handled below
         return above
     except TypeError as exc:
         raise value_error(key, f"{expected_text} comparable to {max_value!r}", value) from exc
