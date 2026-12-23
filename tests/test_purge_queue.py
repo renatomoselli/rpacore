@@ -1133,12 +1133,16 @@ def _record_write_holds(monkeypatch) -> list[float]:
 
     @contextmanager
     def recording(conn):
-        started = time.monotonic()
+        started: float | None = None
         try:
             with original(conn):
+                # After BEGIN IMMEDIATE, as _run_batches measures: waiting for
+                # the lock is not time this batch held it.
+                started = time.monotonic()
                 yield
         finally:
-            holds.append(time.monotonic() - started)
+            if started is not None:
+                holds.append(time.monotonic() - started)
 
     monkeypatch.setattr(purge_module, "_write_transaction", recording)
     return holds
