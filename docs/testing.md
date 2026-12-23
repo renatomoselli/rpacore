@@ -112,16 +112,25 @@ preserves any previous destination.
 
 Before pushing or opening a pull request, run the same static analysis checks that CI runs. These require the development dependencies.
 
-Type checking with mypy:
+Type checking with strict mypy, once for each code path:
 
 ```powershell
-python -m mypy rpacore
+python -m mypy --platform linux rpacore
+python -m mypy --platform win32 rpacore
 ```
 
-Linting with Ruff (pyflakes rules only):
+Linting with Ruff:
 
 ```powershell
 python -m ruff check rpacore
+```
+
+The mypy settings in `pyproject.toml` are strict and check Python 3.11, the lowest supported version. The Ruff rule set is the defect families `B`, `BLE001`, `DTZ`, `E7`, `F`, `PGH`, `PLE` and `RUF100`; `B009` is the only ignored rule.
+
+An ignore names its rule and gives a reason after ` - `:
+
+```python
+except Exception:  # noqa: BLE001 - the failure is printed and the command exits non-zero
 ```
 
 CI runs these commands in the standalone `static` job. A failing mypy or Ruff check blocks the CI run.

@@ -67,6 +67,9 @@ Common checks:
 
 ```bash
 python -m pytest
+python -m mypy --platform linux rpacore
+python -m mypy --platform win32 rpacore
+python -m ruff check rpacore
 python scripts/verify_docs.py --repo-root .
 python -m build
 python scripts/validate_installed_wheel.py --repo-root . --wheel-dir dist
