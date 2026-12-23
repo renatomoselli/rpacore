@@ -6,10 +6,11 @@ import json
 import logging
 import math
 import sys
+from collections.abc import Mapping
 from contextlib import contextmanager
 from contextvars import ContextVar
 from datetime import datetime, timezone
-from types import TracebackType
+from types import MappingProxyType, TracebackType
 from typing import Iterator, TextIO
 
 from rpacore.exceptions import _exception_text
@@ -47,9 +48,9 @@ _LOG_CONTEXT_FIELDS = frozenset(
         "attempt_number",
     }
 )
-_LOG_CONTEXT: ContextVar[dict[str, str | int]] = ContextVar(
+_LOG_CONTEXT: ContextVar[Mapping[str, str | int]] = ContextVar(
     "rpacore_log_context",
-    default={},
+    default=MappingProxyType({}),
 )
 _EVENT_NAMES = {
     "queue_claim_retry": "rpacore.queue.claim.retry",

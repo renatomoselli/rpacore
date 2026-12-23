@@ -514,7 +514,7 @@ class _TransactionBatches:
         finish_times = [transaction_finish_time(row) for row in rows]
         eligible = [
             row
-            for row, finish in zip(rows, finish_times)
+            for row, finish in zip(rows, finish_times, strict=True)
             if finish is not None and finish < cutoff
         ]
         referenced: set[str] = set()
@@ -530,7 +530,7 @@ class _TransactionBatches:
 
         deletable: list[str] = []
         examined = 0
-        for row, finish in zip(rows, finish_times):
+        for row, finish in zip(rows, finish_times, strict=True):
             examined += 1
             transaction_id = str(row["id"])
             if finish is None:

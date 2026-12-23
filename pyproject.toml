@@ -36,7 +36,7 @@ Security = "https://github.com/renatomoselli/rpacore/security/advisories/new"
 dev = [
     "pytest>=8.1.1",
     "mypy==2.1.0",
-    "ruff>=0.9.0",
+    "ruff==0.17.7",
     "build>=1.0",
     "twine>=5.1.0",
     "wheel>=0.46.2",
@@ -70,4 +70,7 @@ follow_imports_for_stubs = true
 ignore_missing_imports = true
 
 [tool.ruff.lint]
-select = ["F"]
+# Defect rules only. Each noqa in rpacore/ names its rule and gives a reason.
+select = ["B", "DTZ", "E7", "F", "PGH", "PLE", "RUF100"]
+# B009 rejects getattr(provider, "name"), the call for optional provider methods.
+ignore = ["B009"]

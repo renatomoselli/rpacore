@@ -58,7 +58,7 @@ def _inspect_transactions(args: argparse.Namespace) -> int:
     try:
         if args.transaction_command == "list":
             transactions: list[Transaction] = []
-            for page, records in _iter_transaction_pages(
+            for page, records in _iter_transaction_pages(  # noqa: B007 - page is read after the loop for the cursor output
                 db_path, limit=args.limit, cursor=args.cursor,
                 statuses=statuses or None, since=since, until=until,
                 reference=args.reference, metadata_filter=metadata,
@@ -186,7 +186,8 @@ def _write_transaction_list(transactions: list[Transaction], *, limit: int) -> N
     widths = [max(minimum, max(len(row[i]) for row in rows))
               for i, minimum in enumerate((36, 12, 0, 0, 0))]
     for row in rows:
-        print(" ".join(value.ljust(width) for value, width in zip(row, widths)) + " " + row[-1])
+        # The last column is printed separately, so widths cover only the first five.
+        print(" ".join(value.ljust(width) for value, width in zip(row, widths, strict=False)) + " " + row[-1])
 
 
 def _write_transaction_detail(transaction: Transaction) -> None:

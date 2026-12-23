@@ -856,7 +856,7 @@ class SqliteQueue:
         rows = [_insert_row(item, now=now) for item in materialized]
         results: list[bool] = []
         with _write_transaction(self.db_path) as conn:
-            for item, row in zip(materialized, rows):
+            for item, row in zip(materialized, rows, strict=True):
                 if _reference_exists(conn, item.reference, selection):
                     results.append(False)
                     continue

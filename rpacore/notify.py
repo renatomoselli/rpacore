@@ -685,6 +685,23 @@ def _send_with_retries(
                 )
 
 
+def _send_item(
+    notifier: Notifier,
+    report: TransactionReport,
+    *,
+    log: logging.Logger,
+    on_failure: Callable[[str], None] | None,
+) -> None:
+    """Send one item report, every attempt from its own snapshot."""
+    _send_with_retries(
+        notifier,
+        lambda: notifier.send(_snapshot_report(report)),
+        kind="item",
+        log=log,
+        on_failure=on_failure,
+    )
+
+
 def _dispatch_item(
     targets: list[Notifier],
     report: TransactionReport,
@@ -693,13 +710,7 @@ def _dispatch_item(
     on_failure: Callable[[str], None] | None,
 ) -> None:
     for notifier in targets:
-        _send_with_retries(
-            notifier,
-            lambda: notifier.send(_snapshot_report(report)),
-            kind="item",
-            log=log,
-            on_failure=on_failure,
-        )
+        _send_item(notifier, report, log=log, on_failure=on_failure)
 
 
 def _send_summary(

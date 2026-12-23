@@ -1099,6 +1099,7 @@ def _claimed_item_checkpoint(
 
     consume: Callable[[], None] | None = None
     if consume_owed:
+        # A zero-argument callable passed as a value; a nested def adds nothing.
         consume = lambda: _consume_fresh_attempt(queue, item)  # noqa: E731
     return _lease_first_checkpoint(
         heartbeat, renew, save, item_id=item.id, consume=consume
