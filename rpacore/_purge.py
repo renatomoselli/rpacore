@@ -2,10 +2,11 @@
 
 A real run deletes in short write transactions: at most ``_BATCH_SIZE`` queue
 items, or ``_BATCH_SIZE`` transactions, per batch, with eligibility read again
-inside each batch and a pause without the write lock between batches. With a
-transaction database a queue purge runs on one connection whose main database
-is the transaction file and which attaches the queue file, so an item and its
-finished bound transaction commit together or not at all.
+inside each batch and a pause without the write lock after every write
+transaction but the last. With a transaction database a queue purge runs on one
+connection whose main database is the transaction file and which attaches the
+queue file, so an item and its finished bound transaction commit together or
+not at all.
 
 A dry run walks the same candidates through the same batch classes on
 read-only connections, counting instead of deleting, so both runs apply one
@@ -67,13 +68,14 @@ _BATCH_SIZE = 31
 # transactions: a window that judges 500 eligible rows, looks up their
 # references and deletes 31 held the write lock under 40 ms.
 _TRANSACTION_SCAN_LIMIT = 500
-_BATCH_PAUSE_SECONDS = 0.1
-# A batch on a slow disk can hold the write lock for longer than the minimum
-# pause, and a waiter that retries every 100 ms could miss one short pause after
-# another until its busy timeout. The pause follows the hold instead, capped so a
-# computer that slept during a batch does not pause for hours.
-_BATCH_PAUSE_MAX_SECONDS = 1.0
-_monotonic = time.monotonic
+# A waiting SQLite connection tries again about every 100 ms, so it can miss one
+# short pause after another until its busy timeout. On a slow disk the pause
+# therefore grows with the time the lock was held, capped so a computer that
+# slept during a transaction does not pause for hours.
+_PAUSE_MIN_SECONDS = 0.1
+_PAUSE_MAX_SECONDS = 1.0
+# Not time.monotonic: before Python 3.13 it advances in 16 ms steps on Windows.
+_perf_counter = time.perf_counter
 _clock: _Clock = _SYSTEM_CLOCK
 
 _TRANSACTION_RECORD = "main.transaction_purges"
@@ -511,11 +513,9 @@ class _TransactionBatches:
         if not rows:
             return False
         cutoff = self._request.cutoff
-        finish_times = [transaction_finish_time(row) for row in rows]
+        judged = [(row, transaction_finish_time(row)) for row in rows]
         eligible = [
-            row
-            for row, finish in zip(rows, finish_times, strict=True)
-            if finish is not None and finish < cutoff
+            row for row, finish in judged if finish is not None and finish < cutoff
         ]
         referenced: set[str] = set()
         if eligible and self._references is not None:
@@ -530,7 +530,7 @@ class _TransactionBatches:
 
         deletable: list[str] = []
         examined = 0
-        for row, finish in zip(rows, finish_times, strict=True):
+        for row, finish in judged:
             examined += 1
             transaction_id = str(row["id"])
             if finish is None:
@@ -585,12 +585,12 @@ class _PurgeRecords:
         request: _Request,
         counts: Mapping[str, Mapping[str, int]],
     ) -> _PurgeRecords:
-        """Insert one record per table in ``counts`` and commit them."""
+        """Commit one record per table in ``counts``, then pause for waiting writers."""
         reason = request.reason
         if reason is None:
             raise RuntimeError("A real purge run needs a validated reason")
         started_at = utc_text(_clock.now_utc())
-        with _write_transaction(conn):
+        with _spaced_write_transaction(conn):
             ids = {
                 table: _insert_purge_record(
                     conn,
@@ -619,21 +619,26 @@ class _PurgeRecords:
 
 
 def _run_batches(conn: sqlite3.Connection, run_batch: Callable[[], bool]) -> None:
-    """Run one write transaction per batch until a batch reports nothing left.
-
-    Between batches no transaction is open, and the pause is as long as the
-    batch held the write lock - at least ``_BATCH_PAUSE_SECONDS``, at most
-    ``_BATCH_PAUSE_MAX_SECONDS`` - so a waiting worker takes the lock well
-    inside its busy timeout even on a slow disk.
-    """
-    while True:
-        with _write_transaction(conn):
-            started = _monotonic()
+    """Run one write transaction per batch until a batch reports nothing left."""
+    more = True
+    while more:
+        with _spaced_write_transaction(conn):
             more = run_batch()
-        held = _monotonic() - started
-        if not more:
-            return
-        _clock.sleep(min(max(_BATCH_PAUSE_SECONDS, held), _BATCH_PAUSE_MAX_SECONDS))
+
+
+@contextmanager
+def _spaced_write_transaction(conn: sqlite3.Connection) -> Iterator[None]:
+    """Run a write transaction that another one of the same run follows.
+
+    After the commit, wait with no transaction open for as long as the write
+    lock was held, within ``_PAUSE_MIN_SECONDS`` and ``_PAUSE_MAX_SECONDS``, so a
+    waiting worker outlasts one transaction instead of several in a row.
+    """
+    with _write_transaction(conn):
+        started = _perf_counter()
+        yield
+    held = _perf_counter() - started
+    _clock.sleep(min(max(_PAUSE_MIN_SECONDS, held), _PAUSE_MAX_SECONDS))
 
 
 @contextmanager

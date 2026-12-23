@@ -25,13 +25,17 @@ from rpacore.status import Status
 from rpacore.step import Step
 from rpacore.transaction import Artifact, HistoryEvent, Transaction
 from tests.purge_helpers import (
+    HOLD_PAUSE_CASES,
     OPERATOR_CASES,
     OPERATOR_IDS,
+    RecordingClock,
     RecordTarget,
     assert_interrupted_then_rerun,
     file_free_bytes,
+    freeze_lock_timer,
     operator_arguments,
     read_purge_records,
+    record_writes_and_pauses,
 )
 
 NOW = datetime(2026, 12, 19, 12, tzinfo=timezone.utc)
@@ -949,23 +953,6 @@ def test_prg_39_purge_touches_no_file_outside_the_databases(tmp_path, _prg_id):
     assert screenshot.read_bytes() == b"screenshot bytes"
 
 
-class _RecordingClock:
-    """A fixed clock that records sleeps and can act between batches."""
-
-    def __init__(self, now: datetime, on_sleep=None) -> None:
-        self.now = now
-        self.sleeps: list[float] = []
-        self._on_sleep = on_sleep
-
-    def now_utc(self) -> datetime:
-        return self.now
-
-    def sleep(self, seconds: float) -> None:
-        self.sleeps.append(seconds)
-        if self._on_sleep is not None:
-            self._on_sleep(len(self.sleeps))
-
-
 def _seed_finished_items(
     queue: SqliteQueue, count: int, *, first_finished: datetime
 ) -> list[str]:
@@ -983,46 +970,32 @@ def _seed_finished_items(
     return [item.id for item in items]
 
 
-class _FixedStep:
-    """A monotonic clock that advances by a fixed amount on every read."""
-
-    def __init__(self, step: float) -> None:
-        self._step = step
-        self._now = 0.0
-
-    def __call__(self) -> float:
-        value = self._now
-        self._now += self._step
-        return value
-
-
 @pytest.mark.parametrize(
     ("held", "pause"),
-    [(0.01, 0.1), (0.4, 0.4), (5.0, 1.0)],
+    HOLD_PAUSE_CASES,
     ids=[
         "LOCK-01-queue-held-10ms",
         "LOCK-01-queue-held-400ms",
         "LOCK-01-queue-held-5s",
     ],
 )
-def test_lock_01_queue_pause_follows_batch_hold(
+def test_lock_01_queue_pause_follows_every_write_but_the_last(
     tmp_path, monkeypatch, held, pause
 ):
-    cutoff = NOW - timedelta(days=30)
     queue = _queue(tmp_path, NOW)
     _seed_finished_items(
         queue,
         purge_module._BATCH_SIZE + 1,
         first_finished=NOW - timedelta(days=100),
     )
-    clock = _RecordingClock(NOW)
-    monkeypatch.setattr(purge_module, "_clock", clock)
-    monkeypatch.setattr(purge_module, "_monotonic", _FixedStep(held))
+    events = record_writes_and_pauses(monkeypatch, now=NOW, held=held)
 
-    purge_queue_items(queue.db_path, finished_before=cutoff, reason="retention")
+    purge_queue_items(
+        queue.db_path, finished_before=NOW - timedelta(days=30), reason="retention"
+    )
 
-    # The last batch has nothing left, so only the full one is followed by a pause.
-    assert clock.sleeps == [pause]
+    # The start record, two batches and the finish record.
+    assert events == ["write", pause, "write", pause, "write", pause, "write"]
 
 
 @pytest.mark.parametrize("_prg_id", [0], ids=["PRG-28"])
@@ -1033,9 +1006,9 @@ def test_prg_28_full_batches_pause_between_them(tmp_path, monkeypatch, _prg_id):
     _seed_finished_items(
         queue, 2 * batch_size + 1, first_finished=NOW - timedelta(days=100)
     )
-    clock = _RecordingClock(NOW)
+    clock = RecordingClock(NOW)
     monkeypatch.setattr(purge_module, "_clock", clock)
-    monkeypatch.setattr(purge_module, "_monotonic", lambda: 0.0)
+    freeze_lock_timer(monkeypatch)
     batch_sizes: list[int] = []
     original_delete = purge_module.delete_queue_rows
 
@@ -1050,7 +1023,8 @@ def test_prg_28_full_batches_pause_between_them(tmp_path, monkeypatch, _prg_id):
 
     assert result.databases[0].deleted["queue_items"] == 2 * batch_size + 1
     assert batch_sizes == [batch_size, batch_size, 1]
-    assert clock.sleeps == [purge_module._BATCH_PAUSE_SECONDS] * 2
+    # One pause after the start record and one after each batch.
+    assert clock.sleeps == [purge_module._PAUSE_MIN_SECONDS] * 4
 
 
 def _seed_bound_transactions(
@@ -1136,13 +1110,13 @@ def _record_write_holds(monkeypatch) -> list[float]:
         started: float | None = None
         try:
             with original(conn):
-                # After BEGIN IMMEDIATE, as _run_batches measures: waiting for
-                # the lock is not time this batch held it.
-                started = time.monotonic()
+                # After BEGIN IMMEDIATE, as the purge measures: waiting for the
+                # lock is not time this transaction held it.
+                started = time.perf_counter()
                 yield
         finally:
             if started is not None:
-                holds.append(time.monotonic() - started)
+                holds.append(time.perf_counter() - started)
 
     monkeypatch.setattr(purge_module, "_write_transaction", recording)
     return holds
@@ -1177,7 +1151,7 @@ def test_prg_29_concurrent_writer_completes_without_lock_errors(
         thread.join(timeout=30)
 
     assert not thread.is_alive()
-    assert errors == [], f"longest batch hold was {max(holds, default=0.0):.3f}s"
+    assert errors == [], f"longest write lock hold was {max(holds, default=0.0):.3f}s"
     # A crashed writer would stop writing while the purge still ran.
     assert writes["queue"] > writes_before_purge["queue"]
     assert writes["transactions"] > writes_before_purge["transactions"]
@@ -1206,8 +1180,9 @@ def test_prg_30_changes_between_batches_are_respected(
     forced_id = item_ids[501]
     keeper = QueueItem(reference="keeper", payload={}, transaction_id="tx-ref")
 
-    def between_batches(sleep_number: int) -> None:
-        if sleep_number != 1:
+    def between_batches(clock: RecordingClock) -> None:
+        # The first pause follows the start record, the second the first batch.
+        if len(clock.sleeps) != 2:
             return
         queue.requeue(requeued_id, reason="between batches")
         queue.force_fail(forced_id, reason="between batches", retry=True)
@@ -1218,9 +1193,9 @@ def test_prg_30_changes_between_batches_are_respected(
                 "WHERE id = 'tx-unfinished'"
             )
 
-    clock = _RecordingClock(NOW, on_sleep=between_batches)
+    clock = RecordingClock(NOW, on_sleep=between_batches)
     monkeypatch.setattr(purge_module, "_clock", clock)
-    monkeypatch.setattr(purge_module, "_monotonic", lambda: 0.0)
+    freeze_lock_timer(monkeypatch)
 
     result = purge_queue_items(
         queue.db_path,
@@ -1230,7 +1205,7 @@ def test_prg_30_changes_between_batches_are_respected(
     )
 
     assert clock.sleeps
-    assert set(clock.sleeps) == {purge_module._BATCH_PAUSE_SECONDS}
+    assert set(clock.sleeps) == {purge_module._PAUSE_MIN_SECONDS}
     assert result.kept_referenced == 1
     assert result.kept_unfinished == 1
     with sqlite3.connect(queue.db_path) as conn:
@@ -1408,7 +1383,7 @@ def test_prg_25_two_file_interruption_keeps_both_records_truthful(
         queue, 3 * batch, first_finished=NOW - timedelta(days=100)
     )
     _seed_bound_transactions(queue, transaction_path, item_ids)
-    monkeypatch.setattr(purge_module, "_clock", _RecordingClock(NOW))
+    monkeypatch.setattr(purge_module, "_clock", RecordingClock(NOW))
 
     def remaining_queue() -> int:
         with sqlite3.connect(queue.db_path) as conn:

@@ -1,11 +1,13 @@
-"""Shared helpers for the purge-record tests (PRG-24 to PRG-26)."""
+"""Shared helpers for the purge tests: records, clocks and lock pauses."""
 
 from __future__ import annotations
 
 import json
 import sqlite3
-from collections.abc import Callable, Mapping, Sequence
+from collections.abc import Callable, Iterator, Mapping, Sequence
+from contextlib import contextmanager
 from dataclasses import dataclass
+from datetime import datetime
 from typing import Any
 
 import pytest
@@ -13,6 +15,64 @@ import pytest
 import rpacore._purge as purge_module
 
 _JSON_COLUMNS = ("statuses", "deleted")
+
+# How long a write transaction held the lock, and the pause that must follow it.
+HOLD_PAUSE_CASES = [(0.01, 0.1), (0.4, 0.4), (5.0, 1.0)]
+
+
+class RecordingClock:
+    """A fixed clock that records sleeps and can act during each of them."""
+
+    def __init__(
+        self,
+        now: datetime,
+        on_sleep: Callable[[RecordingClock], None] | None = None,
+    ) -> None:
+        self.now = now
+        self.sleeps: list[float] = []
+        self._on_sleep = on_sleep
+
+    def now_utc(self) -> datetime:
+        return self.now
+
+    def sleep(self, seconds: float) -> None:
+        self.sleeps.append(seconds)
+        if self._on_sleep is not None:
+            self._on_sleep(self)
+
+
+def freeze_lock_timer(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Make every write transaction look instant, so each pause is the minimum."""
+    monkeypatch.setattr(purge_module, "_perf_counter", lambda: 0.0)
+
+
+def record_writes_and_pauses(
+    monkeypatch: pytest.MonkeyPatch, *, now: datetime, held: float
+) -> list[str | float]:
+    """Record each committed write as ``"write"`` and each pause as its seconds.
+
+    Time advances by ``held`` inside every write transaction and nowhere else.
+    """
+    events: list[str | float] = []
+    elapsed = 0.0
+    original = purge_module._write_transaction
+
+    @contextmanager
+    def write_transaction(conn: sqlite3.Connection) -> Iterator[None]:
+        nonlocal elapsed
+        with original(conn):
+            yield
+            elapsed += held
+        events.append("write")
+
+    # Rounded, because adding up the holds leaves binary fractions behind.
+    clock = RecordingClock(
+        now, on_sleep=lambda clock: events.append(round(clock.sleeps[-1], 6))
+    )
+    monkeypatch.setattr(purge_module, "_write_transaction", write_transaction)
+    monkeypatch.setattr(purge_module, "_perf_counter", lambda: elapsed)
+    monkeypatch.setattr(purge_module, "_clock", clock)
+    return events
 
 
 def interrupt_on_batch(number: int) -> Callable[[], None]:

@@ -241,10 +241,12 @@ All notable user-facing changes are recorded here.
 
 ### Fixed
 
-- A purge now pauses between batches for as long as the batch held the write
-  lock (at least 100 ms, at most one second) instead of a fixed 100 ms, so a
-  worker writing during a purge on a slow disk no longer fails with
-  `database is locked`. No examples-repository update is required.
+- A purge now waits after its start record and after each batch for as long as
+  the batch held the write lock (at least 100 ms, at most one second), instead
+  of a fixed 100 ms between batches only. On a slow disk, a worker writing
+  during a purge could miss every short pause and fail with
+  `database is locked`; it now waits for one batch at most. No
+  examples-repository update is required.
 - Read-only and existing-file opens now work on UNC paths and mapped drives:
   the SQLite URI no longer puts the server name in the authority, so
   `rpacore doctor`, `rpacore transaction list`, queue inspection and purge dry

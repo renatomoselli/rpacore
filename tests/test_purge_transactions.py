@@ -28,13 +28,17 @@ from rpacore.persistence import save_transaction
 from rpacore.step import Step
 from rpacore.transaction import Artifact, HistoryEvent, Transaction
 from tests.purge_helpers import (
+    HOLD_PAUSE_CASES,
     OPERATOR_CASES,
     OPERATOR_IDS,
+    RecordingClock,
     RecordTarget,
     assert_interrupted_then_rerun,
     file_free_bytes,
+    freeze_lock_timer,
     operator_arguments,
     read_purge_records,
+    record_writes_and_pauses,
 )
 from tests.test_runner_requeue import _again, _scenario
 from tests.worker_helpers import FakeClock
@@ -458,18 +462,6 @@ def test_prg_17_unparsable_finish_time_is_kept_unfinished(tmp_path, _prg_id):
     assert result.databases[0].deleted["transactions"] == 0
 
 
-class _RecordingClock:
-    def __init__(self, now: datetime) -> None:
-        self.now = now
-        self.sleeps: list[float] = []
-
-    def now_utc(self) -> datetime:
-        return self.now
-
-    def sleep(self, seconds: float) -> None:
-        self.sleeps.append(seconds)
-
-
 @pytest.mark.parametrize("_prg_id", [0], ids=["PRG-28"])
 def test_prg_28_transaction_purge_runs_full_batches(
     tmp_path, monkeypatch, _prg_id
@@ -486,9 +478,9 @@ def test_prg_28_transaction_purge_runs_full_batches(
             "UPDATE transactions SET queue_item_id = ? WHERE id = 'tx-000'", (item.id,)
         )
 
-    clock = _RecordingClock(NOW)
+    clock = RecordingClock(NOW)
     monkeypatch.setattr(purge_module, "_clock", clock)
-    monkeypatch.setattr(purge_module, "_monotonic", lambda: 0.0)
+    freeze_lock_timer(monkeypatch)
     batch_sizes = _record_transaction_deletes(monkeypatch)
 
     result = purge_transactions(
@@ -497,7 +489,8 @@ def test_prg_28_transaction_purge_runs_full_batches(
 
     # The referenced tx-000 is judged in the first batch and never deleted.
     assert batch_sizes == [batch_size, batch_size]
-    assert clock.sleeps == [purge_module._BATCH_PAUSE_SECONDS]
+    # One pause after the start record and one after each batch.
+    assert clock.sleeps == [purge_module._PAUSE_MIN_SECONDS] * 3
     assert result.kept_referenced == 1
     assert _remaining(path) == {"tx-000"}
 
@@ -514,18 +507,19 @@ def test_prg_28_transaction_purge_pauses_per_scan_window_not_per_batch_size(
     _seed(path, "tx-old")
     monkeypatch.setattr(purge_module, "_BATCH_SIZE", 2)
     monkeypatch.setattr(purge_module, "_TRANSACTION_SCAN_LIMIT", 10)
-    clock = _RecordingClock(NOW)
+    clock = RecordingClock(NOW)
     monkeypatch.setattr(purge_module, "_clock", clock)
-    monkeypatch.setattr(purge_module, "_monotonic", lambda: 0.0)
+    freeze_lock_timer(monkeypatch)
     batch_sizes = _record_transaction_deletes(monkeypatch)
 
     result = purge_transactions(
         path, finished_before=CUTOFF, queue_db_path=None, reason="retention"
     )
 
-    # 26 rows read 10 at a time: three windows, two pauses, one delete.
+    # 26 rows read 10 at a time: three windows, one delete, and a pause after
+    # the start record and after each window.
     assert batch_sizes == [1]
-    assert clock.sleeps == [purge_module._BATCH_PAUSE_SECONDS] * 2
+    assert clock.sleeps == [purge_module._PAUSE_MIN_SECONDS] * 4
     assert result.databases[0].deleted["transactions"] == 1
     assert _remaining(path) == {f"tx-recent-{index:02d}" for index in range(25)}
 
@@ -545,44 +539,29 @@ def _record_transaction_deletes(monkeypatch) -> list[int]:
     return batch_sizes
 
 
-class _FixedStep:
-    """A monotonic clock that advances by a fixed amount on every read."""
-
-    def __init__(self, step: float) -> None:
-        self._step = step
-        self._now = 0.0
-
-    def __call__(self) -> float:
-        value = self._now
-        self._now += self._step
-        return value
-
-
 @pytest.mark.parametrize(
     ("held", "pause"),
-    [(0.01, 0.1), (0.4, 0.4), (5.0, 1.0)],
+    HOLD_PAUSE_CASES,
     ids=[
         "LOCK-01-transaction-held-10ms",
         "LOCK-01-transaction-held-400ms",
         "LOCK-01-transaction-held-5s",
     ],
 )
-def test_lock_01_transaction_pause_follows_batch_hold(
+def test_lock_01_transaction_pause_follows_every_write_but_the_last(
     tmp_path, monkeypatch, held, pause
 ):
     path = _transaction_db(tmp_path)
     for index in range(purge_module._BATCH_SIZE + 1):
         _seed(path, f"tx-{index:03d}")
-    clock = _RecordingClock(NOW)
-    monkeypatch.setattr(purge_module, "_clock", clock)
-    monkeypatch.setattr(purge_module, "_monotonic", _FixedStep(held))
+    events = record_writes_and_pauses(monkeypatch, now=NOW, held=held)
 
     purge_transactions(
         path, finished_before=CUTOFF, queue_db_path=None, reason="retention"
     )
 
-    # The last batch has nothing left, so only the full one is followed by a pause.
-    assert clock.sleeps == [pause]
+    # The start record, two batches and the finish record.
+    assert events == ["write", pause, "write", pause, "write", pause, "write"]
 
 
 @pytest.mark.parametrize("_prg_id", [0], ids=["PRG-18"])
@@ -777,7 +756,7 @@ def test_prg_24_transaction_purge_records_and_finishes_its_row(
             table: conn.execute(f"SELECT COUNT(*) FROM {table}").fetchone()[0]
             for table in TRANSACTION_TABLES
         }
-    monkeypatch.setattr(purge_module, "_clock", _RecordingClock(NOW))
+    monkeypatch.setattr(purge_module, "_clock", RecordingClock(NOW))
 
     result = purge_transactions(
         path,
