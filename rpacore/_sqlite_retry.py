@@ -20,7 +20,8 @@ def is_transient_sqlite_lock(error: sqlite3.OperationalError) -> bool:
 
 def sqlite_retry_delay(attempt: int, *, base_delay_seconds: float) -> float:
     """Return the exponential retry delay for a zero-based attempt index."""
-    return base_delay_seconds * (2**attempt)
+    delay: float = base_delay_seconds * (2**attempt)
+    return delay
 
 
 def _sleep_before_sqlite_retry(

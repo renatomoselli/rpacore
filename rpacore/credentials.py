@@ -69,13 +69,13 @@ class KeyringCredentialProvider:
 
     def get(self, name: str) -> str:
         try:
-            import keyring  # type: ignore[import]
+            import keyring
         except ImportError:
             raise ImportError(
                 "keyring is not installed. Run: pip install rpacore[keyring]"
             ) from None
 
-        value = keyring.get_password(self.service, name)
+        value: str | None = keyring.get_password(self.service, name)
         if value is None:
             raise CredentialNotFoundError(
                 f"Credential {name!r} not found via {self.__class__.__name__}. "

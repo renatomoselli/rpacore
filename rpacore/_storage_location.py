@@ -92,7 +92,8 @@ def _windows_drive_type(root: str) -> int:
     get_drive_type = ctypes.windll.kernel32.GetDriveTypeW
     get_drive_type.argtypes = [ctypes.c_wchar_p]
     get_drive_type.restype = ctypes.c_uint
-    return get_drive_type(root)
+    drive_type: int = get_drive_type(root)
+    return drive_type
 
 
 def linux_network_device(device: str, mountinfo: str) -> bool:

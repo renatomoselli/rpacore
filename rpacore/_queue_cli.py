@@ -233,7 +233,8 @@ def _timestamp_text(value: datetime | None) -> str | None:
 def _queue_db_path(args: argparse.Namespace) -> str:
     if args.db_path is not None:
         # An explicit database bypasses manifest and config loading entirely.
-        return args.db_path
+        db_path: str = args.db_path
+        return db_path
     if args.config_path is not None:
         return _queue_path_from_config(Path(args.config_path))
     manifest = load_project_manifest()

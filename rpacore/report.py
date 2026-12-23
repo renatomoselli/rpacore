@@ -87,7 +87,8 @@ class ReportRecord:
 
     def to_dict(self) -> dict[str, object]:
         """Return an isolated decoded view of the record."""
-        return json.loads(self.payload_json)
+        payload: dict[str, object] = json.loads(self.payload_json)
+        return payload
 
 
 @dataclass
@@ -308,7 +309,8 @@ def render_json(report: TransactionReport) -> str:
 
 def _record_payload(report: TransactionReport) -> dict[str, object]:
     """Return the immutable report-v4 payload used by renderers."""
-    return json.loads(render_json(report))
+    payload: dict[str, object] = json.loads(render_json(report))
+    return payload
 
 
 def _project_transaction_outcome(transaction: Transaction) -> OutcomeReport:

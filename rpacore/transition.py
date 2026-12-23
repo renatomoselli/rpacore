@@ -100,7 +100,8 @@ class ExecutionTransition:
     @property
     def checkpoint_state(self) -> dict[str, object]:
         """Return a fresh decoded view of the minimized checkpoint state."""
-        return json.loads(self._checkpoint_state_json)
+        payload: dict[str, object] = json.loads(self._checkpoint_state_json)
+        return payload
 
     def to_record(self) -> dict[str, object]:
         """Return a fresh JSON-safe version-2 record."""

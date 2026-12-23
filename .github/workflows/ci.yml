@@ -62,8 +62,11 @@ jobs:
       - name: Install dependencies
         run: pip install -e ".[dev]"
 
-      - name: Type check rpacore
-        run: python -m mypy rpacore
+      - name: Type check rpacore (Linux)
+        run: python -m mypy --platform linux rpacore
+
+      - name: Type check rpacore (Windows)
+        run: python -m mypy --platform win32 rpacore
 
       - name: Lint rpacore
         run: python -m ruff check rpacore

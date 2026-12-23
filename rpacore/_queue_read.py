@@ -81,7 +81,7 @@ class QueuePage(Generic[RecordT]):
 
 def load_payload(raw_payload: str) -> dict[str, object]:
     """Decode one persisted queue item payload."""
-    payload = json.loads(raw_payload)
+    payload: dict[str, object] = json.loads(raw_payload)
     validate_json_object(payload, path="queue item payload")
     return payload
 

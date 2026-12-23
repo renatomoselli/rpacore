@@ -1267,7 +1267,14 @@ def validate_installed_wheel(
         typing_consumer = outside_dir / "typing_consumer.py"
         typing_consumer.write_text(_typing_consumer_code(), encoding="utf-8")
         _run(
-            [str(python), "-m", "mypy", "--no-incremental", typing_consumer.name],
+            [
+                str(python),
+                "-m",
+                "mypy",
+                "--no-incremental",
+                "--config-file=",
+                typing_consumer.name,
+            ],
             cwd=outside_dir,
             allowed_roots=allowed_run_roots,
         )

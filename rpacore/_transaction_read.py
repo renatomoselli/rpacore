@@ -146,7 +146,7 @@ def _transaction_from_rows(rows: _TransactionRows) -> Transaction:
 
 def _load_transaction_state(row: sqlite3.Row) -> dict[str, object]:
     try:
-        state = json.loads(row["state"])
+        state: dict[str, object] = json.loads(row["state"])
         validate_json_object(state, path="transaction.state")
     except (json.JSONDecodeError, JsonStateError) as exc:
         raise SystemException(
@@ -162,7 +162,7 @@ def _load_step_arguments(
 ) -> dict[str, object]:
     """Load one Step argument mapping or raise actionable repair guidance."""
     try:
-        arguments = json.loads(row["arguments"])
+        arguments: dict[str, object] = json.loads(row["arguments"])
         validate_json_object(
             arguments,
             path=f"transaction.steps[{row['name']!r}].arguments",
@@ -229,7 +229,7 @@ def _load_artifact_metadata(
     raw_metadata: str,
 ) -> dict[str, object]:
     try:
-        metadata = json.loads(raw_metadata)
+        metadata: dict[str, object] = json.loads(raw_metadata)
         validate_json_object(metadata, path="artifact.metadata")
     except (json.JSONDecodeError, JsonStateError) as exc:
         raise SystemException(

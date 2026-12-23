@@ -9,6 +9,7 @@ import sys
 from contextlib import contextmanager
 from contextvars import ContextVar
 from datetime import datetime, timezone
+from types import TracebackType
 from typing import Iterator, TextIO
 
 from rpacore.exceptions import _exception_text
@@ -86,7 +87,11 @@ def _sanitized_extra_fields(
 class _EventFormatter(logging.Formatter):
     """Keep the event when an exception in the cause chain raises on read."""
 
-    def formatException(self, ei) -> str:
+    def formatException(
+        self,
+        ei: tuple[type[BaseException], BaseException, TracebackType | None]
+        | tuple[None, None, None],
+    ) -> str:
         try:
             return super().formatException(ei)
         except Exception:

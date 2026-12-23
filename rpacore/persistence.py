@@ -28,7 +28,7 @@ from rpacore._transaction_read import (
 from rpacore._transaction_schema import (
     _TRANSACTION_SCHEMA_COMPONENT,
     _TRANSACTION_SCHEMA_VERSION,
-    _ensure_schema,
+    _ensure_schema as _ensure_schema,
     _is_aware_timestamp,
     _legacy_utc_timestamp,
 )

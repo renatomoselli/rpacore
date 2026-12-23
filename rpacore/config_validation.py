@@ -395,14 +395,16 @@ def _copy_json_default(key: str, value: object) -> object:
 
 def _is_below_min(key: str, expected_text: str, value: object, min_value: object) -> bool:
     try:
-        return value < min_value  # type: ignore[operator]
+        below: bool = value < min_value  # type: ignore[operator]
+        return below
     except TypeError as exc:
         raise value_error(key, f"{expected_text} comparable to {min_value!r}", value) from exc
 
 
 def _is_above_max(key: str, expected_text: str, value: object, max_value: object) -> bool:
     try:
-        return value > max_value  # type: ignore[operator]
+        above: bool = value > max_value  # type: ignore[operator]
+        return above
     except TypeError as exc:
         raise value_error(key, f"{expected_text} comparable to {max_value!r}", value) from exc
 
