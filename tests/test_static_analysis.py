@@ -28,7 +28,7 @@ MYPY_COMMANDS = (
 
 
 def _mypy(
-    cwd: Path, *args: str, cache_dir: Path, env: dict[str, str] | None = None
+    cwd: Path, *args: str, cache_dir: Path
 ) -> subprocess.CompletedProcess[str]:
     return subprocess.run(
         [
@@ -43,8 +43,12 @@ def _mypy(
         capture_output=True,
         text=True,
         check=False,
-        env=env,
     )
+
+
+def _project_settings() -> dict:
+    with (REPO_ROOT / "pyproject.toml").open("rb") as handle:
+        return tomllib.load(handle)
 
 
 def _plant(tmp_path: Path, source: str) -> Path:
@@ -68,8 +72,7 @@ def test_type_01_ci_runs_both_platforms_in_the_static_job(_case: int) -> None:
 
 @pytest.mark.parametrize("_case", [0], ids=["TYPE-02-strict-311"])
 def test_type_02_mypy_is_strict_at_the_lowest_supported_python(_case: int) -> None:
-    with (REPO_ROOT / "pyproject.toml").open("rb") as handle:
-        project = tomllib.load(handle)
+    project = _project_settings()
     mypy = project["tool"]["mypy"]
     match = re.search(r"(\d+)\.(\d+)", project["project"]["requires-python"])
     assert match is not None
@@ -232,11 +235,6 @@ def test_type_06_installed_wheel_ignores_the_repo_mypy_config(
     mypy = next(c for c in calls if c[1:4] == ["-m", "mypy", "--no-incremental"])
     assert mypy[4] == "--config-file="
     assert mypy[-1] == "typing_consumer.py"
-
-
-def _project_settings() -> dict:
-    with (REPO_ROOT / "pyproject.toml").open("rb") as handle:
-        return tomllib.load(handle)
 
 
 def _ruff(cwd: Path, *args: str) -> subprocess.CompletedProcess[str]:
