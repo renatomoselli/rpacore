@@ -75,6 +75,18 @@ python -m build
 python scripts/validate_installed_wheel.py --repo-root . --wheel-dir dist
 ```
 
+`python -m pytest` runs the whole suite, one test at a time. CI runs the same
+tests in two steps, first on four workers and then alone:
+
+```bash
+python -m pytest -n 4 --dist worksteal -m "not serial" --durations=25
+python -m pytest -m serial
+```
+
+Mark a test with `@pytest.mark.serial` only when real writers compete for one
+database and the result depends on real timeouts, so that other tests using the
+disk could change it. Every other test must pass beside its neighbours.
+
 Release-candidate validation and external examples validation are maintainer
 gates. They are documented in [docs/supply-chain.md](docs/supply-chain.md) and
 kept outside the runtime package.

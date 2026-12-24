@@ -102,6 +102,7 @@ For `rpacore`, require the CI jobs that prove the public product:
 - `test (3.12)`
 - `test (3.13)`
 - `test (3.14)`
+- `test-windows`
 - `static`
 - `package`
 - `installed-artifact (ubuntu-latest, 3.11)`
@@ -119,8 +120,8 @@ administrator's direct push bypasses them, so a maintainer who pushes directly
 to `main` should first get all required jobs on a candidate branch using the
 routine in `CONTRIBUTING.md`.
 
-The release owner should also verify the Windows framework test suite inside
-the `installed-artifact` job before approving a release.
+The release owner should also verify the Windows framework test suite in the
+`test-windows` job before approving a release.
 
 For `rpacore-examples`, require its deterministic validation checks when a CI
 workflow exists. Manual, browser, desktop, network, or account-backed examples

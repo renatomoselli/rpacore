@@ -46,7 +46,40 @@ jobs:
         run: python -c "import platform, sqlite3; print(platform.python_version(), sqlite3.sqlite_version)"
 
       - name: Run tests
-        run: pytest
+        run: python -m pytest -n 4 --dist worksteal -m "not serial" --durations=25
+
+      - name: Run serial tests
+        run: python -m pytest -m serial
+
+  test-windows:
+    runs-on: windows-latest
+
+    steps:
+      - uses: actions/checkout@v7
+
+      - name: Set up Python
+        uses: actions/setup-python@v7
+        with:
+          python-version: "3.12"
+
+      # The default temp folder is on a slow drive, and SQLite flushes to disk on every commit.
+      - name: Use the runner temp folder
+        shell: bash
+        run: |
+          echo "TEMP=$RUNNER_TEMP" >> "$GITHUB_ENV"
+          echo "TMP=$RUNNER_TEMP" >> "$GITHUB_ENV"
+
+      - name: Install dependencies
+        run: pip install -e ".[dev]"
+
+      - name: Record Python and SQLite runtime versions
+        run: python -c "import platform, sqlite3; print(platform.python_version(), sqlite3.sqlite_version)"
+
+      - name: Run tests
+        run: python -m pytest -n 4 --dist worksteal -m "not serial" --durations=25
+
+      - name: Run serial tests
+        run: python -m pytest -m serial
 
   static:
     runs-on: ubuntu-latest
@@ -73,9 +106,10 @@ jobs:
 
   package:
     runs-on: ubuntu-latest
-    # Public docs ship with the release, so packaging waits for both docs and tests.
+    # Public docs ship with the release, so packaging waits for the docs.
     # If docs fail, GitHub marks this job skipped by design; the docs job is the gate signal.
-    needs: [docs, test]
+    # It does not wait for the tests: every job is a required check, so a red test still blocks.
+    needs: docs
 
     steps:
       - uses: actions/checkout@v7
@@ -131,6 +165,14 @@ jobs:
         with:
           python-version: ${{ matrix.python-version }}
 
+      # The default temp folder is on a slow drive, and SQLite flushes to disk on every commit.
+      - name: Use the runner temp folder
+        if: runner.os == 'Windows'
+        shell: bash
+        run: |
+          echo "TEMP=$RUNNER_TEMP" >> "$GITHUB_ENV"
+          echo "TMP=$RUNNER_TEMP" >> "$GITHUB_ENV"
+
       - name: Download distribution artifacts
         uses: actions/download-artifact@v8
         with:
@@ -152,11 +194,3 @@ jobs:
             validation-artifacts/installed-wheel/sqlite-runtime/sqlite-runtime.json
             validation-artifacts/installed-wheel/sqlite-runtime/sqlite-runtime.xml
           if-no-files-found: warn
-
-      - name: Install Windows test dependencies
-        if: runner.os == 'Windows' && matrix.python-version == '3.12'
-        run: pip install -e ".[dev]"
-
-      - name: Run Windows test suite
-        if: runner.os == 'Windows' && matrix.python-version == '3.12'
-        run: python -m pytest

@@ -7,6 +7,8 @@ match it in verbose output.
 from __future__ import annotations
 
 import ast
+import itertools
+import re
 import socket
 import sqlite3
 import subprocess
@@ -168,3 +170,130 @@ def test_par_03_only_the_lock_timing_tests_carry_the_marker(_case: int) -> None:
 
     assert result.returncode == 0, result.stdout + result.stderr
     assert [line for line in result.stdout.splitlines() if "::" in line] == SERIAL_TESTS
+
+
+PARALLEL_RUN = 'python -m pytest -n 4 --dist worksteal -m "not serial" --durations=25'
+SERIAL_RUN = "python -m pytest -m serial"
+TEMP_FOLDER_LINES = (
+    '          echo "TEMP=$RUNNER_TEMP" >> "$GITHUB_ENV"\n'
+    '          echo "TMP=$RUNNER_TEMP" >> "$GITHUB_ENV"\n'
+)
+
+
+def _jobs() -> dict[str, str]:
+    """Each job of the CI workflow and its text."""
+    workflow = (REPO_ROOT / ".github" / "workflows" / "ci.yml").read_text(
+        encoding="utf-8"
+    )
+    parts = re.split(r"^  ([\w-]+):\n", workflow.split("\njobs:\n", 1)[1], flags=re.M)
+    return dict(zip(parts[1::2], parts[2::2], strict=True))
+
+
+def _job_names() -> list[str]:
+    """The check names GitHub gives the jobs: one for each matrix combination."""
+    names = []
+    for job, text in _jobs().items():
+        axes = [
+            re.findall(r"[\w.-]+", values)
+            for values in re.findall(r"^        [\w-]+: \[(.*)\]$", text, flags=re.M)
+        ]
+        names += [
+            f"{job} ({', '.join(values)})" if values else job
+            for values in itertools.product(*axes)
+        ]
+    return names
+
+
+@pytest.mark.parametrize("job", ["test", "test-windows"])
+@pytest.mark.parametrize("_requirement", [0, 1, 2], ids=["PAR-01", "PAR-02", "SLOW-03"])
+def test_par_01_par_02_slow_03_suite_jobs_run_exactly_the_two_commands(
+    _requirement: int, job: str
+) -> None:
+    text = _jobs()[job]
+    lines = [line.strip() for line in text.splitlines() if "pytest" in line]
+
+    assert lines == [f"run: {PARALLEL_RUN}", f"run: {SERIAL_RUN}"]
+    assert "continue-on-error" not in text
+
+
+@pytest.mark.parametrize(
+    ("job", "first_use"),
+    [
+        ("test-windows", "pip install"),
+        ("installed-artifact", "validate_installed_wheel.py"),
+    ],
+    ids=["DISK-01-test-windows", "DISK-01-installed-artifact"],
+)
+def test_disk_01_windows_jobs_first_move_to_the_runner_temp_folder(
+    job: str, first_use: str
+) -> None:
+    text = _jobs()[job]
+
+    assert text.count(TEMP_FOLDER_LINES) == 1
+    before, after = text.split(TEMP_FOLDER_LINES)
+    assert first_use in after
+    # Only the checkout and the Python setup come before it.
+    assert re.findall(r"uses: ([\w/-]+)@", before) == [
+        "actions/checkout",
+        "actions/setup-python",
+    ]
+    assert before.count("run: ") == 1
+    step = before.rsplit("      - name: ", 1)[1]
+    assert "shell: bash" in step
+    conditions = re.findall(r"^        if: (.*)$", step, flags=re.M)
+    assert conditions == (
+        ["runner.os == 'Windows'"] if job == "installed-artifact" else []
+    )
+
+
+@pytest.mark.parametrize("_case", [0], ids=["JOB-01-package-needs-docs"])
+def test_job_01_package_waits_for_the_docs_only(_case: int) -> None:
+    needs = re.findall(r"^    needs: (.*)$", _jobs()["package"], flags=re.M)
+
+    assert needs == ["docs"]
+
+
+@pytest.mark.parametrize("_case", [0], ids=["JOB-02-windows-suite-job"])
+def test_job_02_windows_suite_has_its_own_job_that_waits_for_none(_case: int) -> None:
+    jobs = _jobs()
+
+    assert "    runs-on: windows-latest\n" in jobs["test-windows"]
+    assert '          python-version: "3.12"\n' in jobs["test-windows"]
+    assert "needs:" not in jobs["test-windows"]
+    assert "if:" not in jobs["test-windows"]
+    assert "pytest" not in jobs["installed-artifact"]
+
+
+@pytest.mark.parametrize("_case", [0], ids=["JOB-03-documented-names"])
+def test_job_03_job_names_match_the_documented_required_checks(_case: int) -> None:
+    settings = (REPO_ROOT / "docs" / "repository-settings.md").read_text(
+        encoding="utf-8"
+    )
+    required = settings.split("require the CI jobs that prove the public product:", 1)[1]
+    documented = re.findall(r"^- `(.*)`$", required.split("\nRequired checks", 1)[0], re.M)
+    versions = ["3.11", "3.12", "3.13", "3.14"]
+
+    assert sorted(_job_names()) == sorted(documented)
+    assert documented == [
+        *(f"docs ({version})" for version in versions),
+        *(f"test ({version})" for version in versions),
+        "test-windows",
+        "static",
+        "package",
+        *(
+            f"installed-artifact ({os}, {version})"
+            for os in ("ubuntu-latest", "windows-latest")
+            for version in versions
+        ),
+    ]
+
+
+@pytest.mark.parametrize("_case", [0], ids=["DOC-01-contributing"])
+def test_doc_01_contributing_gives_both_commands_and_the_marker_rule(
+    _case: int,
+) -> None:
+    text = (REPO_ROOT / "CONTRIBUTING.md").read_text(encoding="utf-8")
+
+    assert f"\n{PARALLEL_RUN}\n{SERIAL_RUN}\n" in text
+    assert "\npython -m pytest\n" in text
+    assert "`@pytest.mark.serial` only when real writers compete" in text
