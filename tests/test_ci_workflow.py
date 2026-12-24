@@ -20,6 +20,7 @@ import pytest
 
 import rpacore.persistence as persistence
 from rpacore import Transaction, save_transaction
+from tests.network_helpers import free_drive
 from tests.notify_helpers import prefer_ipv4_localhost
 from tests.seeding import unflushed_saves
 
@@ -137,6 +138,27 @@ def test_par_01_dev_extra_pins_one_xdist_version(_case: int) -> None:
     dev = _project_settings()["project"]["optional-dependencies"]["dev"]
 
     assert [entry for entry in dev if "xdist" in entry] == ["pytest-xdist==3.9.0"]
+
+
+@pytest.mark.parametrize("_case", [0], ids=["PAR-01-own-drive-letters"])
+def test_par_01_parallel_workers_never_pick_the_same_drive_letter(_case: int) -> None:
+    c_and_d_used = 0b1100
+    picked: dict[str, int] = {}
+
+    for worker in range(4):
+        used = c_and_d_used
+        # Until this worker runs out, whatever the others hold meanwhile.
+        while True:
+            try:
+                drive = free_drive(used, worker, 4)
+            except RuntimeError:
+                break
+            assert picked.setdefault(drive, worker) == worker
+            used |= 1 << (ord(drive[0]) - ord("A"))
+
+    assert len(picked) == 24
+    assert set(picked.values()) == {0, 1, 2, 3}
+    assert free_drive(c_and_d_used) == "Z:"
 
 
 @pytest.mark.parametrize("_case", [0], ids=["PAR-03-registered-with-its-reason"])

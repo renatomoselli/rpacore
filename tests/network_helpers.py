@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import ctypes
+import os
 import string
 import subprocess
 import sys
@@ -54,13 +55,25 @@ needs_admin_share = pytest.mark.skipif(
 )
 
 
-def _free_drive() -> str:
-    """Return an unused Windows drive such as ``Z:``, searching from the end."""
-    used = ctypes.windll.kernel32.GetLogicalDrives()
+def free_drive(used: int, worker: int = 0, workers: int = 1) -> str:
+    """Return an unused Windows drive such as ``Z:``, searching from the end.
+
+    ``used`` has one bit for each letter. Drive letters belong to the whole
+    machine, so each parallel test worker only takes letters no other one takes.
+    """
     for index in reversed(range(len(string.ascii_uppercase))):
-        if not used & (1 << index):
+        if index % workers == worker and not used & (1 << index):
             return f"{string.ascii_uppercase[index]}:"
     raise RuntimeError("no free drive letter to map")
+
+
+def _free_drive() -> str:
+    return free_drive(
+        ctypes.windll.kernel32.GetLogicalDrives(),
+        # pytest-xdist sets both: gw0, gw1 and so on, and how many there are.
+        int(os.environ.get("PYTEST_XDIST_WORKER", "gw0").removeprefix("gw")),
+        int(os.environ.get("PYTEST_XDIST_WORKER_COUNT", "1")),
+    )
 
 
 @contextmanager
