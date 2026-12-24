@@ -28,6 +28,7 @@ from tests.notify_helpers import (
     credential_reference,
     exception_texts,
     log_output,
+    prefer_ipv4_localhost,
     sample_report,
     trust_nothing_extra,
     trust_test_ca,
@@ -46,6 +47,16 @@ LEAK = "s3cr3t-4471"
 @pytest.fixture(autouse=True)
 def _no_proxy_environment(monkeypatch: pytest.MonkeyPatch) -> None:
     clear_proxy_environment(monkeypatch)
+
+
+@pytest.fixture(autouse=True)
+def _ipv4_localhost(monkeypatch: pytest.MonkeyPatch) -> None:
+    prefer_ipv4_localhost(monkeypatch)
+
+
+@pytest.mark.parametrize("_case", [0], ids=["SLOW-01-headers"])
+def test_localhost_offers_ipv4_first(_case: int) -> None:
+    assert socket.getaddrinfo("localhost", 80)[0][0] == socket.AF_INET
 
 
 def _construct(headers: object, url: str = LOOPBACK_URL) -> WebhookNotifier:

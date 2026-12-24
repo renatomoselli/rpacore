@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import base64
+import socket
 import traceback
 from io import StringIO
 from typing import Any
@@ -32,6 +33,19 @@ def clear_proxy_environment(monkeypatch: pytest.MonkeyPatch) -> None:
     for name in ("http_proxy", "https_proxy", "all_proxy", "no_proxy"):
         monkeypatch.delenv(name, raising=False)
         monkeypatch.delenv(name.upper(), raising=False)
+
+
+def prefer_ipv4_localhost(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Offer IPv4 addresses first, because the test servers listen on IPv4 only.
+
+    Windows tries ``::1`` first for ``localhost`` and waits about 2 s for it.
+    """
+    resolve = socket.getaddrinfo
+
+    def ipv4_first(*args: Any, **kwargs: Any) -> list[Any]:
+        return sorted(resolve(*args, **kwargs), key=lambda answer: answer[0] != socket.AF_INET)
+
+    monkeypatch.setattr(socket, "getaddrinfo", ipv4_first)
 
 
 def exception_texts(exc: BaseException) -> list[str]:

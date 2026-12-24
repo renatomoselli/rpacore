@@ -40,6 +40,7 @@ from tests.purge_helpers import (
     read_purge_records,
     record_writes_and_pauses,
 )
+from tests.seeding import unflushed_saves
 from tests.test_runner_requeue import _again, _scenario
 from tests.worker_helpers import FakeClock
 
@@ -471,8 +472,9 @@ def test_prg_28_transaction_purge_runs_full_batches(
     item = QueueItem(reference="item", payload={})
     queue.add(item)
     batch_size = purge_module._BATCH_SIZE
-    for index in range(2 * batch_size + 1):
-        _seed(path, f"tx-{index:03d}")
+    with unflushed_saves():
+        for index in range(2 * batch_size + 1):
+            _seed(path, f"tx-{index:03d}")
     with sqlite3.connect(path) as conn:
         conn.execute(
             "UPDATE transactions SET queue_item_id = ? WHERE id = 'tx-000'", (item.id,)
@@ -552,8 +554,9 @@ def test_lock_01_transaction_pause_follows_every_write_but_the_last(
     tmp_path, monkeypatch, held, pause
 ):
     path = _transaction_db(tmp_path)
-    for index in range(purge_module._BATCH_SIZE + 1):
-        _seed(path, f"tx-{index:03d}")
+    with unflushed_saves():
+        for index in range(purge_module._BATCH_SIZE + 1):
+            _seed(path, f"tx-{index:03d}")
     events = record_writes_and_pauses(monkeypatch, now=NOW, held=held)
 
     purge_transactions(
@@ -792,8 +795,9 @@ def test_prg_25_interrupted_transaction_run_keeps_counts_and_rerun_finishes(
     path = _transaction_db(tmp_path)
     queue = _queue(tmp_path)
     batch = purge_module._BATCH_SIZE
-    for index in range(3 * batch):
-        _seed(path, f"tx-{index:04d}")
+    with unflushed_saves():
+        for index in range(3 * batch):
+            _seed(path, f"tx-{index:04d}")
 
     def remaining() -> int:
         with sqlite3.connect(path) as conn:
@@ -845,8 +849,9 @@ def test_prg_26_transaction_record_operator_defaults(
 def test_prg_32_transaction_purge_vacuums_and_shrinks_the_file(tmp_path, _prg_id):
     path = _transaction_db(tmp_path)
     queue = _queue(tmp_path)
-    for index in range(300):
-        _seed(path, f"tx-{index:04d}")
+    with unflushed_saves():
+        for index in range(300):
+            _seed(path, f"tx-{index:04d}")
     size_before = Path(path).stat().st_size
 
     result = purge_transactions(

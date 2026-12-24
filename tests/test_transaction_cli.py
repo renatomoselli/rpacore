@@ -14,6 +14,7 @@ from rpacore import (
     BusinessException, Engine, ProcessContext, Step, Status, SystemException,
     Transaction, execute_transaction, save_transaction, serialize_transaction,
 )
+from tests.seeding import unflushed_saves
 
 
 def invoke(capsys, db, command, *options, code=0):
@@ -33,12 +34,13 @@ def snapshot(db):
 def test_interleaved_runs_filters_cursors_and_large_cap(tmp_path, capsys):
     db = tmp_path / "runs.db"
     stamp = datetime(2026, 10, 15, 12, tzinfo=timezone.utc)
-    for index in range(1004):
-        save_transaction(Transaction(
-            id=f"item-{index:04}", reference="invoice", created_at=stamp,
-            status=Status.FAILED if index % 4 < 2 else Status.SUCCESSFUL,
-            metadata={"run_id": "A" if index % 2 == 0 else "B", "kind": {"items": [True, None, 1]}, "number": 1},
-        ), str(db))
+    with unflushed_saves():
+        for index in range(1004):
+            save_transaction(Transaction(
+                id=f"item-{index:04}", reference="invoice", created_at=stamp,
+                status=Status.FAILED if index % 4 < 2 else Status.SUCCESSFUL,
+                metadata={"run_id": "A" if index % 2 == 0 else "B", "kind": {"items": [True, None, 1]}, "number": 1},
+            ), str(db))
     legacy = Transaction(id="legacy", reference="legacy", created_at=None)
     save_transaction(legacy, str(db))
     before = snapshot(db)

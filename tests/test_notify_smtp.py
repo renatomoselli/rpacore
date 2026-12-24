@@ -12,6 +12,7 @@ import base64
 import json
 import re
 import smtplib
+import socket
 import ssl
 from email import message_from_bytes
 from typing import Any
@@ -28,6 +29,7 @@ from tests.notify_helpers import (
     email_config,
     log_output,
     plain_login,
+    prefer_ipv4_localhost,
     sample_report,
     smtp_provider,
     trust_nothing_extra,
@@ -37,6 +39,16 @@ from tests.notify_servers import SmtpRecorder, SmtpSession
 
 _V041_SESSION = ["EHLO", "STARTTLS", "EHLO", "AUTH", "MAIL", "RCPT", "DATA", "QUIT"]
 _IMPLICIT_TLS_SESSION = ["EHLO", "AUTH", "MAIL", "RCPT", "DATA", "QUIT"]
+
+
+@pytest.fixture(autouse=True)
+def _ipv4_localhost(monkeypatch: pytest.MonkeyPatch) -> None:
+    prefer_ipv4_localhost(monkeypatch)
+
+
+@pytest.mark.parametrize("_case", [0], ids=["SLOW-01-smtp"])
+def test_localhost_offers_ipv4_first(_case: int) -> None:
+    assert socket.getaddrinfo("localhost", 80)[0][0] == socket.AF_INET
 
 
 def _addresses(session: SmtpSession, verb: str) -> list[str]:
