@@ -283,6 +283,7 @@ def test_initial_transaction_and_binding_survive_or_roll_back_together(tmp_path,
     assert attempts[0].claim_token != attempts[1].claim_token
 
 
+@pytest.mark.serial
 @pytest.mark.parametrize("shared", [False, True], ids=["separate-files", "shared-file"])
 def test_two_processes_checkpoint_distinct_claims(tmp_path, shared):
     queue_path = tmp_path / "queue.db"

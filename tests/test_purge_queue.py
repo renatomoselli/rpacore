@@ -1188,6 +1188,7 @@ def _record_write_holds(monkeypatch) -> list[_Span]:
     return holds
 
 
+@pytest.mark.serial
 @pytest.mark.parametrize("_prg_id", [0], ids=["PRG-29"])
 def test_prg_29_concurrent_writer_never_misses_the_pauses(
     tmp_path, monkeypatch, _prg_id

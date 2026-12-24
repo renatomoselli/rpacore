@@ -9,6 +9,9 @@ from __future__ import annotations
 import ast
 import socket
 import sqlite3
+import subprocess
+import sys
+import tomllib
 from pathlib import Path
 
 import pytest
@@ -110,3 +113,58 @@ def test_slow_02_bulk_setup_and_nothing_else_skips_flushes(
     assert len(blocks) == 1
     assert [type(statement) for statement in blocks[0].body] == [ast.For]
     assert ast.unparse(function).count("unflushed_saves") == 1
+
+
+SERIAL_TESTS = [
+    "tests/test_purge_queue.py"
+    "::test_prg_29_concurrent_writer_never_misses_the_pauses[PRG-29]",
+    "tests/test_sqlite_runtime.py"
+    "::test_two_processes_checkpoint_distinct_claims[separate-files]",
+    "tests/test_sqlite_runtime.py"
+    "::test_two_processes_checkpoint_distinct_claims[shared-file]",
+]
+
+
+def _project_settings() -> dict:
+    with (REPO_ROOT / "pyproject.toml").open("rb") as handle:
+        return tomllib.load(handle)
+
+
+@pytest.mark.parametrize("_case", [0], ids=["PAR-01-xdist-pin"])
+def test_par_01_dev_extra_pins_one_xdist_version(_case: int) -> None:
+    dev = _project_settings()["project"]["optional-dependencies"]["dev"]
+
+    assert [entry for entry in dev if "xdist" in entry] == ["pytest-xdist==3.9.0"]
+
+
+@pytest.mark.parametrize("_case", [0], ids=["PAR-03-registered-with-its-reason"])
+def test_par_03_serial_marker_is_registered_with_its_reason(_case: int) -> None:
+    options = _project_settings()["tool"]["pytest"]["ini_options"]
+
+    assert options["markers"] == [
+        "serial: compares lock waits with real time, so CI runs it alone"
+    ]
+
+
+@pytest.mark.parametrize("_case", [0], ids=["PAR-03-exactly-three-cases"])
+def test_par_03_only_the_lock_timing_tests_carry_the_marker(_case: int) -> None:
+    result = subprocess.run(
+        [
+            sys.executable,
+            "-m",
+            "pytest",
+            "--collect-only",
+            "-q",
+            "-p",
+            "no:cacheprovider",
+            "-m",
+            "serial",
+        ],
+        cwd=REPO_ROOT,
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+
+    assert result.returncode == 0, result.stdout + result.stderr
+    assert [line for line in result.stdout.splitlines() if "::" in line] == SERIAL_TESTS
