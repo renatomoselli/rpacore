@@ -6,6 +6,14 @@ All notable user-facing changes are recorded here.
 
 ### Added
 
+- `notification.webhook.url` accepts `{ credential = "<name>" }`, so a URL that
+  is itself the secret (such as a Slack webhook; sending to Slack is untested)
+  stays out of `config.toml`. It is read on every send and must use `https`
+  unless the host is loopback. No error or log record prints a configured URL:
+  construction errors no longer quote it, and a failed send replaces the URL,
+  the path with its query and the bare path, each with `<redacted>` (response
+  headers and bodies are not edited). No schema change and no
+  examples-repository update is needed.
 - `load_config` applies `RPACORE__` environment overrides to documented
   `config.toml` settings: one variable per setting (a setting path in upper
   case with each `.` written `__`), TOML literal values for integer, number and
@@ -152,6 +160,13 @@ All notable user-facing changes are recorded here.
 
 ### Changed
 
+- **Breaking:** a queue item bound to a transaction recorded as another item's
+  now fails without retry, with every queue provider, instead of running or
+  being reported complete. This includes an item bound by hand through
+  `bind_transaction` or added with another item's `transaction_id`; `requeue`
+  the original failed item instead. See
+  [the migration guide](docs/v0.5-migration.md#a-transaction-belongs-to-one-queue-item).
+  No schema change and no examples-repository update is needed.
 - Breaking: a missing or mistyped config key read through
   `ProcessContext.require_config` now raises `ConfigurationError`, a
   `SystemException` the Engine never retries. The step runs once, the
@@ -241,6 +256,10 @@ All notable user-facing changes are recorded here.
 
 ### Fixed
 
+- A queue runner no longer turns a `MemoryError` raised while it reloads a
+  transaction after a failed checkpoint into a retry decision: the error leaves
+  the runner with no `complete()` or `fail()` call. No schema change and no
+  examples-repository update is needed.
 - A purge now waits after its start record and after each batch for as long as
   the batch held the write lock (at least 100 ms, at most one second), instead
   of a fixed 100 ms between batches only. On a slow disk, a worker writing

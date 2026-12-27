@@ -176,6 +176,12 @@ hosts are allowed because webhook endpoints are trusted operator configuration.
 Treat webhook URLs as sensitive: outbound requests can reach internal services,
 and DNS resolution may involve infrastructure outside RPA Core's control.
 
+For services such as Slack the URL is the credential. Set
+`url = { credential = "<name>" }` to read it from the credential provider on
+every send instead of storing it in `config.toml`; see
+[Webhook URL from a credential](config.md#webhook-url-from-a-credential). No
+RPA Core error or log record prints a configured URL.
+
 Run summaries include worker IDs, queue item IDs, references, transaction IDs,
 outcome categories, failure codes, failure error text and any final run error.
 These values can contain application or business-sensitive data even when
@@ -196,7 +202,7 @@ reported as failed; configure the final URL.
 Webhook timeouts bound socket operations after resolution starts; they do not
 fully control operating-system DNS latency.
 
-Secrets leave the machine only over verified TLS. A webhook header that
+Secrets leave the machine only over verified TLS. A webhook URL or header that
 references a credential requires an `https` URL, or a loopback host, which also
 bypasses proxy settings from the environment; the `https` certificate and host
 name are verified before the request is sent, and RPA Core has no switch to
@@ -215,7 +221,10 @@ When a notification fails, RPA Core replaces each credential value the attempt
 used with `<redacted>` in the exception text, so the log record and the error
 do not carry it. This covers a header credential, the signing secret and the
 SMTP password with the base64 forms that SMTP login sends, when a server repeats
-one in an HTTP reason phrase, a malformed status line or an SMTP reply. The
+one in an HTTP reason phrase, a malformed status line or an SMTP reply. For a
+webhook it also covers the URL, plain or referenced, its path with query and its
+path (a path of `/` alone is not replaced), including the `url`, `filename` and
+`geturl()` of an `HTTPError`. The
 exception type, HTTP status, SMTP code and retry decision are unchanged, and the
 rest of the server's text is kept so an operator can still see why a login was
 refused. The rule has limits:
@@ -225,8 +234,11 @@ refused. The rule has limits:
   not found.
 - It edits the text of the exception and of the exceptions chained or nested in
   it, not other attributes or subclasses of plain containers.
-- It does not edit a response body that a caller reads from an `HTTPError`, or
-  anything your own steps or custom notifiers log.
+- It does not edit a response body that a caller reads from an `HTTPError`, the
+  response headers (a `Location` header can repeat the URL), or anything your
+  own steps or custom notifiers log.
+- Single pieces of a URL, such as one path segment or the host, are not
+  replaced.
 
 Do not rely on it to make a credential safe to print.
 

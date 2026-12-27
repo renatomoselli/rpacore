@@ -29,6 +29,13 @@ checkpoints, in
 [Custom Queue Providers with Local Checkpoints](durability.md#custom-queue-providers-with-local-checkpoints).
 That section states the provider obligations; this page does not restate them.
 
+One rule holds for every provider: the runner refuses a bound transaction
+recorded as another item's and fails that item without retry. A transaction
+with no recorded owner is resumed. See
+[how to recover](durability.md#custom-queue-providers-with-local-checkpoints):
+fix the binding, then `requeue` the original item if it failed, or add a new
+item without a `transaction_id`. Requeueing the refused item fails again.
+
 The worker id passed to `next_item` comes back as `claimed_by` on the
 delivered item. The runner then passes that `claimed_by`, together with the
 item's `claim_token`, to every later provider call for that claim.

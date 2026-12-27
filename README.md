@@ -187,6 +187,13 @@ records. Set
 `[notification.webhook].include_transaction = true` to include the canonical
 transaction record in the webhook JSON payload.
 
+A webhook URL that is itself the secret, as with Slack, can come from the
+credential provider: `url = { credential = "slack_webhook_url" }`, read on every
+send (with the environment provider, from `RPACORE_CRED_SLACK_WEBHOOK_URL`).
+Sending to Slack is untested: no real Slack webhook has received rpacore's payload.
+It must use `https` unless the host is loopback. Failed sends show `<redacted>`
+for the URL and its path, though response headers and bodies are not edited.
+
 Webhook URLs must use `http` or `https`. Local, private, loopback, and
 link-local hosts are allowed because webhook endpoints are trusted operator
 configuration in local automation deployments. Treat webhook config as
@@ -356,6 +363,9 @@ max_retries = 3
 
 # [notification.webhook]
 # url = "https://hooks.example.com/rpacore"
+# Or keep a secret URL (Slack, untested) out of this file; with credential_provider = "env"
+# it is read from RPACORE_CRED_SLACK_WEBHOOK_URL:
+# url = { credential = "slack_webhook_url" }
 # include_transaction = false
 # hmac_secret = { credential = "webhook_signing_secret" }
 # notify_on = "always"   # "always", "failure" or "never"

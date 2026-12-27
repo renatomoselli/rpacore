@@ -458,13 +458,59 @@ login, works.
 
 #### Webhook delivery
 
-Webhook URLs must use `http` or `https`. Local and private hosts are allowed
-because webhook endpoints are trusted operator configuration. Treat webhook
-targets as sensitive. `include_transaction` adds the existing canonical
+`url` is required. It is a string, or a reference to a credential that holds the
+URL. Webhook URLs must use `http` or `https`, without a user name or password.
+Local and private hosts are allowed because webhook endpoints are trusted
+operator configuration. Treat webhook targets as sensitive. `include_transaction` adds the existing canonical
 transaction JSON v4 payload. `include_report` separately adds report format v4;
 it is disabled by default because it includes diagnostic metadata, artifact
 paths, and exception details. Enabling either option does not alter the default
 webhook fields.
+
+#### Webhook URL from a credential
+
+For services such as Slack the webhook URL is itself the credential. Keep it out
+of `config.toml` with a reference:
+
+```toml
+credential_provider = "env"
+
+[notification.webhook]
+url = { credential = "slack_webhook_url" }
+```
+
+With the environment credential provider, set the URL of a
+[Slack incoming webhook](https://docs.slack.dev/messaging/sending-messages-using-incoming-webhooks/)
+in `RPACORE_CRED_SLACK_WEBHOOK_URL`.
+
+Sending to Slack is untested. Slack documents the `text` field, which the payload
+carries, but no real Slack webhook has received rpacore's other fields. Send a
+test report before relying on it.
+
+The table holds exactly the key `credential`. The credential is read on every
+attempt, never when notifiers are built or doctor inspects the file, so a
+rotated URL applies to the next send. `WebhookNotifier(config)` without
+`credentials` raises `ValueError`. A send fails before any connection opens,
+with an error that names the credential and no part of its value, when the
+credential is missing, is not a string, is empty, contains whitespace, a control
+or a non-ASCII character, has no host, has an invalid port or a percent-encoded
+host, uses a scheme other than `http` or `https`, or embeds a user name or
+password; `dispatch` makes one attempt and reports the failure.
+
+The URL must use `https`, unless the host is `localhost`, an address in `127.0.0.0/8` or `::1`; a loopback `http`
+request ignores proxy settings from the environment.
+
+A plain string keeps the earlier rules. No error prints it. One that the HTTP
+client refuses (an inner space, a control character, a non-ASCII path or a port
+that is not a number) fails the send with an error naming
+`notification.webhook.url`. `RPACORE__NOTIFICATION__WEBHOOK__URL` sets a plain
+URL and replaces a reference in the file.
+
+For a plain or referenced URL, a failed send shows `<redacted>` in place of the
+URL, the path with its query and the bare path. Response headers and body are not
+edited; see
+[Security and Privacy](security.md#notifications-and-network-calls) for every
+limit.
 
 #### Webhook headers and signatures
 
@@ -510,7 +556,7 @@ another form, fails the send before any connection opens, with an error that
 names the credential and not its value; `dispatch` makes one attempt and
 reports the failure. A reference needs the credential provider:
 `build_notifiers` passes its own, and `WebhookNotifier(config)` constructed
-without `credentials` raises `ValueError` when a header or `hmac_secret`
+without `credentials` raises `ValueError` when `url`, a header or `hmac_secret`
 references a credential.
 
 A header that references a credential requires an `https` URL, so the secret

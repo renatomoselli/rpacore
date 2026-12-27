@@ -189,6 +189,10 @@ One-off transaction lifecycle:
   `resource_scope`; cleanup still runs, and a cleanup failure is added to the
   signal as an exception note before it propagates
 
+A bound transaction is resumed only if it is not recorded as another item's;
+see [the ownership rule](#custom-queue-providers-with-local-checkpoints), which
+applies to `SqliteQueue` too.
+
 When `run_queue_loop()` is configured with `transaction_db_path`, queue items
 also retain a durable `transaction_id` binding. The single SQLite commit that
 covers the claim, the checkpoint, and the binding applies to `SqliteQueue`
@@ -589,6 +593,21 @@ is left unchanged, no `bind_transaction` call is made, and the item fails
 without retry. For a bound item, the runner ignores the built transaction's
 id and loads the transaction named by `transaction_id` instead.
 
+A transaction belongs to one queue item. Every checkpoint saved by a queue run
+records the item's id on the transaction, and both runners, with every
+provider including `SqliteQueue`, compare it before resuming a bound
+transaction. When the recorded owner is another item, no step runs,
+`complete()` is never called, the stored transaction is left unchanged and the
+runner calls `fail()` with `retry=False`. A transaction with no recorded owner
+(one saved outside a queue run, or before owners were recorded) is resumed. An
+unfinished one records the item as its owner at the first save. For a successful
+one the item is completed without a save, and the transaction stays unowned.
+
+To recover, first fix whatever supplied the wrong `transaction_id`. Then, if the
+original item is `failed`, `requeue` it to resume its transaction; to run the
+refused item's work, add a new item without a `transaction_id`. Requeueing the
+refused item keeps the wrong binding, so it fails again.
+
 ### Provider obligations
 
 A provider used in this mode must meet all of these:
@@ -597,6 +616,8 @@ A provider used in this mode must meet all of these:
   non-empty `claim_token`.
 - The binding given to `bind_transaction` is stored, returned as
   `transaction_id` on later deliveries, and replaceable by the current claim.
+- A delivered `transaction_id` is that item's own binding, never one stored for
+  another item. The runner refuses a transaction recorded as another item's.
 - A bound item is delivered to a worker that uses the transaction database
   holding its transaction, or it comes back with an empty `transaction_id`.
   An empty `transaction_id` on redelivery asks the runner to restart the item
@@ -623,6 +644,7 @@ A provider used in this mode must meet all of these:
 | --- | --- |
 | A redelivered item's bound transaction is already saved as successful because the worker died before `complete()`, or its response was lost | The runner calls `complete()` without running a step. |
 | A claimed item's `transaction_id` is not in the local database | No step runs and nothing is saved; the binding is left unchanged and the runner calls `fail()` with `retry=False`. |
+| A claimed item's `transaction_id` names a transaction recorded as another item's | No step runs, `complete()` is not called, the stored transaction, its revision and its owner are unchanged, and the runner calls `fail()` with `retry=False`. The error names the item, the transaction and the owning item. |
 | A claimed item, bound or not, has an empty `claim_token` | No step runs and nothing is saved; the runner makes a lease-lost stop: no `complete()` or `fail()` call, the item counts as `failed` and `lease_lost`, `after_item` is not called, and `run_queue_loop` claims no further item (`run_queue_worker` counts the loss and continues claiming). |
 | A lease check or `bind_transaction` raises `QueueLeaseLostError` | No step starts and the runner makes a lease-lost stop (`run_queue_loop` stops claiming; `run_queue_worker` counts the loss with no transition for that item and continues claiming). A checkpoint whose lease check was refused stays unsaved, so no step is left recorded as started. |
 | A lease check or `bind_transaction` raises any other ordinary exception | The step does not start and the runner calls `fail()` with `retry=True`. |

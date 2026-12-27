@@ -28,6 +28,11 @@ max_retries = 3
 
 # [notification.webhook]
 # url = "https://hooks.example.com/rpacore"
+# Or keep a secret URL (Slack, untested) out of this file; with credential_provider = "env"
+# it is read from RPACORE_CRED_SLACK_WEBHOOK_URL:
+# url = { credential = "slack_webhook_url" }
+# A referenced URL needs https (or loopback). Errors and logs redact the URL, but
+# response headers and bodies are not edited.
 # include_transaction = false
 # hmac_secret = { credential = "webhook_signing_secret" }
 # notify_on = "always"   # "always", "failure" or "never"

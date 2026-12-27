@@ -415,9 +415,12 @@ containing report format v4. This is opt-in because reports include existing
 diagnostic metadata, artifact paths, and exception details.
 
 `WebhookNotifier(config, credentials=None)` takes an optional credential
-provider. The `notification.webhook.headers` entries that reference a
-credential, and `notification.webhook.hmac_secret`, read it from `credentials`
-on every `send`, never at construction. Construction without `credentials`
+provider. A `notification.webhook.url` of the form `{ credential = "<name>" }`,
+the `notification.webhook.headers` entries that reference a credential, and
+`notification.webhook.hmac_secret` read it from `credentials` on every `send`,
+never at construction. A referenced URL must use `https` unless the host is
+loopback. `WebhookNotifier.url` is the configured string, or `""` when `url`
+references a credential. Construction without `credentials`
 works when no setting references a credential and otherwise raises
 `ValueError` naming the `credentials` argument; `build_notifiers(config,
 credentials)` passes its provider. Constructing either notifier raises
@@ -437,15 +440,18 @@ call. A receiver that accepts the POST and then answers with a redirect is
 therefore reported as failed. Each send builds its own opener, so an opener
 installed with `urllib.request.install_opener` does not apply to webhooks,
 while proxy variables and `SSL_CERT_FILE` still apply, except that a loopback
-`http` webhook carrying a credential-backed header bypasses proxies.
+`http` webhook carrying a credential-backed header, or whose URL comes from a
+credential, bypasses proxies.
 
 With `hmac_secret`, every POST carries `webhook-id`, `webhook-timestamp` and
 `webhook-signature` (Standard Webhooks). The id is the same on each attempt for
 a report and the timestamp is per attempt.
 
-When a send fails, the notifier replaces credential values it used with
-`<redacted>` in the exception text before it propagates, leaving the exception
-type, HTTP status, SMTP code and retry decision unchanged; see
+When a send fails, the notifier replaces credential values it used, and for a
+webhook the URL, its path with query and its path, with `<redacted>` in the
+exception text (and in an `HTTPError`'s `url`, `filename` and `geturl()`) before
+it propagates, leaving the exception type, HTTP status, SMTP code, response body
+and retry decision unchanged. Response headers are not edited either; see
 [Security and Privacy](security.md#notifications-and-network-calls) for the
 limits.
 
@@ -629,8 +635,11 @@ ID collision raises an execution validation failure and terminally fails the
 item without overwriting the existing record, and in custom-provider mode
 without any `bind_transaction` call. For a bound item, the runner ignores the
 built transaction's id and resumes the transaction named by
-`transaction_id`; if that transaction is not in the local database, no step
-runs and the item fails without retry with its binding unchanged. With
+`transaction_id`; if that transaction is not in the local database, or is
+recorded as another queue item's, no step runs and the item fails without retry
+with its binding unchanged (see
+[how to recover](durability.md#custom-queue-providers-with-local-checkpoints);
+the ownership rule applies to `SqliteQueue` too). With
 `SqliteQueue`, initialization bypasses `SqliteQueue.bind_transaction()`
 overrides; direct provider binding calls retain their behavior. Use the factory,
 step code or `after_item` for application observation at those lifecycle points;

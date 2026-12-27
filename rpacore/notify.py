@@ -439,11 +439,14 @@ def _login_forms(username: str, password: str) -> tuple[str, ...]:
 class WebhookNotifier:
     """Posts transaction reports as JSON to a webhook URL.
 
-    Compatible with Slack incoming webhooks, Teams, Discord, or any custom
-    endpoint that accepts a JSON POST.
+    Works with any endpoint that accepts rpacore's JSON POST. Slack incoming
+    webhooks are untested.
 
     Config section: [notification.webhook]
-      url                 (str, required)
+      url                 (str or table, required): a URL, or
+                          { credential = "<name>" } naming the credential that
+                          holds it; a referenced URL must use https unless the
+                          host is loopback, and ``url`` is then ""
       include_transaction (bool, default false)
       include_report      (bool, default false)
       headers             (table, optional): each entry is a plain string or
@@ -452,8 +455,8 @@ class WebhookNotifier:
                           credential is ``whsec_`` plus base64 of 24 to 64
                           bytes, and each POST is signed as Standard Webhooks
 
-    A header or signing secret that references a credential reads it from the
-    optional ``credentials`` provider on every send, never at construction.
+    A URL, header or signing secret that references a credential reads it from
+    the optional ``credentials`` provider on every send, never at construction.
 
     Only http and https URLs are accepted. Private, loopback, and link-local
     hosts are allowed because webhook URLs are trusted operator configuration.
