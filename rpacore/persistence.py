@@ -563,19 +563,38 @@ def _load_transaction_with_revision(
     *,
     readonly: bool = False,
     probe_header: bool = True,
+    queue_item_id: object = None,
 ) -> tuple[Transaction, int]:
     """Load domain rows and their fencing revision from the same snapshot.
 
     ``probe_header=False`` skips the read-only header probe for per-row loads
     of a listing that already probed the file once.
+
+    ``queue_item_id`` refuses with ``ValueError`` a transaction whose stored
+    owner is another queue item; an empty owner is no recorded owner.
     """
     conn = _open_for_inspection(db_path, readonly=readonly, probe_header=probe_header)
     try:
         conn.execute("BEGIN")
         rows = _read_transaction_rows(conn, transaction_id)
+        if queue_item_id is not None:
+            _require_transaction_owner(conn, transaction_id, queue_item_id)
     finally:
         conn.close()
     return _transaction_from_rows(rows), int(rows.header["revision"])
+
+
+def _require_transaction_owner(
+    conn: sqlite3.Connection, transaction_id: str, queue_item_id: object
+) -> None:
+    # SQLite applies the column's TEXT affinity to the bound id, so the id is
+    # compared in the form a save stores it (an integer 5 as the text '5').
+    owner, owned_by_item = conn.execute(
+        "SELECT queue_item_id, queue_item_id = ? FROM transactions WHERE id = ?",
+        (queue_item_id, transaction_id),
+    ).fetchone()
+    if owner != "" and not owned_by_item:
+        raise ValueError(f"the transaction belongs to queue item {owner!r}")
 
 
 def _query_statuses(statuses: Iterable[Status] | None) -> tuple[str, ...]:

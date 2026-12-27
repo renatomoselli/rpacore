@@ -1473,12 +1473,18 @@ def _load_bound_transaction_with_retries(
 ) -> tuple[Transaction, int]:
     """Load a bound transaction, retrying short-lived SQLite locks.
 
+    A transaction owned by another queue item raises ``ValueError``.
     Any other error, and a lock that outlasts the last attempt, propagates
     unwrapped so the caller can classify it.
     """
     for attempt in range(_PERSISTENCE_SAVE_ATTEMPTS):
         try:
-            return _load_transaction_with_revision(transaction_id, db_path, readonly=False)
+            return _load_transaction_with_revision(
+                transaction_id,
+                db_path,
+                readonly=False,
+                queue_item_id=queue_item_id,
+            )
         except sqlite3.OperationalError as exc:
             if (
                 not is_transient_sqlite_lock(exc)
