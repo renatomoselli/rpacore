@@ -22,7 +22,9 @@ from typing import Callable, Literal, Protocol, cast, runtime_checkable
 
 from rpacore._notify_transport import (
     HMAC_SETTING,
+    URL_SETTING,
     CredentialReference,
+    check_credential_url,
     is_cleartext_remote_url,
     message_id,
     open_without_redirects,
@@ -32,6 +34,9 @@ from rpacore._notify_transport import (
     redacting_errors,
     resolve_headers,
     signature_headers,
+    split_url,
+    url_secrets,
+    webhook_request,
 )
 from rpacore._run_summary import (
     RunSummaryReport,
@@ -467,23 +472,27 @@ class WebhookNotifier:
             raise type_error("notification.webhook", "dict", cfg)
 
         url = cfg.get("url", "")
-        if not isinstance(url, str):
-            raise type_error("notification.webhook.url", "str", url)
-        if not url:
-            raise value_error("notification.webhook.url", "non-empty str", url)
-        parsed = urllib.parse.urlparse(url)
-        if parsed.scheme not in {"http", "https"} or not parsed.netloc:
-            raise value_error(
-                "notification.webhook.url",
-                "http or https URL",
-                url,
+        url_reference: CredentialReference | None = None
+        parsed: urllib.parse.ParseResult | None = None
+        if isinstance(url, dict):
+            url_reference = parse_secret_reference(url, URL_SETTING)
+            url = ""
+        elif not isinstance(url, str):
+            raise TypeError(
+                f"{URL_SETTING} must be a string or a table with a 'credential' key"
             )
-        if parsed.username or parsed.password:
-            raise value_error(
-                "notification.webhook.url",
-                "URL without embedded credentials",
-                _redact_url_credentials(parsed),
-            )
+        elif not url:
+            raise value_error(URL_SETTING, "non-empty str", url)
+        else:
+            parsed = split_url(url)
+            if (
+                parsed is None
+                or parsed.scheme not in {"http", "https"}
+                or not parsed.netloc
+            ):
+                raise _refused_url("http or https URL")
+            if parsed.username or parsed.password:
+                raise _refused_url("URL without embedded credentials")
 
         timeout = cfg.get("timeout", 30)
         if isinstance(timeout, bool) or not isinstance(timeout, int):
@@ -528,6 +537,11 @@ class WebhookNotifier:
                 "references a credential, so WebhookNotifier needs the "
                 "credentials argument"
             )
+        if url_reference is not None and credentials is None:
+            raise ValueError(
+                f"{URL_SETTING} references a credential, so WebhookNotifier "
+                "needs the credentials argument"
+            )
 
         self.url: str = url
         self.timeout: int = timeout
@@ -535,8 +549,11 @@ class WebhookNotifier:
         self.include_report: bool = include_report
         self._headers: dict[str, str | CredentialReference] = headers
         self._signing: CredentialReference | None = signing
+        self._url_reference: CredentialReference | None = url_reference
         # Only reachable for loopback: the https rule above refuses the rest.
-        self._bypass_proxy: bool = references_credential and parsed.scheme == "http"
+        self._bypass_proxy: bool = (
+            references_credential and parsed is not None and parsed.scheme == "http"
+        )
         self.policy = _policy_from_section(cfg, "webhook")
         self._credentials: CredentialProvider | None = credentials
 
@@ -569,14 +586,20 @@ class WebhookNotifier:
                 data,
                 int(time.time()),
             )
-        req = urllib.request.Request(
-            self.url,
-            data=data,
-            headers={"Content-Type": "application/json", **headers},
-            method="POST",
+        url, subject, bypass_proxy = self.url, URL_SETTING, self._bypass_proxy
+        if self._url_reference is not None:
+            assert self._credentials is not None  # checked by the constructor
+            name = self._url_reference.name
+            url = read_credential(self._credentials, name)
+            # http passes the check only for loopback, which no proxy serves.
+            bypass_proxy = check_credential_url(url, name).scheme == "http"
+            subject = f"credential '{name}'"
+        req = webhook_request(
+            url, data, {"Content-Type": "application/json", **headers}, subject
         )
+        secrets += url_secrets(url, req)
         with redacting_errors(secrets), open_without_redirects(
-            req, timeout=self.timeout, bypass_proxy=self._bypass_proxy,
+            req, timeout=self.timeout, bypass_proxy=bypass_proxy,
         ) as resp:
             resp.read()
 
@@ -604,9 +627,11 @@ class WebhookNotifier:
         return json.dumps(payload).encode("utf-8")
 
 
-def _redact_url_credentials(parsed: urllib.parse.ParseResult) -> str:
-    netloc = parsed.netloc.rsplit("@", 1)[-1]
-    return parsed._replace(netloc=f"<credentials>@{netloc}").geturl()
+def _refused_url(expected: str) -> ValueError:
+    """Refuse a plain ``url`` without printing it: the URL can be the credential."""
+    return ValueError(
+        f"{URL_SETTING} expected {expected}; got str value=<value not shown>"
+    )
 
 
 def _retryable_notification_error(error: Exception) -> bool:

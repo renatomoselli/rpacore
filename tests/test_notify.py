@@ -615,7 +615,7 @@ class TestWebhookNotifierConfig:
 
         assert str(exc_info.value) == (
             "notification.webhook.url expected http or https URL; "
-            "got str value='file:///tmp/hook'"
+            "got str value=<value not shown>"
         )
 
     def test_url_without_host_rejected(self):
@@ -628,7 +628,7 @@ class TestWebhookNotifierConfig:
 
         assert str(exc_info.value) == (
             "notification.webhook.url expected URL without embedded credentials; "
-            "got str value='https://<credentials>@hooks.example.com/path'"
+            "got str value=<value not shown>"
         )
         assert "user:pass" not in str(exc_info.value)
 

@@ -223,6 +223,10 @@ class HttpRecorder(_RecorderLifecycle):
             daemon=True,
         )
 
+    def respond(self, path: str, response: CannedResponse) -> None:
+        """Set the answer for ``path``, for one that needs the server's port."""
+        self._responses[path] = response
+
     @property
     def port(self) -> int:
         return int(self._server.server_address[1])

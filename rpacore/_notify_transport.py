@@ -8,6 +8,7 @@ import hmac
 import ipaddress
 import re
 import string
+import urllib.error
 import urllib.parse
 import urllib.request
 from collections.abc import Iterator
@@ -20,6 +21,7 @@ from rpacore.credentials import CredentialProvider
 
 HEADERS_SETTING = "notification.webhook.headers"
 HMAC_SETTING = "notification.webhook.hmac_secret"
+URL_SETTING = "notification.webhook.url"
 _SECRET_PREFIX = "whsec_"
 _SECRET_MIN_BYTES = 24
 _SECRET_MAX_BYTES = 64
@@ -49,10 +51,17 @@ _LOOPBACK_NETWORKS = (
     ipaddress.ip_network("::1/128"),
 )
 _REDACTED = "<redacted>"
+# What http.client refuses in a host or a request target.
+_DISALLOWED_URL_CHARACTERS = re.compile(r"[\x00-\x20\x7f]")
 # The attributes that build the text of HTTPError (msg), SMTPResponseException
 # (smtp_error), BadStatusLine (line), SMTPRecipientsRefused (recipients) and
-# URLError (reason).
-_REDACTED_ATTRIBUTES = frozenset({"msg", "smtp_error", "line", "recipients", "reason"})
+# URLError (reason). HTTPError also keeps the request URL: url, which geturl()
+# returns, and the OSError slot filename, which vars() does not list.
+_REDACTED_ATTRIBUTES = frozenset(
+    {"msg", "smtp_error", "line", "recipients", "reason", "url"}
+)
+# The response an HTTPError wraps repeats the URL and the reason phrase.
+_REDACTED_RESPONSE_ATTRIBUTES = frozenset({"msg", "reason", "url"})
 
 
 @dataclass(frozen=True)
@@ -132,7 +141,7 @@ def _parse_header_entry(name: str, entry: object, setting: str) -> str | Credent
 
 
 def parse_secret_reference(value: object, field: str) -> CredentialReference:
-    """Parse ``{ credential = "<name>" }``, the form of ``hmac_secret``.
+    """Parse ``{ credential = "<name>" }``, the form of ``hmac_secret`` and ``url``.
 
     The table holds exactly one key. Messages name ``field`` and never a
     configured value or an unknown key.
@@ -170,9 +179,8 @@ def is_cleartext_remote_url(url: str) -> bool:
     ``::ffff:127.0.0.1`` is remote everywhere. No name is resolved. A URL that
     does not parse, or has no host, is not reported as cleartext.
     """
-    try:
-        parsed = urllib.parse.urlparse(url)
-    except ValueError:
+    parsed = split_url(url)
+    if parsed is None:
         return False
     host = parsed.hostname
     if parsed.scheme != "http" or not host or host == "localhost":
@@ -182,6 +190,113 @@ def is_cleartext_remote_url(url: str) -> bool:
     except ValueError:
         return True
     return not any(address in network for network in _LOOPBACK_NETWORKS)
+
+
+def split_url(url: str) -> urllib.parse.ParseResult | None:
+    """Parse ``url``, or return ``None`` where ``urlparse`` refuses it.
+
+    Its ``ValueError`` can hold the host, so it stays here and cannot be
+    chained to the caller's.
+    """
+    try:
+        return urllib.parse.urlparse(url)
+    except ValueError:
+        return None
+
+
+def _has_valid_port(parsed: urllib.parse.ParseResult) -> bool:
+    try:
+        parsed.port  # noqa: B018 - the property raises for an invalid port
+    except ValueError:
+        return False
+    return True
+
+
+def check_credential_url(url: str, credential_name: str) -> urllib.parse.ParseResult:
+    """Refuse a URL read from a credential before any connection exists.
+
+    Errors name the credential and never any part of its value.
+    """
+    subject = f"credential '{credential_name}'"
+    if not url:
+        raise ValueError(f"{subject} must not be empty")
+    if " " in url or not (url.isascii() and url.isprintable()):
+        raise ValueError(
+            f"{subject} must not contain spaces, control or non-ASCII characters"
+        )
+    parsed = split_url(url)
+    if (
+        parsed is None
+        or parsed.scheme not in {"http", "https"}
+        or not parsed.hostname
+        or not _has_valid_port(parsed)
+        # urllib decodes a percent-encoded host, and the decoded text can reach
+        # an error message that redaction does not match.
+        or "%" in parsed.netloc
+    ):
+        raise ValueError(
+            f"{subject} must be an http or https URL with a plain host and a valid port"
+        )
+    if "@" in parsed.netloc:
+        raise ValueError(f"{subject} must not embed a user name or password")
+    if is_cleartext_remote_url(url):
+        raise ValueError(
+            f"{subject} must be an https URL, unless the host is localhost or "
+            "a loopback address"
+        )
+    return parsed
+
+
+def webhook_request(
+    url: str, data: bytes, headers: dict[str, str], subject: str
+) -> urllib.request.Request:
+    """Build the POST, refusing what ``http.client`` would refuse and print.
+
+    The error names ``subject`` and never the URL.
+    """
+    try:
+        request = urllib.request.Request(url, data=data, headers=headers, method="POST")
+    except ValueError:
+        request = None
+    if request is None or _refused_by_http_client(request):
+        raise ValueError(
+            f"{subject} must not contain spaces or control characters, its path "
+            "must be ASCII and its port a number"
+        )
+    return request
+
+
+def _refused_by_http_client(request: urllib.request.Request) -> bool:
+    host, target = request.host or "", request.selector
+    # A control character inside the scheme leaves a type urllib cannot open.
+    if request.type not in {"http", "https"}:
+        return True
+    if _DISALLOWED_URL_CHARACTERS.search(host + target) or not target.isascii():
+        return True
+    colon = host.rfind(":")
+    port = host[colon + 1 :] if colon > host.rfind("]") else ""
+    try:
+        int(port or "0")
+    except ValueError:
+        return True
+    return False
+
+
+def url_secrets(url: str, request: urllib.request.Request) -> tuple[str, ...]:
+    """Return the forms of the URL to redact from a failed request.
+
+    For services such as Slack the URL is the credential: the whole URL, the
+    request target and the path alone. A path of ``/`` identifies nothing.
+    """
+    target = request.selector
+    forms = (
+        url,
+        request.full_url,
+        request.full_url.partition("#")[0],
+        target,
+        target.partition("?")[0],
+    )
+    return tuple(form for form in forms if form not in ("", "/"))
 
 
 def read_credential(credentials: CredentialProvider, name: str) -> str:
@@ -304,8 +419,9 @@ def redact_exception(exc: Exception, secrets: tuple[str, ...]) -> None:
     This edits ``args`` and ``_REDACTED_ATTRIBUTES`` of ``exc`` and of every
     exception it is chained to or holds (``URLError`` wraps one). Only text
     changes: the type, the traceback, the response body and the status codes
-    that decide a retry stay as they were. Empty secrets are ignored. Secrets are
-    ASCII, checked before they are sent, so one encoding covers ``bytes`` text.
+    that decide a retry stay as they were. An ``HTTPError``'s wrapped response
+    keeps its headers and body. Empty secrets are ignored. A credential is ASCII,
+    checked before it is sent, so one encoding covers ``bytes`` text.
     """
     # Longest first and in one pass, so a secret that is part of another, or of
     # the marker, cannot leave a fragment behind.
@@ -342,6 +458,12 @@ def redact_exception(exc: Exception, secrets: tuple[str, ...]) -> None:
         attributes = vars(current)
         for name in attributes.keys() & _REDACTED_ATTRIBUTES:
             attributes[name] = redact(attributes[name])
+        if isinstance(current, urllib.error.HTTPError):
+            current.filename = redact(current.filename)
+            if current.fp is not None:
+                response = vars(current.fp)
+                for name in response.keys() & _REDACTED_RESPONSE_ATTRIBUTES:
+                    response[name] = redact(response[name])
         pending += (current.__cause__, current.__context__)
 
 
