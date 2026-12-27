@@ -24,6 +24,7 @@ from tests.notify_helpers import (
     credential_reference,
     exception_texts,
     log_output,
+    prefer_ipv4_localhost,
     sample_report,
     signing_secret_text,
     trust_test_ca,
@@ -216,9 +217,9 @@ def test_bad_credential_makes_one_dispatch_attempt(_no_connection) -> None:
 
 @pytest.mark.parametrize("host", ["127.0.0.1", "localhost"])
 def test_loopback_http_reference_ignores_proxy_settings(monkeypatch, host) -> None:
+    prefer_ipv4_localhost(monkeypatch)
     with HttpRecorder() as proxy, HttpRecorder() as server:
         monkeypatch.setenv("http_proxy", proxy.url("").rstrip("/"))
-        monkeypatch.delenv("no_proxy", raising=False)
         url = server.url(PATH, host=host)
         _referencing(FakeProvider({CREDENTIAL: url})).send(sample_report())
 
@@ -233,6 +234,58 @@ def test_https_reference_is_sent(monkeypatch) -> None:
         _referencing(FakeProvider({CREDENTIAL: url})).send(sample_report())
 
     assert [request.path for request in server.requests] == [PATH]
+
+
+@pytest.mark.parametrize("with_header", [False, True], ids=["url", "url-and-header"])
+def test_https_reference_still_goes_through_the_proxy(monkeypatch, with_header) -> None:
+    provider = FakeProvider({"token": TOKEN})
+    with HttpRecorder() as proxy, HttpRecorder(tls=True) as server:
+        monkeypatch.setenv("https_proxy", proxy.url(""))
+        provider.values[CREDENTIAL] = server.url(PATH)
+        headers = {"Authorization": credential_reference("token")} if with_header else {}
+        with pytest.raises(OSError):
+            _referencing(provider, headers=headers).send(sample_report())
+
+    assert proxy.connections == 1
+    assert server.connections == 0
+
+
+@pytest.mark.parametrize(
+    ("url", "address"),
+    [
+        ("https://[2001:db8::1]/x", ("2001:db8::1", 443)),
+        ("https://[2001:db8::1]:8443/x", ("2001:db8::1", 8443)),
+        ("http://[::1]:8000/x", ("::1", 8000)),
+    ],
+    ids=["no-port", "port", "loopback"],
+)
+def test_ipv6_host_still_reaches_the_connection(monkeypatch, url, address) -> None:
+    asked: list[tuple[str, int]] = []
+
+    def connect(target: tuple[str, int], *args: Any, **kwargs: Any) -> None:
+        asked.append(target)
+        raise ConnectionRefusedError("refused")
+
+    monkeypatch.setattr(socket, "create_connection", connect)
+    for notifier in (
+        WebhookNotifier(webhook_config(url)),
+        _referencing(FakeProvider({CREDENTIAL: url})),
+    ):
+        with pytest.raises(urllib.error.URLError):
+            notifier.send(sample_report())
+
+    assert asked == [address, address]
+
+
+def test_url_with_a_fragment_repeated_without_it_is_redacted() -> None:
+    with HttpRecorder() as server:
+        sent = server.url(PATH)
+        server.respond(PATH, _echoing("reason", sent))
+        notifier = WebhookNotifier(webhook_config(f"{sent}#tag"))
+        with pytest.raises(urllib.error.HTTPError) as raised:
+            notifier.send(sample_report())
+
+    assert raised.value.reason == f"no {REDACTED} here"
 
 
 def _echoing(kind: str, echo: str) -> CannedResponse:
@@ -395,3 +448,22 @@ def test_doctor_reports_nothing_for_a_valid_reference(tmp_path) -> None:
     _config, checks = discover_config(config_path=str(config_file), manifest=None)
 
     assert [(check.status, check.details) for check in checks] == [("pass", {})]
+
+
+def test_doctor_reports_a_malformed_reference_without_its_values(tmp_path) -> None:
+    from rpacore._doctor_config import discover_config
+
+    config_file = tmp_path / "config.toml"
+    config_file.write_text(
+        f'[notification.webhook]\nurl = {{ credential = "x", extra = "{SECRET}" }}\n',
+        encoding="utf-8",
+    )
+
+    _config, checks = discover_config(config_path=str(config_file), manifest=None)
+
+    assert checks[0].details == {
+        "advisories": [
+            {"code": "notification_section_invalid", "setting": "notification.webhook"}
+        ]
+    }
+    assert SECRET not in f"{checks[0].summary} {checks[0].details}"

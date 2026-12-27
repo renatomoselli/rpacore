@@ -562,9 +562,10 @@ references a credential.
 A header that references a credential requires an `https` URL, so the secret
 never leaves the machine unencrypted. The `https` certificate and host name are
 verified before the request is sent. The only exception is a loopback host:
-`localhost`, an address in `127.0.0.0/8`, or `::1`. Other `http` hosts,
-including `0.0.0.0`, `localhost.example.com` and `::ffff:127.0.0.1`, make
-building the notifiers raise `ValueError` naming `notification.webhook.url`.
+`localhost`, an address in `127.0.0.0/8`, or `::1`. With a plain `url`, other
+`http` hosts, including `0.0.0.0`, `localhost.example.com` and
+`::ffff:127.0.0.1`, make building the notifiers raise `ValueError` naming
+`notification.webhook.url`; a referenced URL is checked on each send instead.
 For a loopback `http` URL with a credential header, the request ignores proxy
 settings from the environment and connects directly. Plain headers and
 `hmac_secret` do not need `https`, because plain values are not secret and the

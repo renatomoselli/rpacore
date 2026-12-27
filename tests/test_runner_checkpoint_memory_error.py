@@ -9,13 +9,12 @@ import pytest
 import rpacore.runner as runner_module
 from rpacore import run_queue_worker
 from rpacore.context import ProcessContext
-from rpacore.credentials import EnvCredentialProvider
-from rpacore.engine import Engine
 from rpacore.queue import QueueItem, SqliteQueue
 from rpacore.runner import run_queue_loop
 from rpacore.step import Step
 from rpacore.transaction import HistoryEvent, Transaction
 from tests.fake_remote_queue import FakeRemoteQueue
+from tests.runner_helpers import record_transitions, run_runner
 
 
 class _RecordingStep(Step):
@@ -67,36 +66,8 @@ def provider(request, tmp_path):
 
         save_name = "_save_queue_transaction_fenced"
 
-    calls: list[str] = []
-    complete, fail = queue.complete, queue.fail
-
-    def record_complete(item_id, **kwargs):
-        calls.append("complete")
-        return complete(item_id, **kwargs)
-
-    def record_fail(item_id, **kwargs):
-        calls.append("fail")
-        return fail(item_id, **kwargs)
-
-    queue.complete = record_complete
-    queue.fail = record_fail
+    calls = record_transitions(queue)
     return queue, calls, expire, save_name
-
-
-def _run(runner, queue, ran: list[str], tmp_path):
-    kwargs = {}
-    if runner is run_queue_worker:
-        kwargs = {"max_items": 1, "poll_interval": 0.01}
-    return runner(
-        queue,
-        Engine(),
-        _build(ran),
-        {},
-        EnvCredentialProvider(),
-        worker_id="worker-1",
-        transaction_db_path=str(tmp_path / "transactions.db"),
-        **kwargs,
-    )
 
 
 def _break_checkpoint(
@@ -132,7 +103,7 @@ def test_memory_error_leaves_the_runner_without_a_queue_call(
     ran: list[str] = []
 
     with pytest.raises(MemoryError) as raised:
-        _run(runner, queue, ran, tmp_path)
+        run_runner(runner, queue, _build(ran), tmp_path / "transactions.db")
 
     assert raised.value is error
     assert ran == ["work"]
@@ -154,13 +125,13 @@ def test_reclaimed_item_repeats_the_step_only_if_it_was_never_saved(
             broken, save_name, MemoryError("reload"), later_saves_fail=later_saves_fail
         )
         with pytest.raises(MemoryError):
-            _run(run_queue_loop, queue, ran, tmp_path)
+            run_runner(run_queue_loop, queue, _build(ran), tmp_path / "transactions.db")
 
     expire()
-    summary = _run(run_queue_loop, queue, ran, tmp_path)
+    summary = run_runner(run_queue_loop, queue, _build(ran), tmp_path / "transactions.db")
 
     assert summary.completed == 1
-    assert calls == ["complete"]
+    assert calls == [("complete", None)]
     assert ran == expected_ran
 
 
@@ -171,19 +142,14 @@ def test_other_reload_error_still_decides_the_retry_from_memory(
     _break_checkpoint(monkeypatch, save_name, RuntimeError("reload"))
     errors: list[Exception] = []
 
-    summary = run_queue_worker(
+    summary = run_runner(
+        run_queue_worker,
         queue,
-        Engine(),
         _build([]),
-        {},
-        EnvCredentialProvider(),
-        worker_id="worker-1",
-        transaction_db_path=str(tmp_path / "transactions.db"),
+        tmp_path / "transactions.db",
         after_item=lambda item, transaction, error: errors.append(error),
-        max_items=1,
-        poll_interval=0.01,
     )
 
     assert summary.retry_scheduled == 1
-    assert calls == ["fail"]
+    assert calls == [("fail", True)]
     assert "disk I/O error" in str(errors[0])

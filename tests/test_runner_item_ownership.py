@@ -7,8 +7,6 @@ import sqlite3
 import pytest
 
 from rpacore.context import ProcessContext
-from rpacore.credentials import EnvCredentialProvider
-from rpacore.engine import Engine
 from rpacore.exceptions import SystemException
 from rpacore.persistence import (
     iter_transactions,
@@ -24,6 +22,7 @@ from rpacore.status import Status
 from rpacore.step import Step
 from rpacore.transaction import Transaction
 from tests.fake_remote_queue import FakeRemoteQueue
+from tests.runner_helpers import record_transitions, run_runner
 from tests.test_persistence import transaction_storage_snapshot
 
 
@@ -60,27 +59,6 @@ def _item(item_id, *, transaction_id: str = "") -> QueueItem:
         reference=f"ref-{item_id}",
         payload={},
         transaction_id=transaction_id,
-    )
-
-
-def _run(runner, queue, build, db_path, errors: list | None = None):
-    kwargs = {}
-    if runner is run_queue_worker:
-        kwargs = {"max_items": 1, "poll_interval": 0.01}
-    return runner(
-        queue,
-        Engine(),
-        build,
-        {},
-        EnvCredentialProvider(),
-        worker_id="worker-1",
-        transaction_db_path=str(db_path),
-        after_item=(
-            None
-            if errors is None
-            else lambda item, transaction, error: errors.append(error)
-        ),
-        **kwargs,
     )
 
 
@@ -136,40 +114,28 @@ def provider(request, tmp_path):
     return make_queue, db_path
 
 
-def _queue_calls(queue, monkeypatch) -> list[tuple[str, object]]:
-    """Record every terminal transition asked of ``queue``."""
-    calls: list[tuple[str, object]] = []
-    complete, fail = queue.complete, queue.fail
-
-    def record_complete(item_id, **kwargs):
-        calls.append(("complete", None))
-        return complete(item_id, **kwargs)
-
-    def record_fail(item_id, **kwargs):
-        calls.append(("fail", kwargs["retry"]))
-        return fail(item_id, **kwargs)
-
-    monkeypatch.setattr(queue, "complete", record_complete)
-    monkeypatch.setattr(queue, "fail", record_fail)
-    return calls
-
-
 @pytest.mark.parametrize("runner", [run_queue_loop, run_queue_worker])
 @pytest.mark.parametrize(
     "status", [Status.SUCCESSFUL, Status.FAILED, Status.IN_PROGRESS]
 )
 def test_another_items_transaction_is_refused_and_left_unchanged(
-    provider, runner, status, monkeypatch
+    provider, runner, status
 ) -> None:
     make_queue, db_path = provider
     _save_owned_transaction(db_path, status, owner="A")
     queue = make_queue(_item("B", transaction_id=_TRANSACTION_ID))
-    calls = _queue_calls(queue, monkeypatch)
+    calls = record_transitions(queue)
     before = transaction_storage_snapshot(str(db_path), _TRANSACTION_ID)
     ran: list[str] = []
     errors: list[Exception] = []
 
-    summary = _run(runner, queue, _build(ran), db_path, errors)
+    summary = run_runner(
+        runner,
+        queue,
+        _build(ran),
+        db_path,
+        after_item=lambda item, transaction, error: errors.append(error),
+    )
 
     assert ran == []
     assert calls == [("fail", False)]
@@ -182,15 +148,15 @@ def test_another_items_transaction_is_refused_and_left_unchanged(
 
 
 def test_integer_item_id_resumes_the_transaction_stored_under_its_text(
-    tmp_path, monkeypatch
+    tmp_path
 ) -> None:
     db_path = tmp_path / "transactions.db"
     _save_owned_transaction(db_path, Status.PENDING, owner="5")
     queue = FakeRemoteQueue([_item(5, transaction_id=_TRANSACTION_ID)])
-    calls = _queue_calls(queue, monkeypatch)
+    calls = record_transitions(queue)
     ran: list[str] = []
 
-    _run(run_queue_loop, queue, _build(ran), db_path)
+    run_runner(run_queue_loop, queue, _build(ran), db_path)
 
     assert ran == ["ref-A"]
     assert calls == [("complete", None)]
@@ -201,15 +167,15 @@ def test_integer_item_id_resumes_the_transaction_stored_under_its_text(
     [(Status.PENDING, ["ref-A"], "B"), (Status.SUCCESSFUL, [], "")],
 )
 def test_transaction_without_an_owner_resumes_as_before(
-    provider, status, expected_ran, expected_owner, monkeypatch
+    provider, status, expected_ran, expected_owner
 ) -> None:
     make_queue, db_path = provider
     _save_owned_transaction(db_path, status, owner="")
     queue = make_queue(_item("B", transaction_id=_TRANSACTION_ID))
-    calls = _queue_calls(queue, monkeypatch)
+    calls = record_transitions(queue)
     ran: list[str] = []
 
-    _run(run_queue_loop, queue, _build(ran), db_path)
+    run_runner(run_queue_loop, queue, _build(ran), db_path)
 
     assert ran == expected_ran
     assert calls == [("complete", None)]
@@ -221,11 +187,11 @@ def test_requeued_item_resumes_its_own_transaction(tmp_path) -> None:
     queue = SqliteQueue({"db_path": str(tmp_path / "queue.db"), "max_retries": 0})
     queue.add(_item("A"))
     ran: list[str] = []
-    _run(run_queue_loop, queue, _build(ran, fails=True), db_path)
+    run_runner(run_queue_loop, queue, _build(ran, fails=True), db_path)
     failed = queue.list_items(statuses=[QueueStatus.FAILED])[0]
 
     queue.requeue("A", reason="fixed")
-    summary = _run(run_queue_loop, queue, _build(ran), db_path)
+    summary = run_runner(run_queue_loop, queue, _build(ran), db_path)
 
     assert summary.completed == 1
     assert ran == ["ref-A", "ref-A"]
