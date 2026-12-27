@@ -1836,6 +1836,8 @@ def _checkpoint_failure_allows_queue_retry(transaction: Transaction, *, db_path:
     """Return False only when the current durable snapshot proves retry is unsafe."""
     try:
         durable = load_transaction(transaction.id, db_path, readonly=False)
+    except MemoryError:
+        raise
     except Exception:  # noqa: BLE001 - falls back to the in-memory retry guard
         return _in_memory_checkpoint_failure_allows_queue_retry(transaction)
 
